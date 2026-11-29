@@ -186,47 +186,49 @@ class LMDataset(Dataset):
 
     # ── sample creation ─────────────────────────────────────────────────────
 
+    def _token_ids(self) -> Iterable[int]:
+        if self.tokenizer is None:
+            # Retain explicit legacy use; the primary trainer requires a tokenizer.
+            for chunk in self.token_chunks:
+                yield from (ord(char) % 30000 for char in chunk)
+            return
+
+        encode = getattr(self.tokenizer, "encode", None)
+        if not callable(encode):
+            raise TypeError("Tokenizer must provide encode(text) returning integer token IDs")
+        max_token_id = np.iinfo(np.int32).max
+        for chunk in self.token_chunks:
+            for token_id in encode(chunk):
+                if (
+                    isinstance(token_id, bool)
+                    or not isinstance(token_id, Integral)
+                    or not 0 <= token_id <= max_token_id
+                ):
+                    raise ValueError("Tokenizer encode(text) must return integer token IDs in int32 range")
+                yield int(token_id)
+
     def _create_samples(self) -> None:
         """Build sliding-window (input, target) samples from token chunks."""
         logger.info("Creating training samples ...")
         t0 = time.time()
 
-        all_tokens: List[int] = []
-
-        if self.tokenizer is not None:
-            encode = getattr(self.tokenizer, "encode", None)
-            if not callable(encode):
-                raise TypeError("Tokenizer must provide encode(text) returning integer token IDs")
-            max_token_id = np.iinfo(np.int32).max
-            for chunk in self.token_chunks:
-                for token_id in encode(chunk):
-                    if (
-                        isinstance(token_id, bool)
-                        or not isinstance(token_id, Integral)
-                        or not 0 <= token_id <= max_token_id
-                    ):
-                        raise ValueError("Tokenizer encode(text) must return integer token IDs in int32 range")
-                    all_tokens.append(int(token_id))
-        else:
-            # Retain explicit legacy use; the primary trainer requires a tokenizer.
-            for chunk in self.token_chunks:
-                all_tokens.extend(ord(char) % 30000 for char in chunk)
-
-        if not all_tokens:
+        tokens = np.fromiter(self._token_ids(), dtype=np.int32)
+        if not len(tokens):
             logger.warning("No tokens generated – skipping sample creation")
             self.samples = []
             return
 
-        if len(all_tokens) < self.context_length:
+        repeats = 1
+        if len(tokens) < self.context_length:
             logger.warning(
-                f"Total tokens ({len(all_tokens)}) < context_length "
+                f"Total tokens ({len(tokens)}) < context_length "
                 f"({self.context_length}), repeating data"
             )
-            repeats = self.context_length // len(all_tokens) + 1
-            all_tokens = all_tokens * repeats
+            repeats = self.context_length // len(tokens) + 1
+        token_count = len(tokens) * repeats
 
         arr: Union[np.ndarray, np.memmap]
-        if len(all_tokens) > MEMMAP_THRESHOLD:
+        if token_count > MEMMAP_THRESHOLD:
             self.use_memmap = True
             fd, self.memmap_path = tempfile.mkstemp(suffix=MEMORY_MAP_SUFFIX)
             os.close(fd)
@@ -234,19 +236,20 @@ class LMDataset(Dataset):
                 self.memmap_path,
                 dtype=np.int32,
                 mode="w+",
-                shape=(len(all_tokens),),
+                shape=(token_count,),
             )
-            arr[:] = all_tokens
+            arr.reshape(repeats, len(tokens))[:] = tokens
             arr.flush()
             arr = np.memmap(
                 self.memmap_path,
                 dtype=np.int32,
                 mode="r",
-                shape=(len(all_tokens),),
+                shape=(token_count,),
             )
-            logger.info(f"Using memmap for {len(all_tokens)} tokens")
+            logger.info(f"Using memmap for {token_count} tokens")
         else:
-            arr = np.array(all_tokens, dtype=np.int32)
+            arr = tokens if repeats == 1 else np.tile(tokens, repeats)
+        del tokens
 
         total = max(0, (len(arr) - self.context_length) // self.stride + 1)
         logger.info(f"Will create {total} training samples")
@@ -255,21 +258,14 @@ class LMDataset(Dataset):
             self.samples = []
             return
 
-        input_arrays: List[np.ndarray] = []
-        target_arrays: List[np.ndarray] = []
-
         for i in range(0, len(arr) - self.context_length, self.stride):
-            inp = arr[i : i + self.context_length]
-            tgt = arr[i + 1 : i + self.context_length + 1]
+            end = i + self.context_length
+            inp, tgt = arr[i:end], arr[i + 1:end + 1]
             if len(inp) == self.context_length and len(tgt) == self.context_length:
-                input_arrays.append(inp)
-                target_arrays.append(tgt)
+                self.samples.append({"input_ids": inp, "target_ids": tgt})
 
-            if len(input_arrays) % SAMPLE_ARRAY_INIT_SIZE == 0:
+            if len(self.samples) % SAMPLE_ARRAY_INIT_SIZE == 0:
                 self.peak_memory_mb = max(self.peak_memory_mb, _track_memory())
-
-        for inp, tgt in zip(input_arrays, target_arrays):
-            self.samples.append({"input_ids": inp, "target_ids": tgt})
 
         logger.info(
             f"Sample creation done in {time.time() - t0:.2f}s: "

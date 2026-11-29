@@ -5,7 +5,7 @@ Read `README.md`, `EXPERIMENT_REPORT.md`, and `.agents/SKILLS.md` before substan
 ## Quick Entry Pointers
 
 - **CLI entrypoint**: `src/run.py` (`python -m src.run --help`; smoke path `--quick --no_cuda` writes to `quick_runs/` using `examples/quick_train.jsonl`; explicit checkpoint continuation should prefer `--resume_from` over `--resume`).
-- **Config module gotcha**: both `src/config.py` and the `src/config/` package (`src/config/__init__.py`, `schema.py`, `validator.py`) exist—Python resolves the `src/config/` package on `import src.config`, so inspect both before changing defaults.
+- **Configuration defaults** live in `src/config/_defaults.py`. Normal imports use `src/config/__init__.py`. Direct loads of the legacy `src/config.py` retain their own gradient-checkpointing and compile settings. Verify both entry points when changing shared defaults.
 - **Lightweight verification (CI baseline)**: `python -m compileall -q src` and `pytest -q tests/test_cli_contract.py` (see `.github/workflows/ci.yml`; legacy tests live under `test/`).
 - **Evidence & weight boundaries**: never commit new `.pt`/`.pth`/`.ckpt` weights, never rewrite Git history or force-push without explicit approval, and never infer model quality from smoke runs or source compilation (see `model_weights/README.md` and `CHANGELOG.md`).
 
