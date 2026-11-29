@@ -2,10 +2,10 @@
 
 import json
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, Union
 
 
-def iter_jsonl(path: Path, on_invalid: Optional[Callable[[int], None]] = None) -> Iterator[Any]:
+def iter_jsonl(path: Union[str, Path], on_invalid: Optional[Callable[[int], None]] = None) -> Iterator[Any]:
     with open(path, encoding="utf-8") as source:
         for number, line in enumerate(source, start=1):
             line = line.strip()
@@ -18,6 +18,20 @@ def iter_jsonl(path: Path, on_invalid: Optional[Callable[[int], None]] = None) -
                     on_invalid(number)
                 continue
             yield record
+
+
+def read_training_samples(
+    path: Union[str, Path],
+    parse_item: Callable[[Any], Optional[dict]],
+    warn: Callable[[str], None],
+) -> list:
+    """Collect accepted training examples and preserve malformed-row diagnostics."""
+    samples = []
+    for record in iter_jsonl(path, lambda number: warn(f"Skipping malformed JSON at line {number}")):
+        sample = parse_item(record)
+        if sample:
+            samples.append(sample)
+    return samples
 
 
 def read_json(path: Path, on_invalid: Optional[Callable[[Path], None]] = None) -> list:

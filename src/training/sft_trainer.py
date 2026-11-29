@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass, replace
 from functools import partial
@@ -25,6 +24,7 @@ except ImportError:
         return logging.getLogger(name)
 
 from src.config import MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS
+from src.data.records import read_training_samples
 from .base_trainer import BaseTrainer, TrainingConfig
 
 logger = get_logger("LingmaoMoyun.SFT")
@@ -99,21 +99,7 @@ class InstructionResponseDataset(Dataset):
         logger.info(f"Loaded {len(self.samples)} instruction-response samples")
 
     def _load_data(self, data_path: str) -> List[Dict[str, Any]]:
-        samples = []
-        with open(data_path, "r", encoding="utf-8") as f:
-            for line_num, line in enumerate(f):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError:
-                    logger.warning(f"Skipping malformed JSON at line {line_num + 1}")
-                    continue
-                sample = self._parse_item(item)
-                if sample:
-                    samples.append(sample)
-        return samples
+        return read_training_samples(data_path, self._parse_item, logger.warning)
 
     def _parse_item(self, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if "messages" in item:

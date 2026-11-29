@@ -278,22 +278,55 @@ merge_datasets() {
         fi
     done
 
-    local total_records=0
+    python3 - "$output_file" "${input_files[@]}" <<'PYTHON_SCRIPT'
+import os
+from datetime import datetime
+from pathlib import Path
+import stat
+import sys
+from tempfile import TemporaryDirectory
 
-    > "$output_file"
-    
-    for input_file in "${input_files[@]}"; do
-        if [ -f "$input_file" ]; then
-            local file_records=$(wc -l < "$input_file")
-            info "Adding $input_file ($file_records records)"
-            cat "$input_file" >> "$output_file"
-            total_records=$((total_records + file_records))
-        else
-            warn "File not found, skipping: $input_file"
-        fi
-    done
-    
-    info "Merging completed: $total_records total records"
+
+def log(level, message):
+    print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] [{level}] {message}",
+          file=sys.stderr if level == "WARN" else sys.stdout)
+
+
+# Keep ordinary output symlinks pointing to their original targets.
+target = Path(sys.argv[1]).resolve()
+try:
+    mode = target.stat().st_mode
+except FileNotFoundError:
+    mode = None
+if mode is not None and (not stat.S_ISREG(mode) or not os.access(target, os.W_OK)):
+    sys.exit(f"Merge output must be a writable regular file: {target}")
+
+total = 0
+with TemporaryDirectory(dir=target.parent, prefix=".merge-") as staging:
+    candidate = Path(staging) / "merged.jsonl"
+    with candidate.open("xb") as output:
+        for name in sys.argv[2:]:
+            source = Path(name)
+            if not source.is_file():
+                log("WARN", f"File not found, skipping: {name}")
+                continue
+            count = 0
+            missing_newline = False
+            with source.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    output.write(chunk)
+                    count += chunk.count(b"\n")
+                    missing_newline = not chunk.endswith(b"\n")
+            if missing_newline:
+                output.write(b"\n")
+                count += 1
+            total += count
+            log("INFO", f"Adding {name} ({count} records)")
+    if mode is not None:
+        candidate.chmod(stat.S_IMODE(mode))
+    os.replace(candidate, target)
+log("INFO", f"Merging completed: {total} total records")
+PYTHON_SCRIPT
     echo "$output_file"
 }
 

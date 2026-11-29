@@ -7,8 +7,6 @@ and efficient data loading strategies.
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-import numpy as np
-
 try:
     import torch
 except Exception:
@@ -19,6 +17,15 @@ from src.data.records import iter_jsonl, iter_text, read_json, read_packing_reco
 from src.logger import get_logger
 
 logger = get_logger("LingmaoMoyun.Data.Pretrain")
+
+
+def _pretrain_sample(sample: Dict[str, Any]) -> Dict[str, Any]:
+    if torch is None:
+        return sample
+    return {
+        key: torch.tensor(sample[key], dtype=torch.long)
+        for key in ('input_ids', 'target_ids', 'attention_mask', 'labels')
+    }
 
 
 class PretrainDataset(BaseDataset):
@@ -169,17 +176,7 @@ class PretrainDataset(BaseDataset):
         Returns:
             Dictionary containing input_ids, target_ids, attention_mask, and labels.
         """
-        sample = self._samples[idx]
-        
-        if torch is not None:
-            return {
-                'input_ids': torch.tensor(sample['input_ids'], dtype=torch.long),
-                'target_ids': torch.tensor(sample['target_ids'], dtype=torch.long),
-                'attention_mask': torch.tensor(sample['attention_mask'], dtype=torch.long),
-                'labels': torch.tensor(sample['labels'], dtype=torch.long),
-            }
-        
-        return sample
+        return _pretrain_sample(self._samples[idx])
 
 
 class ConcatPretrainDataset(BaseDataset):
@@ -276,17 +273,7 @@ class ConcatPretrainDataset(BaseDataset):
     
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         """Get a concatenated sample by index."""
-        sample = self._samples[idx]
-        
-        if torch is not None:
-            return {
-                'input_ids': torch.tensor(sample['input_ids'], dtype=torch.long),
-                'target_ids': torch.tensor(sample['target_ids'], dtype=torch.long),
-                'attention_mask': torch.tensor(sample['attention_mask'], dtype=torch.long),
-                'labels': torch.tensor(sample['labels'], dtype=torch.long),
-            }
-        
-        return sample
+        return _pretrain_sample(self._samples[idx])
 
 
 class PretrainDatasetFactory:

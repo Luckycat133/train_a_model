@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -24,6 +23,7 @@ except ImportError:
     def get_logger(name):
         return logging.getLogger(name)
 
+from src.data.records import read_training_samples
 from .base_trainer import BaseTrainer, TrainingConfig
 
 logger = get_logger("LingmaoMoyun.RL")
@@ -60,21 +60,7 @@ class PreferenceDataset(Dataset):
         logger.info(f"Loaded {len(self.samples)} preference pairs for RL training")
 
     def _load_data(self, data_path: str) -> List[Dict[str, Any]]:
-        samples = []
-        with open(data_path, "r", encoding="utf-8") as f:
-            for line_num, line in enumerate(f):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError:
-                    logger.warning(f"Skipping malformed JSON at line {line_num + 1}")
-                    continue
-                sample = self._parse_item(item)
-                if sample:
-                    samples.append(sample)
-        return samples
+        return read_training_samples(data_path, self._parse_item, logger.warning)
 
     def _parse_item(self, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         prompt = item.get("prompt") or item.get("instruction")
@@ -133,6 +119,26 @@ class RLTrainer(BaseTrainer):
         if config.use_ema:
             self._setup_ema()
 
+    def _build_ref_model(self) -> nn.Module:
+        from src.model import SimpleTransformer
+
+        ref_model = SimpleTransformer(
+            vocab_size=self.config.vocab_size, d_model=self.config.d_model,
+            nhead=self.config.nhead, num_layers=self.config.num_layers,
+            dim_feedforward=self.config.dim_feedforward, dropout=self.config.dropout,
+            max_len=self.config.max_len, mode=self.config.mode,
+        )
+
+        if self.model is not None:
+            ref_model.load_state_dict(self.model.state_dict())
+
+        for param in ref_model.parameters():
+            param.requires_grad = False
+
+        ref_model.to(self.device)
+        ref_model.eval()
+        return ref_model
+
     def _setup_ema(self) -> None:
         if self.model is None:
             return
@@ -187,26 +193,6 @@ class DPOTrainer(RLTrainer):
 
         logger.info(f"DPO model built with {sum(p.numel() for p in model.parameters()):,} parameters")
         return model
-
-    def _build_ref_model(self) -> nn.Module:
-        from src.model import SimpleTransformer
-
-        ref_model = SimpleTransformer(
-            vocab_size=self.config.vocab_size, d_model=self.config.d_model,
-            nhead=self.config.nhead, num_layers=self.config.num_layers,
-            dim_feedforward=self.config.dim_feedforward, dropout=self.config.dropout,
-            max_len=self.config.max_len, mode=self.config.mode,
-        )
-
-        if self.model is not None:
-            ref_model.load_state_dict(self.model.state_dict())
-
-        for param in ref_model.parameters():
-            param.requires_grad = False
-
-        ref_model.to(self.device)
-        ref_model.eval()
-        return ref_model
 
     def compute_log_probs(self, model: nn.Module, input_ids: torch.Tensor,
                           attention_mask: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -428,26 +414,6 @@ class GRPOTrainer(RLTrainer):
         avg_reward = sum(flat_rewards) / len(flat_rewards) if flat_rewards else 0.0
 
         return total_loss, {"loss": total_loss.item(), "reward": avg_reward, "num_samples": num_samples}
-
-    def _build_ref_model(self) -> nn.Module:
-        from src.model import SimpleTransformer
-
-        ref_model = SimpleTransformer(
-            vocab_size=self.config.vocab_size, d_model=self.config.d_model,
-            nhead=self.config.nhead, num_layers=self.config.num_layers,
-            dim_feedforward=self.config.dim_feedforward, dropout=self.config.dropout,
-            max_len=self.config.max_len, mode=self.config.mode,
-        )
-
-        if self.model is not None:
-            ref_model.load_state_dict(self.model.state_dict())
-
-        for param in ref_model.parameters():
-            param.requires_grad = False
-
-        ref_model.to(self.device)
-        ref_model.eval()
-        return ref_model
 
     def _get_extra_checkpoint_state(self) -> Dict[str, Any]:
         return {"trainer_type": "grpo", "method": "grpo"}
