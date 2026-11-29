@@ -1,8 +1,8 @@
 # 训练规范与工程边界
 
-本文件替代旧版“2025–2026 最佳实践”中未经本项目验证的性能数字、硬件处方和不匹配的 API 示例。基线审查日期：2026-11-15；项目仍为实验性、准备归档。
+本文件替代旧版“2025–2026 最佳实践”中未经本项目验证的性能数字、硬件处方和不匹配的 API 示例。规范基线审查日期：2026-11-15；交付证据更新：2026-11-29。项目仍为实验性、准备归档。
 
-交付事实以 [ROADMAP](ROADMAP.md) 为准；缺陷证据见 [审查](docs/development/AUDIT_2026-11-15.md)；以下是**必须满足的规范，不是当前代码全部已满足的能力**。
+当前交付证据见 [实验报告](EXPERIMENT_REPORT.md)；[ROADMAP](ROADMAP.md) 和 [审查](docs/development/AUDIT_2026-11-15.md) 保留各自日期的计划与缺陷基线；以下是**必须满足的规范，不是当前代码全部已满足的能力**。
 
 ## 1. 可复现输入先于训练
 
@@ -16,7 +16,7 @@
 
 验证 NLL 按有效 token 数归约；若报告 perplexity，应使用不含辅助损失和 label smoothing 的可解释 NLL。不同 tokenizer 的 token-level perplexity 不直接横比；同时报告字/字节归一指标和任务指标。
 
-梯度累积按实际更新次数及有效 token 计算，覆盖尾部窗口。AMP 溢出跳过 optimizer update 时不得把 scheduler 当作已成功更新继续推进。零有效 batch/零参数更新是失败，不是 loss=0 的成功实验。
+梯度累积按实际更新次数及有效 token 计算，覆盖尾部窗口。当前原型 trainer 缺省按 microbatch 等权累积；按 token/sample 目标归一时，调用方应提供正有限 `loss_weight`（已有 SFT `num_tokens` 也作为显式分母），不能误称默认已自动推断样本权重。AMP 溢出跳过 optimizer update 时不得把 scheduler 当作已成功更新继续推进。零有效 batch/零参数更新是失败，不是 loss=0 的成功实验。
 
 ## 3. 注意力与可选优化
 
@@ -34,14 +34,16 @@ checkpoint 先写临时文件、验证后原子替换；中断不能覆盖有效
 
 ## 5. 配置、入口与依赖
 
-现有 CLI 接受 argparse 对应的平铺 YAML；显式 CLI 覆盖 YAML。不要把嵌套 `model/training` 示例直接交给该入口。`src/config.py` 与 `src/config/` 并存是待消除的歧义；修改配置前验证实际导入路径。
+现有 CLI 接受 argparse 对应的平铺 YAML；显式 CLI 覆盖 YAML。不要把嵌套 `model/training` 示例直接交给该入口。共享常量由 `src/config/_defaults.py` 维护；`src/config.py` 的旧文件加载入口与正常 package 入口均复用它，但前者保留历史 checkpoint/compile 默认值。修改配置前验证实际导入路径。
 
-Accelerate 是另一套原型 trainer 的可选依赖，不是当前 CLI 已完成的分布式能力。未来采用时按官方 API 使用 prepare/accumulate/backward 与 optimizer.step/zero_grad，并测量真实更新数和梯度归一；不重复除以 accumulation steps。
+Accelerate 是另一套原型 trainer 的可选依赖，不是当前 CLI 已完成的分布式能力。当前单进程 CPU 回归使用 prepare/accumulate/backward 与 optimizer.step/zero_grad，验证实际更新数、梯度归一及完成 epoch 恢复；不重复除以 accumulation steps。多进程和设备能力仍须另验。恢复时调用方负责保持语料身份，manifest 的形状和文件校验和不等于语料内容校验。
 
 依赖下界不等于经过验证的兼容矩阵。新支持版本须在干净环境安装并执行门禁，硬件缺失标为未执行，不得输出性能承诺。
 
 ## 6. 最小交付规则
 
-执行 [G0–G6](docs/development/VALIDATION.md)，保留命令、环境、失败和跳过证据。当前 CI 只有 G0 范围；不能把本规范当成已经接入 CI 的门禁。
+执行 [G0–G6](docs/development/VALIDATION.md)，保留命令、环境、失败和跳过证据。2026-11-29 核验 `4003de49` 的 [CI](https://github.com/Luckycat133/train_a_model/actions/runs/46243864424) 已覆盖 CLI/数据管线、Tokenizer ID、CPU 真训练及完成 epoch 恢复、MLA 数值/制品复现和 checkpoint 加载 SFT；这不等于 G0–G6 全部能力已通过。GPU、分布式、性能和模型质量仍需独立证据。
+
+历史状态：2026-11-15 编写本规范时，CI 仅有 G0 的编译和两个 CLI 测试。此旧状态不适用于上述后续提交。
 
 不提交权重、完整语料或密钥；模型外发须记录数据责任、配置、指标、限制和 SHA-256。历史权重清理需另行授权，不能为整洁擅自改写历史。

@@ -18,6 +18,7 @@
 import json
 import re
 import csv
+import os
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Union
 from dataclasses import dataclass, asdict
@@ -71,6 +72,22 @@ class BaseFormatter:
     def reset_stats(self):
         """重置统计信息。"""
         self.stats = FormatStats()
+
+    def _open_output(self, input_path: Path, output_path: Path):
+        """Reject input aliases before opening the output for writing.
+
+        Keep normal open() semantics for unrelated outputs: existing permissions
+        and symlinks are preserved. This preflight assumes paths are not changed
+        concurrently; it is not an atomic publication protocol.
+        """
+        input_stat = Path(input_path).stat()
+        try:
+            output_stat = Path(output_path).stat()
+        except FileNotFoundError:
+            output_stat = None
+        if output_stat is not None and os.path.samestat(input_stat, output_stat):
+            raise ValueError("Input and output refer to the same file")
+        return open(output_path, "w", encoding=self.encoding)
 
     @staticmethod
     def _read_jsonl(file_path: Path) -> Iterator[Dict[str, Any]]:
@@ -214,22 +231,20 @@ class JSONLFormatter(BaseFormatter):
 
         if suffix == ".json":
             with open(file_path, "r", encoding=self.encoding) as f:
-                first_char = f.read(1)
+                first_line = next((line for line in f if line.strip()), "")
+                first_char = first_line.lstrip()[:1]
                 if first_char == "[":
                     return "json"
-                elif first_char == "{":
+                if first_char == "{":
                     try:
-                        data = json.load(f)
-                        if isinstance(data, list):
-                            return "json"
-                        for item in data:
-                            if isinstance(item, dict):
-                                return "jsonl"
+                        json.loads(first_line)
+                    except json.JSONDecodeError:
+                        # A multi-line object is parsed by the JSON reader.
                         return "json"
-                    except:
-                        pass
-                elif first_char == "{":
-                    return "jsonl"
+                    # A complete object followed by another record is JSONL.
+                    # Inspect only the next nonblank line, not the entire corpus.
+                    return "jsonl" if any(line.strip() for line in f) else "json"
+                return "unknown"
 
         elif suffix == ".jsonl":
             return "jsonl"
@@ -258,7 +273,7 @@ class JSONLFormatter(BaseFormatter):
         """
         data = self._read_json(input_path)
 
-        with open(output_path, "w", encoding=self.encoding) as f:
+        with self._open_output(input_path, output_path) as f:
             for item in data:
                 self.stats.input_count += 1
                 if self._validate_item(item):
@@ -285,7 +300,7 @@ class JSONLFormatter(BaseFormatter):
         Returns:
             格式化统计信息。
         """
-        with open(output_path, "w", encoding=self.encoding) as f:
+        with self._open_output(input_path, output_path) as f:
             for item in self._read_jsonl(input_path):
                 self.stats.input_count += 1
 
@@ -327,7 +342,7 @@ class JSONLFormatter(BaseFormatter):
             reader = csv.DictReader(f, delimiter=delimiter)
             fieldnames = reader.fieldnames or []
 
-            with open(output_path, "w", encoding=self.encoding) as out_f:
+            with self._open_output(input_path, output_path) as out_f:
                 for row in reader:
                     self.stats.input_count += 1
 
@@ -360,7 +375,7 @@ class JSONLFormatter(BaseFormatter):
         Returns:
             格式化统计信息。
         """
-        with open(output_path, "w", encoding=self.encoding) as f:
+        with self._open_output(input_path, output_path) as f:
             for item in self._read_text(input_path):
                 self.stats.input_count += 1
 
@@ -556,7 +571,7 @@ class SentenceFormatter(BaseFormatter):
 
         logger.info(f"开始句子级别格式化：{input_path} -> {output_path}")
 
-        with open(output_path, "w", encoding=self.encoding) as out_f:
+        with self._open_output(input_path, output_path) as out_f:
             for item in self._read_jsonl(input_path):
                 self.stats.input_count += 1
 
@@ -567,6 +582,8 @@ class SentenceFormatter(BaseFormatter):
                     if self.add_metadata:
                         item[output_key] = sentences
                         item["sentence_count"] = len(sentences)
+                        out_f.write(json.dumps(item, ensure_ascii=False) + "\n")
+                        self.stats.output_count += 1
                     else:
                         for sent in sentences:
                             out_f.write(
@@ -674,7 +691,7 @@ class DialogueFormatter(BaseFormatter):
 
         data = self._load_dialogue_data(input_path, input_format)
 
-        with open(output_path, "w", encoding=self.encoding) as f:
+        with self._open_output(input_path, output_path) as f:
             for item in data:
                 self.stats.input_count += 1
 

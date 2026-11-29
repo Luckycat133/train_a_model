@@ -13,6 +13,14 @@
 
 ---
 
+## 格式化器用法
+
+使用 `python -m src.data.formatters --input input.json --output output.jsonl` 自动识别 JSON 数组、单个对象（允许前导空白和多行）与 `.jsonl` 文件；`.json` 内每行一个对象的文件也按 JSONL 读取。`--input-format json/jsonl/csv/text` 可明确指定输入格式。
+
+Python 调用保留 `src.data` 的 `JSONLFormatter`、`SentenceFormatter`、`DialogueFormatter` 及 `src.data.formatters.create_formatter` 工厂入口。`SentenceFormatter(add_metadata=True).format_file(input_path, output_path)` 为每条非空原记录新增 `sentences` 和 `sentence_count`，`output_key` 可修改句子列表字段名；输出统计为记录数，未启用元数据时按输出句子数统计。
+
+所有文件写入共享同源检查：输入与输出为同一路径、软链或硬链接别名时抛出 `ValueError`，原件不会被截断。独立输出继续采用普通覆盖写入，保留已有权限、inode 和输出软链。此检查不构成原子事务；转换失败可能留下部分输出，调用者须避免同时更改路径或另行发布成功产物。
+
 ## JSONL格式说明
 
 ### 什么是JSONL

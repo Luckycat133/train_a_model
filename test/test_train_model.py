@@ -62,7 +62,7 @@ def cleanup_test_environment(test_dir):
     except Exception as e:
         logger.error(f"清理测试环境时出错: {e}")
 
-def test_lm_dataset(test_dir):
+def check_lm_dataset(test_dir):
     """测试语言模型数据集功能"""
     logger.info("测试语言模型数据集功能...")
     
@@ -124,7 +124,7 @@ def test_lm_dataset(test_dir):
         logger.error(f"语言模型数据集功能测试失败: {e}")
         return False
 
-def test_utility_functions():
+def check_utility_functions():
     """测试工具函数"""
     logger.info("测试工具函数...")
     
@@ -153,7 +153,7 @@ def test_utility_functions():
         logger.error(f"工具函数测试失败: {e}")
         return False
 
-def test_stats_plotting(test_dir):
+def check_stats_plotting(test_dir):
     """测试统计图表绘制功能"""
     logger.info("测试统计图表绘制功能...")
     
@@ -186,7 +186,7 @@ def test_stats_plotting(test_dir):
         return False
 
 def collect_performance_data(test_dir):
-    """收集性能数据 - 复用 test_lm_dataset 的测试逻辑"""
+    """收集性能数据 - 复用 check_lm_dataset 的测试逻辑"""
     logger.info("开始收集训练模型性能数据...")
     
     try:
@@ -265,6 +265,21 @@ def summarize_performance_results(performance_data):
     logger.info(f"最佳数据访问时间配置: 上下文长度={best_access['context_length']}, 步长={best_access['stride']}")
     logger.info(f"最佳内存使用配置: 上下文长度={best_memory['context_length']}, 步长={best_memory['stride']}")
 
+
+
+# Pytest treats returned False as a pass; require each CLI check to succeed.
+def test_lm_dataset(test_dir):
+    assert check_lm_dataset(test_dir) is True
+
+
+def test_utility_functions():
+    assert check_utility_functions() is True
+
+
+def test_stats_plotting(test_dir):
+    assert check_stats_plotting(test_dir) is True
+
+
 def run_all_tests():
     """运行所有测试"""
     logger.info("开始运行所有训练模型测试...")
@@ -273,9 +288,9 @@ def run_all_tests():
     test_dir = setup_test_environment()
     
     tests = [
-        ("语言模型数据集", lambda: test_lm_dataset(test_dir)),
-        ("工具函数", test_utility_functions),
-        ("统计图表绘制", lambda: test_stats_plotting(test_dir))
+        ("语言模型数据集", lambda: check_lm_dataset(test_dir)),
+        ("工具函数", check_utility_functions),
+        ("统计图表绘制", lambda: check_stats_plotting(test_dir))
     ]
     
     results = {}
@@ -341,20 +356,22 @@ def main():
         args.all = True
     
     if args.all:
-        run_all_tests()
+        return run_all_tests()
     else:
         test_dir = setup_test_environment()
+        results = []
         try:
             if args.dataset:
-                test_lm_dataset(test_dir)
+                results.append(bool(check_lm_dataset(test_dir)))
             if args.utils:
-                test_utility_functions()
+                results.append(bool(check_utility_functions()))
             if args.plot:
-                test_stats_plotting(test_dir)
+                results.append(bool(check_stats_plotting(test_dir)))
             if args.perf:
-                collect_performance_data(test_dir)
+                results.append(bool(collect_performance_data(test_dir)))
         finally:
             cleanup_test_environment(test_dir)
+        return all(results)
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(0 if main() else 1)

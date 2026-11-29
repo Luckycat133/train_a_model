@@ -11,6 +11,7 @@ try:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
+    import torch.utils.checkpoint
 except Exception:  # pragma: no cover - fallback for test environments
     torch = None
     F = None
@@ -221,7 +222,9 @@ class MoELayer(nn.Module):
     """Mixture of Experts layer — used by DeepSeek-V3, Qwen3-MoE, Gemma-3.
 
     Routes each token to top-k experts, dramatically reducing active parameters.
-    Includes auxiliary load-balancing loss (DeepSeek-V3 style) to prevent expert collapse.
+    Includes an expert-index load-balancing auxiliary loss. Monitoring reports
+    the latest execution, including checkpoint recomputation, not accumulated
+    training statistics.
 
     Args:
         d_model: Model dimension.
@@ -283,15 +286,15 @@ class MoELayer(nn.Module):
         # Accumulate expert contributions per token
         out = torch.zeros_like(x_flat)  # [num_tokens, d_model]
 
-        # Compute load-balancing auxiliary loss (DeepSeek-V3 style)
-        # This encourages equal utilization across experts to prevent expert collapse
+        # Switch-style expert load times mean router probability. For top-k,
+        # normalize assignment counts over all token/expert selections so the
+        # loss scale is independent of batch size and the number of routes.
         token_load = router_probs.mean(dim=0)  # [num_experts]
         if self.aux_loss_coef > 0 and self.training:
-            # Fraction of routing weight assigned to each expert (after top-k)
-            weight_load = weights.sum(dim=0) / self.top_k  # [num_experts]
-            # Load-balancing loss: penalize unequal distribution
-            # Loss = sum(load_factor^2) encourages all experts to have similar load
-            aux_loss = (token_load * weight_load).sum() * self.num_experts
+            selected_load = torch.bincount(
+                indices.reshape(-1), minlength=self.num_experts,
+            ).to(router_probs.dtype) / (num_tokens * self.top_k)
+            aux_loss = (token_load * selected_load).sum() * self.num_experts
             aux_loss = aux_loss * self.aux_loss_coef
         else:
             aux_loss = torch.zeros(1, device=x.device, dtype=x.dtype)
@@ -307,7 +310,8 @@ class MoELayer(nn.Module):
                 expert_out = self.experts[expert_id](x_flat[token_mask])  # [active, d_model]
                 out[token_mask] += expert_out * expert_weights[token_mask].unsqueeze(-1)
 
-        # Update running load factor for monitoring
+        # Diagnostic snapshot only: checkpoint recomputation may write it again.
+        # Never use this buffer as an accumulated or reproducible training metric.
         with torch.no_grad():
             self.expert_load = token_load.detach() if self.training else self.expert_load
 
@@ -317,8 +321,8 @@ class MoELayer(nn.Module):
 class ModernAttention(nn.Module):
     """Modern causal attention with Flash Attention (via PyTorch SDPA), RoPE, GQA, KV Cache, and SWA.
 
-    Uses F.scaled_dot_product_attention which automatically dispatches to Flash Attention
-    on GPUs with compute capability >= 7.0 ( Volta+ ).
+    Uses F.scaled_dot_product_attention; PyTorch selects an available kernel
+    based on the device, dtype, masks, and backend support.
 
     Args:
         d_model: Model dimension.
@@ -399,9 +403,10 @@ class ModernAttention(nn.Module):
         scores = torch.matmul(q_t, k_t.transpose(-2, -1)) * scale  # [B, H, L, L]
 
         if is_causal:
-            causal_mask = torch.triu(
-                torch.ones(L, L, device=q.device, dtype=torch.bool), diagonal=1
-            )
+            key_length = k.shape[1]
+            query_positions = torch.arange(key_length - L, key_length, device=q.device)
+            key_positions = torch.arange(key_length, device=q.device)
+            causal_mask = key_positions[None, :] > query_positions[:, None]
             scores = scores.masked_fill(causal_mask, float("-inf"))
 
         if attention_mask is not None:
@@ -411,16 +416,17 @@ class ModernAttention(nn.Module):
         # An entirely masked query contributes no attention and no gradient.
         valid_rows = scores.ne(float("-inf")).any(dim=-1, keepdim=True)
         attn_weights = F.softmax(scores.masked_fill(~valid_rows, 0), dim=-1).masked_fill(~valid_rows, 0)
-        if self.training and self.attention_dropout > 0:
-            attn_weights = self.dropout(attn_weights)
+        attn_weights = F.dropout(attn_weights, p=self.attention_dropout, training=self.training)
 
         v_t = v.transpose(1, 2)  # [B, H, L, D]
         output = torch.matmul(attn_weights, v_t)  # [B, H, L, D]
         return output.transpose(1, 2)  # [B, L, H, D]
 
-    def _attend_uncached(self, q, k, v, attention_mask, is_causal):
+    def _attend(self, q, k, v, attention_mask, is_causal):
         # Projection/RoPE use [B,L,H,D]; SDPA indexes [B,H,L,D].
-        length = q.shape[1]
+        batch, length, heads, _ = q.shape
+        key_length = k.shape[1]
+        past_length = key_length - length
         attn_mask = attention_mask
         if attn_mask is not None:
             if attn_mask.ndim == 2:
@@ -429,20 +435,26 @@ class ModernAttention(nn.Module):
                 attn_mask = attn_mask[:, None, :, :]
             elif attn_mask.ndim != 4:
                 raise ValueError("Attention mask must have rank 2, 3, or 4")
+            if (attn_mask.shape[-1] != key_length or attn_mask.shape[-2] not in (1, length)
+                    or attn_mask.shape[0] not in (1, batch) or attn_mask.shape[1] not in (1, heads)):
+                raise ValueError("Attention mask must cover current queries and the full KV prefix")
             if not attn_mask.is_floating_point():
                 attn_mask = torch.zeros(attn_mask.shape, dtype=q.dtype, device=q.device).masked_fill(
                     ~attn_mask.to(device=q.device, dtype=torch.bool), float("-inf"),
                 )
             else:
                 attn_mask = attn_mask.to(device=q.device, dtype=q.dtype)
-        if self.use_sliding_window or (is_causal and attn_mask is not None):
-            positions = torch.arange(length, device=q.device)
-            offset = positions[:, None] - positions[None, :]
+        # SDPA's non-square is_causal mask is upper-left aligned; cached
+        # queries instead occupy the final positions in the complete KV prefix.
+        if self.use_sliding_window or (is_causal and (attn_mask is not None or past_length)):
+            query_positions = torch.arange(past_length, key_length, device=q.device)
+            key_positions = torch.arange(key_length, device=q.device)
+            offset = query_positions[:, None] - key_positions[None, :]
             allowed = offset >= 0 if is_causal else torch.ones_like(offset, dtype=torch.bool)
             if self.use_sliding_window:
                 allowed = allowed & (offset < self.window_size)
             if attn_mask is None:
-                attn_mask = torch.zeros((length, length), device=q.device, dtype=q.dtype)
+                attn_mask = torch.zeros((length, key_length), device=q.device, dtype=q.dtype)
             attn_mask = attn_mask.masked_fill(~allowed, float("-inf"))
             is_causal = False
 
@@ -469,11 +481,13 @@ class ModernAttention(nn.Module):
         Args:
             x: [batch_size, seq_len, d_model]
             attention_mask: Optional attention mask (e.g., for padding).
-                           Uncached masks use True/1 = allowed or additive float bias.
-                           Shape: [batch_size, 1, seq_len, seq_len] or [batch_size, seq_len].
-            is_causal: If True, apply causal masking automatically via SDPA.
+                           True/1 means allowed; floats are additive biases.
+                           Masks cover the full KV prefix and current query rows:
+                           [B, K], [B, Q, K], or [B, H/1, Q/1, K].
+            is_causal: If True, block future keys. SWA always bounds the history;
+                       when False, future keys remain allowed (legacy SWA semantics).
             use_cache: If True, return past_key_values for KV caching in generation.
-            past_key_values: Optional tuple of (k, v) from previous forward passes for KV cache.
+            past_key_values: Optional (k, v), each [B, past_len, num_kv_heads, head_dim].
 
         Returns:
             Tuple of:
@@ -492,15 +506,21 @@ class ModernAttention(nn.Module):
         k = k.view(B, L, self.num_kv_heads, self.head_dim)
         v = v.view(B, L, self.num_kv_heads, self.head_dim)
 
-        # Apply RoPE to Q and K
-        cos, sin = self.rotary(L, device=x.device)
-        q, k = self.rotary.apply_rotary_qk(q, k, cos, sin)
+        # New queries/keys retain their absolute positions after a cached prefix.
+        past_length = past_key_values[0].shape[1] if past_key_values is not None else 0
+        cos, sin = self.rotary(past_length + L, device=x.device)
+        q, k = self.rotary.apply_rotary_qk(
+            q, k, cos[past_length:past_length + L], sin[past_length:past_length + L],
+        )
 
         # Handle KV Cache: concatenate past and present K/V
         if past_key_values is not None:
             past_k, past_v = past_key_values
             k = torch.cat([past_k, k], dim=1)  # [B, past_len + L, num_kv_heads, head_dim]
             v = torch.cat([past_v, v], dim=1)  # [B, past_len + L, num_kv_heads, head_dim]
+
+        # Store compact KV heads; expansion is only an attention-kernel input.
+        present_key_values = (k, v) if use_cache else None
 
         # For GQA: expand K and V to match Q heads via repeat
         if self.num_kv_heads < self.num_heads:
@@ -509,75 +529,8 @@ class ModernAttention(nn.Module):
             k = k.repeat_interleave(reps, dim=2)  # [B, seq, num_heads, head_dim]
             v = v.repeat_interleave(reps, dim=2)  # [B, seq, num_heads, head_dim]
 
-        if not use_cache and past_key_values is None:
-            output = self._attend_uncached(q, k, v, attention_mask, is_causal)
-            return self.o_proj(output.reshape(B, L, -1)), None
-
-        # Keep the existing cache/prefill/decode path separate from uncached attention.
-        present_key_values = (k, v) if use_cache else None
-
-        # Sliding Window Attention: mask out tokens beyond window_size
-        attn_mask = attention_mask
-        use_swa_causal = is_causal
-        if self.use_sliding_window and L > 1:
-            # Create sliding window mask: each position only attends to window_size tokens before
-            seq_len = k.shape[1]
-            # Create sliding window mask
-            col_indices = torch.arange(seq_len, device=x.device).unsqueeze(0)  # [1, seq_len]
-            row_indices = torch.arange(seq_len, device=x.device).unsqueeze(1)  # [seq_len, 1]
-            # Within window
-            within_window = (col_indices <= row_indices) & (col_indices >= row_indices - self.window_size + 1)
-            if not is_causal:
-                # If not causal, also allow future positions (rare case
-                within_window = within_window | (col_indices > row_indices)
-            swa_mask = ~within_window
-            swa_mask = swa_mask.to(torch.bool)
-
-            # Combine with existing attention mask
-            if attention_mask is not None:
-                if attention_mask.dim() == 2:
-                    # [batch, seq_len] -> [batch, 1, 1, seq_len]
-                    attention_mask = attention_mask.unsqueeze(1).unsqueeze(2)
-                    attn_mask = attention_mask | swa_mask.unsqueeze(0).unsqueeze(0)
-                elif attention_mask.dim() == 3:
-                    # [batch, seq_len, seq_len] -> [batch, 1, seq_len, seq_len]
-                    attention_mask = attention_mask.unsqueeze(1)
-                    attn_mask = attention_mask | swa_mask.unsqueeze(0)
-                elif attention_mask.dim() == 4:
-                    attn_mask = attention_mask | swa_mask.unsqueeze(0).unsqueeze(0)
-                else:
-                    attn_mask = swa_mask.unsqueeze(0).unsqueeze(0)
-            else:
-                attn_mask = swa_mask.unsqueeze(0).unsqueeze(0)
-            
-            # When using SWA, we don't need to set is_causal=False because we already included it in the mask
-            use_swa_causal = False
-
-        # SDPA with Flash Attention: PyTorch 2.0+ auto-dispatches to flash_attn on CUDA
-        # No need for deprecated sdp_kernel context manager
-        if self.use_flash_attention:
-            try:
-                if attn_mask is not None:
-                    if attn_mask.dim() == 2:
-                        attn_mask = attn_mask.unsqueeze(1).unsqueeze(2)
-                    elif attn_mask.dim() == 3:
-                        attn_mask = attn_mask.unsqueeze(1)
-
-                attn_output = F.scaled_dot_product_attention(
-                    q, k, v,
-                    attn_mask=attn_mask,
-                    dropout_p=self.attention_dropout if self.training else 0.0,
-                    is_causal=use_swa_causal,
-                )
-            except (RuntimeError, AssertionError):
-                # Fallback for CPU or unsupported hardware
-                attn_output = self._naive_attention(q, k, v, attn_mask, use_swa_causal)
-        else:
-            attn_output = self._naive_attention(q, k, v, attn_mask, use_swa_causal)
-
-        # Reshape and project output
-        attn_output = attn_output.contiguous().view(B, L, -1)  # [B, L, num_heads * head_dim]
-        return self.o_proj(attn_output), present_key_values
+        output = self._attend(q, k, v, attention_mask, is_causal)
+        return self.o_proj(output.reshape(B, L, -1)), present_key_values
 
 
 class MultiHeadLatentAttention(nn.Module):
@@ -839,6 +792,8 @@ class SimpleTransformer(nn.Module):
         use_mla: bool = False,
         mla_latent_dim: int = MLA_LATENT_DIM,
         mla_num_latent_heads: int = MLA_NUM_LATENT_HEADS,
+        gradient_checkpointing: Optional[bool] = None,
+        gradient_checkpointing_ratio: float = 1.0,
     ) -> None:
         super().__init__()
         if use_mla and mode != "modern":
@@ -847,7 +802,9 @@ class SimpleTransformer(nn.Module):
         self.mla_config = ({"use_mla": True, "mla_latent_dim": mla_latent_dim,
                             "mla_num_latent_heads": mla_num_latent_heads} if use_mla else None)
         self.d_model = d_model
-        self.use_checkpoint = use_checkpoint
+        self.gradient_checkpointing = (use_checkpoint if gradient_checkpointing is None
+                                       else gradient_checkpointing)
+        self.set_gradient_checkpointing_ratio(gradient_checkpointing_ratio)
         self.use_weight_tying = use_weight_tying
         self._tied_weights = False
 
@@ -896,6 +853,33 @@ class SimpleTransformer(nn.Module):
             self.tie_weights()
 
         self._init_parameters()
+
+    @property
+    def use_checkpoint(self) -> bool:
+        """Compatibility alias for the single activation-checkpoint switch."""
+        return self.gradient_checkpointing
+
+    @use_checkpoint.setter
+    def use_checkpoint(self, enabled: bool) -> None:
+        self.gradient_checkpointing = enabled
+
+    def enable_gradient_checkpointing(self) -> None:
+        self.gradient_checkpointing = True
+
+    def disable_gradient_checkpointing(self) -> None:
+        self.gradient_checkpointing = False
+
+    def set_gradient_checkpointing_ratio(self, ratio: float) -> None:
+        """Checkpoint the first floor(layer_count * ratio) modern blocks.
+
+        Legacy mode checkpoints its encoder as one unit, so only 0 and 1
+        are supported. A zero ratio disables recomputation in either mode.
+        """
+        if not 0.0 <= ratio <= 1.0:
+            raise ValueError("gradient checkpointing ratio must be between 0 and 1")
+        if self.mode == "legacy" and ratio not in (0.0, 1.0):
+            raise ValueError("legacy checkpointing ratio must be 0 or 1")
+        self.gradient_checkpointing_ratio = ratio
 
     def _init_parameters(self) -> None:
         """Initialize model weights using modern best practices (2024-2026).
@@ -978,21 +962,26 @@ class SimpleTransformer(nn.Module):
         if self.mode == "legacy":
             src = self.embedding(src) * math.sqrt(self.d_model)
             src = self.pos_encoder(src)
-            if self.use_checkpoint:
+            causal_mask = torch.triu(
+                torch.ones(src.shape[1], src.shape[1], device=src.device, dtype=torch.bool), diagonal=1,
+            )
+            if (self.training and torch.is_grad_enabled()
+                    and self.gradient_checkpointing and self.gradient_checkpointing_ratio > 0):
                 # Use gradient checkpointing for memory-efficient training
                 output = torch.utils.checkpoint.checkpoint(
-                    self.transformer_encoder, src, use_reentrant=False
+                    self.transformer_encoder, src, mask=causal_mask, is_causal=True, use_reentrant=False
                 )
             else:
-                output = self.transformer_encoder(src)
+                output = self.transformer_encoder(src, mask=causal_mask, is_causal=True)
         else:
             src = self.embedding(src)
             checkpoint_blocks = (self.training and torch.is_grad_enabled()
-                                 and getattr(self, "gradient_checkpointing", False)
+                                 and self.gradient_checkpointing
                                  and not use_cache and past_key_values is None)
             new_past_key_values = []
+            checkpoint_count = int(len(self.transformer_blocks) * self.gradient_checkpointing_ratio)
             for i, block in enumerate(self.transformer_blocks):
-                if checkpoint_blocks:
+                if checkpoint_blocks and i < checkpoint_count:
                     # Non-reentrant checkpoint supports the block's tuple (including aux loss).
                     src, present_i, aux_loss = torch.utils.checkpoint.checkpoint(
                         block, src, attention_mask, use_reentrant=False,

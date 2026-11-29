@@ -2,7 +2,9 @@
 # -*- coding: utf-8 -*-
 """
 分词器(tokenizer.py)测试脚本
-用于全面测试分词器的功能、性能和边界条件
+用于测试分词器的功能、性能和边界条件。
+train() 是兼容 no-op，性能数据不代表词表学习；整数 ID 的 roundtrip
+使用 build_tokenizer_from_data 构建字表并通过 save/load 加载。
 """
 
 import os
@@ -77,10 +79,20 @@ def test_text_type_processing(text_type, text_input, expected_tokens):
     ("VeryLongStringWithoutSpaces"*100, ["VeryLongStringWithoutSpaces"*100]),
     ("   LeadingAndTrailingSpaces   ", ["LeadingAndTrailingSpaces"]),
 ])
-def test_edge_cases(text_input, expected_tokens):
-    """测试边界条件和特殊字符"""
-    tokenizer = ClassicalTokenizer()
+def test_edge_cases(text_input, expected_tokens, tmp_path):
+    """Known phrases come from an explicit dictionary, not an implicit default."""
+    dictionary_path = tmp_path / "phrases.txt"
+    dictionary_path.write_text("\n".join([
+        *ClassicalTokenizer._DEFAULT_DICT, "中文", "特殊字符测试",
+    ]), encoding="utf-8")
+    # dictionary_path is a compatibility attribute; dictionary= is the real input.
+    tokenizer = ClassicalTokenizer(dictionary=dictionary_path.read_text(encoding="utf-8").splitlines())
     assert tokenizer.tokenize(text_input) == expected_tokens
+
+
+def test_unknown_chinese_phrases_fall_back_to_characters():
+    tokenizer = ClassicalTokenizer(dictionary=["已知词"])
+    assert tokenizer.tokenize("已知词中文") == ["已知词", "中", "文"]
 
 def setup_test_environment(dry_run=False):
     """设置测试环境，创建必要的目录和文件
@@ -298,7 +310,7 @@ def simple_test(dry_run=False):
     
     return success
 
-def test_basic_functionality(test_files, dry_run=False):
+def check_basic_functionality(test_files, dry_run=False):
     """测试分词器基本功能
     
     Args:
@@ -342,7 +354,7 @@ def test_basic_functionality(test_files, dry_run=False):
             logger.error("分词器训练失败")
             return False
         
-        logger.info(f"分词器训练耗时: {train_time:.4f} 秒")
+        logger.info(f"train() 兼容调用耗时（不构建词表）: {train_time:.4f} 秒")
         
         # 测试分词功能
         test_texts = [
@@ -353,6 +365,18 @@ def test_basic_functionality(test_files, dry_run=False):
         # 在非dry_run模式下添加更多测试文本
         if not dry_run:
             test_texts.append("落霞与孤鹜齐飞")
+            # train() is a documented no-op. Exercise the actual character-vocab
+            # builder and save/load contract before testing known-text round trips.
+            from build_tokenizer import build_tokenizer_from_data
+            fixture_path = test_files["small_corpus_path"].parent / "roundtrip.jsonl"
+            fixture_path.write_text("".join(
+                json.dumps({"text": text}, ensure_ascii=False) + "\n" for text in test_texts
+            ), encoding="utf-8")
+            built = build_tokenizer_from_data(fixture_path)
+            vocab_path = fixture_path.with_suffix(".vocab.json")
+            built.save(vocab_path)
+            tokenizer.load(vocab_path)
+            assert tokenizer.token_to_id == built.token_to_id
         
         for text in test_texts:
             # 编码
@@ -370,6 +394,8 @@ def test_basic_functionality(test_files, dry_run=False):
             else:
                 # 实际执行分词
                 tokens = tokenizer.encode(text)
+                assert tokens and all(type(token) is int for token in tokens)
+                assert tokenizer.token_to_id["<unk>"] not in tokens
                 encode_time = time.time() - start_time
             
             # 解码
@@ -382,6 +408,7 @@ def test_basic_functionality(test_files, dry_run=False):
             else:
                 # 实际执行解码
                 decoded = tokenizer.decode(tokens)
+                assert decoded == text
                 decode_time = time.time() - start_time
             
             logger.info(f"测试文本: '{text}'")
@@ -401,7 +428,7 @@ def test_basic_functionality(test_files, dry_run=False):
         logger.error(f"分词器基本功能测试失败: {e}")
         return False
 
-def test_performance(test_files, dry_run=False):
+def check_performance(test_files, dry_run=False):
     """测试分词器性能
     
     Args:
@@ -443,7 +470,7 @@ def test_performance(test_files, dry_run=False):
             logger.error("分词器训练失败")
             return False
         
-        logger.info(f"中型语料训练耗时: {train_time:.4f} 秒")
+        logger.info(f"train() 兼容调用耗时（不构建词表）: {train_time:.4f} 秒")
         
         # 性能测试 - 单个文本分词
         test_text = "春风又绿江南岸，明月何时照我还。千里江山如画，风景独好。" * (2 if dry_run else 10)
@@ -561,7 +588,7 @@ def test_performance(test_files, dry_run=False):
         logger.error(f"分词器性能测试失败: {e}")
         return False, None
 
-def test_edge_cases(test_files, dry_run=False):
+def check_edge_case_files(test_files, dry_run=False):
     """测试分词器边界条件
     
     Args:
@@ -686,7 +713,7 @@ def test_edge_cases(test_files, dry_run=False):
         logger.error(f"分词器边界条件测试失败: {e}")
         return False
 
-def test_jsonl_processing(test_files, dry_run=False):
+def check_jsonl_processing(test_files, dry_run=False):
     """测试JSONL文件处理
     
     Args:
@@ -977,6 +1004,25 @@ def collect_performance_data(dry_run=False):
         # 清理测试环境
         cleanup_test_environment(test_dir)
 
+# Keep benchmark return values for the CLI, but fail pytest on false results.
+def test_basic_functionality(test_files):
+    assert check_basic_functionality(test_files) is True
+
+
+def test_performance(test_files):
+    passed, measurements = check_performance(test_files)
+    assert passed is True
+    assert measurements is not None
+
+
+def test_edge_case_files(test_files):
+    assert check_edge_case_files(test_files) is True
+
+
+def test_jsonl_processing(test_files):
+    assert check_jsonl_processing(test_files) is True
+
+
 def run_all_tests(dry_run=False):
     """运行所有测试
     
@@ -991,10 +1037,10 @@ def run_all_tests(dry_run=False):
     test_dir, test_files = setup_test_environment(dry_run=dry_run)
     
     tests = [
-        ("基本功能", lambda: test_basic_functionality(test_files, dry_run=dry_run)),
-        ("性能测试", lambda: test_performance(test_files, dry_run=dry_run)),
-        ("边界条件", lambda: test_edge_cases(test_files, dry_run=dry_run)),
-        ("JSONL处理", lambda: test_jsonl_processing(test_files, dry_run=dry_run))
+        ("基本功能", lambda: check_basic_functionality(test_files, dry_run=dry_run)),
+        ("性能测试", lambda: check_performance(test_files, dry_run=dry_run)),
+        ("边界条件", lambda: check_edge_case_files(test_files, dry_run=dry_run)),
+        ("JSONL处理", lambda: check_jsonl_processing(test_files, dry_run=dry_run))
     ]
     
     results = {}
@@ -1078,24 +1124,27 @@ def main():
     dry_run = args.dry_run
     
     if args.simple:
-        simple_test(dry_run=dry_run)
+        return simple_test(dry_run=dry_run)
     elif args.all:
-        run_all_tests(dry_run=dry_run)
+        return run_all_tests(dry_run=dry_run)
     else:
         test_dir, test_files = setup_test_environment(dry_run=dry_run)
+        results = []
         try:
             if args.basic:
-                test_basic_functionality(test_files, dry_run=dry_run)
+                results.append(bool(check_basic_functionality(test_files, dry_run=dry_run)))
             if args.perf:
-                test_performance(test_files, dry_run=dry_run)
+                result = check_performance(test_files, dry_run=dry_run)
+                results.append(bool(result[0] if isinstance(result, tuple) else result))
             if args.edge:
-                test_edge_cases(test_files, dry_run=dry_run)
+                results.append(bool(check_edge_case_files(test_files, dry_run=dry_run)))
             if args.jsonl:
-                test_jsonl_processing(test_files, dry_run=dry_run)
+                results.append(bool(check_jsonl_processing(test_files, dry_run=dry_run)))
             if args.collect:
-                collect_performance_data(dry_run=dry_run)
+                results.append(bool(collect_performance_data(dry_run=dry_run)))
         finally:
             cleanup_test_environment(test_dir)
+        return all(results)
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(0 if main() else 1)

@@ -8,39 +8,18 @@ Tests cover:
 - Trainer factory functions
 """
 
-import json
-import os
-import sys
-import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-from unittest.mock import MagicMock
 
 import pytest
 
 
-class MockTokenizer:
-    """Mock tokenizer for testing."""
+TRAINING_SOURCE = Path(__file__).resolve().parents[1] / "src" / "training"
 
-    def __init__(self, vocab_size: int = 1000):
-        self.vocab_size = vocab_size
-        self.token_to_id = {f"token_{i}": i for i in range(vocab_size)}
-        self.id_to_token = {i: f"token_{i}" for i in range(vocab_size)}
-        self.eos_id = 0
-        self.pad_id = 1
-        self.bos_id = 2
 
-    def encode(self, text: str, max_length: Optional[int] = None, truncation: bool = False) -> List[int]:
-        tokens = [self.bos_id] + [i % self.vocab_size for i in range(len(text))]
-        if max_length and len(tokens) > max_length:
-            if truncation:
-                tokens = tokens[:max_length]
-            else:
-                tokens = tokens + [self.eos_id] * (max_length - len(tokens))
-        return tokens
-
-    def decode(self, token_ids: List[int]) -> str:
-        return " ".join(self.id_to_token.get(i, "<unk>") for i in token_ids)
+@pytest.fixture(autouse=True)
+def isolated_working_directory(tmp_path, monkeypatch):
+    """Source-contract checks must not depend on the checkout or working directory."""
+    monkeypatch.chdir(tmp_path)
 
 
 class TestModuleStructure:
@@ -48,15 +27,15 @@ class TestModuleStructure:
 
     def test_module_files_exist(self):
         """Test that all module files exist."""
-        assert Path("/workspace/src/training/__init__.py").exists()
-        assert Path("/workspace/src/training/base_trainer.py").exists()
-        assert Path("/workspace/src/training/pretrain.py").exists()
-        assert Path("/workspace/src/training/sft_trainer.py").exists()
-        assert Path("/workspace/src/training/rl_trainer.py").exists()
+        assert (TRAINING_SOURCE / "__init__.py").exists()
+        assert (TRAINING_SOURCE / "base_trainer.py").exists()
+        assert (TRAINING_SOURCE / "pretrain.py").exists()
+        assert (TRAINING_SOURCE / "sft_trainer.py").exists()
+        assert (TRAINING_SOURCE / "rl_trainer.py").exists()
 
     def test_training_init_imports(self):
         """Test that training __init__.py can be read."""
-        init_path = Path("/workspace/src/training/__init__.py")
+        init_path = (TRAINING_SOURCE / "__init__.py")
         content = init_path.read_text()
         assert "__version__" in content
         assert "BaseTrainer" in content
@@ -67,7 +46,7 @@ class TestModuleStructure:
 
     def test_base_trainer_has_required_classes(self):
         """Test that base_trainer.py has required classes."""
-        content = Path("/workspace/src/training/base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
         assert "class TrainingConfig" in content
         assert "class TrainingStats" in content
         assert "class CheckpointManager" in content
@@ -76,14 +55,14 @@ class TestModuleStructure:
 
     def test_pretrain_has_causal_lm_trainer(self):
         """Test that pretrain.py has CausalLanguageModelTrainer."""
-        content = Path("/workspace/src/training/pretrain.py").read_text()
+        content = (TRAINING_SOURCE / "pretrain.py").read_text()
         assert "class CausalLanguageModelTrainer" in content
         assert "class CausalLMTrainingConfig" in content
         assert "def create_pretrain_trainer" in content
 
     def test_sft_trainer_has_required_classes(self):
         """Test that sft_trainer.py has required classes."""
-        content = Path("/workspace/src/training/sft_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "sft_trainer.py").read_text()
         assert "class SFTTrainer" in content
         assert "class SFTConfig" in content
         assert "class InstructionResponseDataset" in content
@@ -91,7 +70,7 @@ class TestModuleStructure:
 
     def test_rl_trainer_has_required_classes(self):
         """Test that rl_trainer.py has required classes."""
-        content = Path("/workspace/src/training/rl_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "rl_trainer.py").read_text()
         assert "class RLConfig" in content
         assert "class DPOTrainer" in content
         assert "class GRPOTrainer" in content
@@ -104,14 +83,14 @@ class TestBaseTrainerInterface:
 
     def test_base_trainer_abstract_methods(self):
         """Test that BaseTrainer has required abstract methods."""
-        content = Path("/workspace/src/training/base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
         assert "@abstractmethod" in content
         assert "def compute_loss" in content
         assert "def build_model" in content
 
     def test_base_trainer_has_common_methods(self):
         """Test that BaseTrainer has common training methods."""
-        content = Path("/workspace/src/training/base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
         common_methods = [
             "def fit",
             "def training_step",
@@ -126,7 +105,7 @@ class TestBaseTrainerInterface:
 
     def test_checkpoint_manager_methods(self):
         """Test CheckpointManager has required methods."""
-        content = Path("/workspace/src/training/base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
         assert "def save" in content
         assert "def load" in content
         assert "def find_latest" in content
@@ -137,7 +116,7 @@ class TestTrainingConfig:
 
     def test_config_has_training_attributes(self):
         """Test TrainingConfig has required training attributes."""
-        content = Path("/workspace/src/training/base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
         required_attrs = [
             "context_length",
             "batch_size",
@@ -154,7 +133,7 @@ class TestTrainingConfig:
 
     def test_config_from_dict_method(self):
         """Test TrainingConfig has from_dict method."""
-        content = Path("/workspace/src/training/base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
         assert "def from_dict" in content
 
 
@@ -163,7 +142,7 @@ class TestCausalLanguageModelTrainer:
 
     def test_causal_lm_trainer_methods(self):
         """Test CausalLM trainer has required methods."""
-        content = Path("/workspace/src/training/pretrain.py").read_text()
+        content = (TRAINING_SOURCE / "pretrain.py").read_text()
         required_methods = [
             "def build_model",
             "def compute_loss",
@@ -174,12 +153,12 @@ class TestCausalLanguageModelTrainer:
 
     def test_causal_lm_uses_simple_transformer(self):
         """Test CausalLM trainer uses SimpleTransformer."""
-        content = Path("/workspace/src/training/pretrain.py").read_text()
+        content = (TRAINING_SOURCE / "pretrain.py").read_text()
         assert "SimpleTransformer" in content
 
     def test_causal_lm_supports_label_smoothing(self):
         """Test CausalLM supports label smoothing."""
-        content = Path("/workspace/src/training/pretrain.py").read_text()
+        content = (TRAINING_SOURCE / "pretrain.py").read_text()
         assert "label_smoothing" in content
 
 
@@ -188,7 +167,7 @@ class TestSFTTrainer:
 
     def test_sft_trainer_methods(self):
         """Test SFT trainer has required methods."""
-        content = Path("/workspace/src/training/sft_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "sft_trainer.py").read_text()
         required_methods = [
             "def build_model",
             "def compute_loss",
@@ -199,12 +178,12 @@ class TestSFTTrainer:
 
     def test_instruction_dataset_class(self):
         """Test InstructionResponseDataset class exists."""
-        content = Path("/workspace/src/training/sft_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "sft_trainer.py").read_text()
         assert "class InstructionResponseDataset" in content
 
     def test_sft_supports_response_loss_only(self):
         """Test SFT supports response-only loss."""
-        content = Path("/workspace/src/training/sft_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "sft_trainer.py").read_text()
         assert "response_loss_only" in content
 
 
@@ -213,7 +192,7 @@ class TestRLTrainer:
 
     def test_dpo_trainer_methods(self):
         """Test DPO trainer has required methods."""
-        content = Path("/workspace/src/training/rl_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "rl_trainer.py").read_text()
         required_methods = [
             "def build_model",
             "def compute_loss",
@@ -224,7 +203,7 @@ class TestRLTrainer:
 
     def test_grpo_trainer_methods(self):
         """Test GRPO trainer has required methods."""
-        content = Path("/workspace/src/training/rl_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "rl_trainer.py").read_text()
         required_methods = [
             "def _sample_responses",
             "def compute_advantages",
@@ -234,18 +213,18 @@ class TestRLTrainer:
 
     def test_preference_dataset_class(self):
         """Test PreferenceDataset class exists."""
-        content = Path("/workspace/src/training/rl_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "rl_trainer.py").read_text()
         assert "class PreferenceDataset" in content
 
     def test_dpo_loss_implementation(self):
         """Test DPO loss is implemented."""
-        content = Path("/workspace/src/training/rl_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "rl_trainer.py").read_text()
         assert "def compute_loss" in content
         assert "logsigmoid" in content or "log_sigmoid" in content.lower()
 
     def test_grpo_advantage_computation(self):
         """Test GRPO advantage computation."""
-        content = Path("/workspace/src/training/rl_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "rl_trainer.py").read_text()
         assert "def compute_advantages" in content
 
 
@@ -254,17 +233,17 @@ class TestFactoryFunctions:
 
     def test_create_pretrain_trainer_exists(self):
         """Test create_pretrain_trainer function exists."""
-        content = Path("/workspace/src/training/pretrain.py").read_text()
+        content = (TRAINING_SOURCE / "pretrain.py").read_text()
         assert "def create_pretrain_trainer" in content
 
     def test_create_sft_trainer_exists(self):
         """Test create_sft_trainer function exists."""
-        content = Path("/workspace/src/training/sft_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "sft_trainer.py").read_text()
         assert "def create_sft_trainer" in content
 
     def test_create_rl_trainer_exists(self):
         """Test create_rl_trainer function exists."""
-        content = Path("/workspace/src/training/rl_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "rl_trainer.py").read_text()
         assert "def create_rl_trainer" in content
 
 
@@ -273,7 +252,7 @@ class TestSignalHandling:
 
     def test_signal_handlers_defined(self):
         """Test signal handlers are defined."""
-        content = Path("/workspace/src/training/base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
         assert "signal.SIGINT" in content or "SIGINT" in content
         assert "signal.SIGTERM" in content or "SIGTERM" in content
         assert "TERMINATE_TRAINING" in content
@@ -285,13 +264,13 @@ class TestMixedPrecision:
 
     def test_amp_support_in_base_trainer(self):
         """Test AMP is supported in BaseTrainer."""
-        content = Path("/workspace/src/training/base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
         assert "autocast" in content
         assert "GradScaler" in content or "scaler" in content
 
     def test_bf16_fp16_dtype(self):
         """Test BF16/FP16 dtype support."""
-        content = Path("/workspace/src/training/base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
         assert "bf16" in content.lower() or "bfloat16" in content.lower()
         assert "fp16" in content.lower() or "float16" in content.lower()
 
@@ -301,12 +280,12 @@ class TestGradientAccumulation:
 
     def test_accumulation_steps_config(self):
         """Test accumulation_steps is configured."""
-        content = Path("/workspace/src/training/base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
         assert "accumulation_steps" in content
 
     def test_accumulation_logic(self):
         """Test gradient accumulation logic exists."""
-        content = Path("/workspace/src/training/base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
         assert "backward" in content
 
 
@@ -315,7 +294,7 @@ class TestEarlyStopping:
 
     def test_early_stopping_config(self):
         """Test early stopping is configured."""
-        content = Path("/workspace/src/training/base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
         assert "early_stopping" in content.lower()
         assert "patience" in content
 

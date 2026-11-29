@@ -1,334 +1,84 @@
-# 实验平台使用指南
+# 实验使用指南
 
-本指南详细介绍如何使用灵猫墨韵项目的实验平台进行各种训练实验，包括预训练、SFT微调和评估。
+更新：2026-11-29。项目定位为 **Experimental — Preparing for Archive**。本指南区分公开 CLI、原型 trainer 和已执行的工程验收；当前结果见[实验报告](../../EXPERIMENT_REPORT.md)，验收要求见 [G0–G6](../development/VALIDATION.md)。
 
-## 目录结构
+旧版指南中的固定加速倍数、显存节省比例、千卡线性扩展及硬件推荐没有本仓库实测依据，已移除。是否启用优化取决于对应代码路径和数值、设备验收，不应一次打开所有开关。
 
-```
-docs/experiments/
-├── README.md         # 本文档 - 总体使用指南
-├── quickstart.md     # 快速开始教程
-└── (更多文档持续添加中...)
-```
+## 公开 CPU 训练入口
 
-## 实验类型概述
+从仓库根目录执行：
 
-### 1. 预训练 (Pretraining)
-
-预训练阶段在大规模语料上训练基础语言模型，学习通用语言表示。
-
-**配置文件**: [config/pretrain.yaml](../../config/pretrain.yaml)
-
-**主要特点**:
-- 使用大规模文本语料
-- 较长的上下文长度 (512-1024)
-- 较高的学习率和更多epoch
-- 支持现代Transformer架构 (RoPE、SwiGLU、GQA)
-
-**适用场景**:
-- 从头训练基础模型
-- 继续训练已有的预训练模型
-- 扩充模型知识
-
-### 2. 有监督微调 (SFT)
-
-在特定任务数据上进行微调，使模型适应具体应用场景。
-
-**配置文件**: [config/sft.yaml](../../config/sft.yaml)
-
-**主要特点**:
-- 使用结构化指令数据
-- 较短的上下文长度 (256-512)
-- 较低的学习率
-- 较少的epoch数
-- 支持标签平滑
-
-**适用场景**:
-- 指令跟随能力训练
-- 对话系统微调
-- 特定领域适应
-
-### 3. 强化学习 (RL)
-
-使用强化学习方法进一步优化模型输出质量。
-
-**配置文件**: [config/rl.yaml](../../config/rl.yaml)
-
-**主要特点**:
-- 支持PPO算法
-- 奖励模型和参考模型
-- KL散度约束
-- GAE优势估计
-
-**适用场景**:
-- 人类偏好对齐
-- 强化学习调优
-- 质量提升优化
-
-## 配置系统
-
-### Schema定义
-
-配置系统使用Pydantic进行参数验证，确保配置的合法性和完整性。
-
-主要配置类:
-
-- `ModelConfig` - 模型架构配置
-- `TrainingConfig` - 训练超参数配置
-- `DatasetConfig` - 数据集配置
-- `MemoryConfig` - 内存和性能配置
-- `RLConfig` - 强化学习配置
-
-详见: [src/config/schema.py](../../src/config/schema.py)
-
-### 验证工具
-
-使用验证器确保配置正确:
-
-```python
-from src.config.validator import load_and_validate_config
-
-is_valid, config, warnings = load_and_validate_config(
-    "config/pretrain.yaml",
-    experiment_type="pretrain",
-    strict=True
-)
+```bash
+python -m pip install -r requirements.txt
+python -m src.run --help
+python -m src.run --quick --no_cuda
 ```
 
-详见: [src/config/validator.py](../../src/config/validator.py)
+`--quick` 使用随仓微型数据，只验证读取、真实更新和保存流程，不下载全量语料，也不代表模型质量。输出默认进入已忽略的 `quick_runs/`。使用自己的 JSONL 与隔离输出目录：
 
-## 训练流程
+```bash
+python -m src.run --train your-data.jsonl --epochs 1 --save_dir quick_runs/custom
+```
 
-### 基本训练流程
+恢复时优先提供确定的 checkpoint：
 
-1. **准备数据**
-   - 准备训练语料
-   - 运行分词器
-   - 格式化数据
+```bash
+python -m src.run --train your-data.jsonl --resume_from quick_runs/custom/model_epoch_1.pt --save_dir quick_runs/custom
+```
 
-2. **配置实验**
-   - 选择或创建配置文件
-   - 验证配置有效性
-   - 调整超参数
+已验收范围是完成 epoch 边界的恢复，不是任意 batch 的中途恢复。参数、词表及数据需与 checkpoint 匹配；不要把只加载参数的 warm start 称为精确续训。
 
-3. **执行训练**
-   - 启动训练脚本
-   - 监控训练过程
-   - 保存检查点
+## 实验分支与配置
 
-4. **评估模型**
-   - 运行评估脚本
-   - 分析指标结果
-   - 生成样本
+| 入口 | 配置与边界 |
+|---|---|
+| `python -m src.run` | [argparse 参数](../../src/run.py) 和平铺 YAML；CLI 显式参数优先。支持现代模型的可选 MLA，不提供 SFT/RL 子命令。 |
+| `src.training.pretrain` | 独立原型 trainer；不能以其配置示例推定公开 CLI 能识别同名参数。 |
+| `SFTTrainer.from_pretrained` | 从来源明确的 checkpoint 初始化；[CPU 回归](../../tests/test_sft_cpu_smoke.py) 验证初始权重身份、response-only 损失、更新和重新加载。 |
+| `src.training.rl_trainer` | DPO/GRPO 原型；类与配置存在不代表偏好对齐、PPO或模型收益已验收。 |
+| [嵌套配置 schema](../../src/config/schema.py) | 与 [BaseTrainer 的 TrainingConfig](../../src/training/base_trainer.py) 是不同契约，字段不能直接互换。 |
 
-## 高级功能
+[预训练配置](../../config/pretrain.yaml)、[SFT 配置](../../config/sft.yaml)、[RL 配置](../../config/rl.yaml) 与 [validator](../../src/config/validator.py) 保留为原型入口参考。先确认调用者实际读取哪些字段，避免将未消费的 YAML 当作已生效设置。共享常量来自 `src/config/_defaults.py`，旧文件加载入口保留各自明确的默认值。
+
+## 可选执行策略
 
 ### 梯度检查点
 
-减少内存占用，以计算换内存:
+模型支持 `use_checkpoint` 兼容入口与 `gradient_checkpointing` 开关。现代模型按 `gradient_checkpointing_ratio` 对最前面的 `floor(层数 × 比例)` 层重算；比例范围为 0–1。legacy encoder 仅支持整段开启/关闭（比例 1/0），不提供虚构的逐层开关。
 
-```yaml
-training:
-  use_gradient_checkpointing: true
+原型 `TrainingConfig` 使用 `use_gradient_checkpointing` 与 `gradient_checkpointing_ratio`。例如在配置对象上设置：
+
+```python
+from src.training.base_trainer import TrainingConfig
+
+config = TrainingConfig(
+    use_gradient_checkpointing=True,
+    gradient_checkpointing_ratio=0.5,
+)
 ```
 
-### 混合精度训练
+这仅构造原型 trainer 的配置，不会自动修改公开 CLI 或已有模型。训练时还需由对应 trainer 应用。eval 与 no-grad 路径不执行重算，现代模型的缓存解码也绕过重算。CPU 前向/梯度一致性检查不能证明 GPU 显存节省比例。
 
-加速训练并减少显存:
+### 编译
 
-```yaml
-training:
-  use_amp: true
-```
+模型遵循 PyTorch `nn.Module.compile`，不提供旧测试假定的私有 `_compiled`、`decompile()` 或额外返回模型对象。原型 `TrainingConfig` 使用 `compile_model`、`compile_mode` 和 `compile_backend`；schema 中的 `use_compile` 是另一入口的字段。
 
-### 夜间模式
+使用 CPU `eager` backend 的回归用于验证调用、输出和梯度契约，不代表 Inductor/CUDA 加速。真实后端需另外记录冷启动、稳态速度、硬件及数值差异。
 
-自动调整资源使用:
+### Accelerate、AMP 与设备
 
-```yaml
-night_mode:
-  enabled: true
-  start_hour: 21
-  end_hour: 8
-  batch_divisor: 2
-```
+Accelerate 是原型 trainer 的可选依赖，公开 CLI 并不因此自动支持多卡。CPU 单进程验证、GPU 混合精度和多进程 DDP 应分别给出结果。当前 `accelerate==1.16.0` 回归使用真实 CPU 参数更新、积累和完成 epoch 的精确恢复；整仓候选为430通过、1项CUDA性能测试跳过。分母缺省为microbatch等权，显式 `loss_weight` 必须为正有限值，已有SFT `num_tokens` 可作为分母。Accelerate恢复要求带manifest的本项目epoch目录；调用方仍须保证语料身份不变，loader形状和checkpoint校验和不能识别同形状语料内容变化。GPU、多进程与手动trainer精确恢复不在此验收范围，环境和结果见实验报告。
 
-### 权重绑定
+选择 AMP、batch、上下文长度和重算策略时，先跑同一小数据的基线并测量当前设备峰值；没有实测证据时不承诺固定速度或内存收益。数据、预算与停止条件未明确时，不启动无上限训练。
 
-减少参数量:
+## 复现记录与交付
 
-```yaml
-model:
-  use_weight_tying: true
-```
+每次运行记录源码 commit、Python/PyTorch/可选库版本、设备与精度、seed、解析后的配置、数据与 tokenizer 身份、训练/验证划分、参数更新数及输出路径。日志和文件命名以实际调用路径为准，不能仅从示例目录推定已保存。
 
-## 2025-2026最佳实践
-
-本节介绍2025-2026年大模型训练领域的最新优化技术和最佳实践，帮助您最大化训练效率。
-
-### 核心优化技术
-
-#### 1. HuggingFace Accelerate
-
-Accelerate是HuggingFace提供的分布式训练库，提供开箱即用的多GPU/TPU支持：
-
-```yaml
-# 启用Accelerate
-training:
-  use_accelerate: true
-  accelerator_config:
-    distributed_type: "multi_gpu"
-    mixed_precision: "bf16"
-    gradient_accumulation_steps: 4
-```
-
-**优势**：
-- 自动处理设备放置和分布式训练
-- 支持单GPU到数千GPU的线性扩展
-- 统一的混合精度接口
-- 与HuggingFace生态无缝集成
-
-#### 2. torch.compile
-
-PyTorch 2.0+的编译优化，将Python代码 JIT 编译为优化内核：
-
-```yaml
-training:
-  use_compile: true
-  compile_mode: "default"  # default | reduce-overhead | max-autotune
-```
-
-**优势**：
-- 内核融合减少内存访问
-- 动态形状支持
-- 最高可达1.5x加速
-
-#### 3. Gradient Checkpointing
-
-以计算换内存，适用于大模型训练：
-
-```yaml
-training:
-  use_gradient_checkpointing: true
-  checkpoint_every_n_layers: 1
-```
-
-**优势**：
-- 显存节省50-60%
-- 允许更大batch size
-- 轻微计算开销（约20-30%）
-
-### 性能对比表格
-
-| 优化技术 | 速度提升 | 显存节省 | 适用场景 |
-|---------|---------|---------|---------|
-| BF16 AMP | 1.5-2x | 40-50% | 全场景 |
-| torch.compile | 1.2-1.5x | - | 推理优化 |
-| Fused AdamW | 1.2-1.3x | - | 优化器更新 |
-| Gradient Checkpointing | 1x | 50-60% | 大模型 |
-| Accelerate | 线性扩展 | - | 多GPU训练 |
-
-### 快速配置示例
-
-```yaml
-# 高性能配置（推荐）
-training:
-  use_amp: true
-  amp_dtype: "bf16"
-  use_compile: true
-  use_gradient_checkpointing: true
-  use_fused_adamw: true
-
-# 快速训练配置
-training:
-  use_amp: true
-  amp_dtype: "fp16"
-  use_gradient_checkpointing: true
-
-# 多GPU配置
-training:
-  use_accelerate: true
-  accelerator_config:
-    distributed_type: "multi_gpu"
-    mixed_precision: "bf16"
-```
-
-### 推荐硬件配置
-
-| GPU配置 | 推荐优化 | 预期性能 |
-|---------|---------|---------|
-| RTX 3090/4090 | BF16 + 梯度检查点 | 基础性能 |
-| A100 40GB | 全优化开启 | 最佳性能 |
-| 多卡A100/H100 | Accelerate | 线性扩展 |
-
-## 实验追踪
-
-### 日志记录
-
-训练日志自动保存到:
-
-```
-logs/
-├── pretrain/
-│   └── events.*
-├── sft/
-│   └── events.*
-└── rl/
-    └── events.*
-```
-
-### 检查点保存
-
-自动保存模型检查点:
-
-```
-model_weights/
-├── pretrain/
-│   ├── checkpoint_epoch_1.pt
-│   ├── checkpoint_epoch_2.pt
-│   └── best_model.pt
-└── sft/
-    └── ...
-```
-
-### 实验配置
-
-建议保存实验配置用于复现:
-
-```bash
-cp config/pretrain.yaml logs/pretrain/config.yaml
-```
-
-## 常见问题
-
-### Q: 训练过程中显存不足怎么办？
-
-A: 尝试以下方法:
-- 启用梯度检查点: `use_gradient_checkpointing: true`
-- 减小批量大小
-- 启用夜间模式: `night_mode.enabled: true`
-- 减少上下文长度
-
-### Q: 如何继续中断的训练？
-
-A: 使用 `resume_from` 参数指定检查点路径，或启用自动恢复:
-
-```bash
-python examples/pretrain_example.py --resume model_weights/pretrain/checkpoint_epoch_3.pt
-```
-
-### Q: 配置文件验证失败怎么办？
-
-A: 检查:
-- 参数值是否在允许范围内
-- 数据文件路径是否存在
-- YAML格式是否正确
+先使用[格式化器](../data/formats.md#格式化器用法)和数据门禁保护原件，再做有界训练验证。完整离线测试命令为 `python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests test`，需完整测试依赖；[CI](../../.github/workflows/ci.yml) 区分轻量格式/词表检查与 CPU 全套。通过测试不等于发布模型：权重外发、数据许可、质量评估和历史清理各自保留独立验收。
 
 ## 相关资源
 
-- [快速开始指南](./quickstart.md)
-- [预训练示例](../../examples/pretrain_example.py)
-- [SFT示例](../../examples/sft_example.py)
-- [评估示例](../../examples/eval_example.py)
-- [配置Schema](../../src/config/schema.py)
-- [配置验证器](../../src/config/validator.py)
+- [工程规范](../../BEST_PRACTICES.md)和[架构边界](../en/architecture.md)
+- [预训练示例](../../examples/pretrain_example.py)、[SFT 示例](../../examples/sft_example.py)、[评估示例](../../examples/eval_example.py)：原型参考，不替代公开 CLI 帮助
+- [快速开始参考](quickstart.md)：使用前核对实际入口和当前实验报告

@@ -37,6 +37,12 @@ python -m src.run --train your-data.jsonl --resume
 python -m src.run --help
 ```
 
+## 数据格式化
+
+`python -m src.data.formatters --input source.json --output formatted.jsonl` 支持 JSON 数组、对象和 JSONL 转换；`--type sentence` 按句输出，`SentenceFormatter(add_metadata=True)` 则保留原字段并新增句子列表及数量。详情见[格式化器用法](docs/data/formats.md#格式化器用法)。
+
+所有文件格式化入口拒绝输入和输出指向同一个文件（包含软链、硬链接），请指定独立的输出文件。已有的其他输出文件会被覆盖，保留权限并继续跟随输出软链；失败不提供原子回滚，并发操作期间不要替换输入/输出路径。
+
 ## 数据与权重边界
 
 - `.pt`、`.pth`、`.ckpt` 和 `model_weights/` 中的新二进制文件不进入 Git。
@@ -56,6 +62,8 @@ python -m pytest -q tests/test_cpu_training.py tests/test_mla_cpu.py tests/test_
 ```
 
 MLA 是现代模式的可选开关，默认架构及已有非 MLA 断点不变；不与滑窗同用。组数须整除查询头数与联合潜维。压缩 cache 是每层 `[B,T,G,R/G]` 联合潜变量与 `[B,T,P]` 旋转位置键，只有当 `R + P` 小于常规 K/V 宽度时才减少缓存元素。SFT 以 `SFTTrainer.from_pretrained` 的有界 CPU 测试为证，不把旧实验脚本、GPU/分布式或模型质量作为已验证能力。
+
+0.9.5 本地整仓离线门禁为430项通过、1项CUDA性能测试跳过。包括真实CPU的attention/cache、checkpoint重算、MoE及可选Accelerate积累/完成epoch恢复；不包含GPU、多进程或模型质量验收。Accelerate恢复要求本项目manifest，调用方仍须保证语料身份不变。复现环境与边界见[实验报告](EXPERIMENT_REPORT.md)。
 
 - CLI 入口：[src/run.py](src/run.py)
 - [公共配置常量](src/config/_defaults.py)由[包入口](src/config/__init__.py)和[旧文件入口](src/config.py)复用。按文件路径加载旧入口时，梯度检查点与编译选项沿用旧默认值。

@@ -596,7 +596,7 @@ def train_model(
         num_layers=num_layers,
         dim_feedforward=dim_feedforward,
         dropout=dropout,
-        use_checkpoint=use_checkpoint,
+        use_checkpoint=use_checkpoint or use_gradient_checkpointing,
         num_kv_heads=num_kv_heads,
         use_weight_tying=use_weight_tying,
         use_sliding_window=use_sliding_window,
@@ -623,19 +623,10 @@ def train_model(
 
     # ── torch.compile (PyTorch 2.0+ Graph Compile) ─────────────────────────────
     if use_compile:
-        logger.info("Compiling model with torch.compile() for ~30% speedup")
+        logger.info("Compiling model with torch.compile()")
         model = torch.compile(model)
 
     logger.info(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
-
-    # ── Gradient Checkpointing (memory optimization) ───────────────────────────
-    # Trade compute for memory: recompute activations during backward pass
-    # Standard practice in modern LLMs (LLaMA, OPT, etc.) for memory efficiency
-    if use_gradient_checkpointing and model.mode == "modern":
-        logger.info("Enabling gradient checkpointing for memory efficiency")
-        model.gradient_checkpointing = True
-    elif use_gradient_checkpointing:
-        logger.warning("Gradient checkpointing only supported in modern mode")
 
     # ── Optimizer & scheduler ────────────────────────────────────────────────
     # Modern weight decay: exclude bias and norm parameters from decay

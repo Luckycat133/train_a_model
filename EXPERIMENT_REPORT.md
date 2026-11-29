@@ -1,6 +1,68 @@
 # Lingmao Moyun — Experiment Status and Closeout Report
 
 Status: **Experimental — Preparing for Archive**  
+
+## Current engineering evidence — 2026-11-29
+
+The 2026-11-15 audit preserved below is a historical snapshot. Its statements about missing MLA and unverified CPU training describe that earlier commit, not the current branch. The project remains experimental; bounded engineering tests do not establish production model quality, corpus rights, GPU performance, or archive completion.
+
+The GitHub Actions run [46243864424](https://github.com/Luckycat133/train_a_model/actions/runs/46243864424) was rechecked against commit `4003de4914eb10178fe057710cabd57991ce828b`: all three jobs succeeded. The [workflow](.github/workflows/ci.yml) and [README](README.md#验证范围与入口) define the scope:
+
+- CLI and JSONL merge contracts, compilation, and offline pipeline checks.
+- Tokenizer ID/dataset contracts in [tests/test_tokenizer_id_contract.py](tests/test_tokenizer_id_contract.py).
+- Public CPU smoke, exact epoch resume, checkpoint-loaded SFT, MLA numerical/cache tests, and two matching micro-MLA benchmark builds. See [tests/test_cpu_training.py](tests/test_cpu_training.py), [tests/test_sft_cpu_smoke.py](tests/test_sft_cpu_smoke.py), and [tests/test_mla_cpu.py](tests/test_mla_cpu.py).
+
+The benchmark packaging/upload steps were skipped on the refactor branch; this run does not prove a new published artifact. CUDA, MPS, distributed training, model quality, and native compile performance remain outside this CI evidence.
+
+### 0.9.5 local regression closure
+
+The isolated 0.9.5 candidate passed **430 tests, with 1 skipped**, exit 0 (5.97 seconds), using:
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests test
+python -m compileall -q src tests test
+```
+
+Environment: macOS arm64, Python 3.12.15, PyTorch 2.15.0, NumPy 2.5.5, pandas 3.1.1, chardet 7.7.0, matplotlib 3.11.2, Accelerate 1.16.0, huggingface-hub 2.5.0, safetensors 0.8.0 and pytest 9.2.0. Extra test dependencies were installed in isolated temporary directories, not the global environment. Compilation exited 0. The single skipped gate is `test/test_arch_upgrades.py::TestFlashAttention::test_flash_attention_performance`, guarded by CUDA availability; CUDA was unavailable. Candidate results do not imply a new remote CI run or publication.
+
+The lightweight job was also reproduced in a clean environment containing only `requirements-ci.txt` and NumPy: tokenizer ID plus formatter tests passed **37 tests** without PyTorch. The formatter gate therefore runs with tokenizer-id dependencies, while CPU CI installs full test dependencies and Accelerate and runs both test directories. Returned values from pytest tests are now treated as errors rather than silently accepted as passing assertions.
+
+| Area | Concrete verification |
+|---|---|
+| Formatters | 30 regressions cover JSON objects/whitespace/JSONL, sentence metadata, public factory/module CLI, and all seven file-writing entry points against same-path/symlink/hardlink aliases. Unrelated output retains its symlink, inode and mode. |
+| Attention/cache | 52 regressions cover cached/full-prefix results, unexpanded GQA cache, RoPE offsets, masks/biases, causal and sliding-window paths, and legacy causal forward/gradients. |
+| Checkpointing | Real forward/backward checks cover shared switches, valid ratios, dropout RNG, evaluation/no-grad/cache bypass and trainer-applied policy. |
+| MoE | 6 CPU regressions compare actual expert routing statistics, normalized auxiliary loss and gradients, including checkpoint recomputation. |
+| Compilation | CPU eager-backend tests use the supported `nn.Module.compile`/trainer interfaces, not private wrapper assumptions; no Inductor/CUDA speed claim. |
+| Optional trainer | 27 Accelerate/manual CPU regressions use real parameters, optimizer updates and epoch-resume comparisons, not only mocked method calls. |
+
+Formatter alias checks happen before output truncation and preserve ordinary output-open semantics. They do not implement atomic publication or guard against concurrent path replacement; a later conversion error can still leave partial unrelated output.
+
+### Trainer accumulation and resume boundaries
+
+The optional trainer's Accelerate path now uses real `prepare`/`accumulate`, optimizer `step`/`zero_grad` and synchronized scheduler updates. Default accumulation weights each microbatch equally. Callers can supply a positive finite `loss_weight`; the existing SFT `num_tokens` metric is also honored as an explicit denominator. The trainer does not infer arbitrary RL/sample weighting. `current_step` remains a microbatch counter; `optimizer_updates` records parameter-update count separately.
+
+For **single-process CPU Accelerate**, explicit and automatic completed-epoch resume compare continuous three-epoch training with one epoch plus restoration through epoch three. Model parameters, SGD momentum, scheduler and Python/NumPy/Torch RNG match, including shuffled loading. Checkpoint ownership/format, configuration, model shape, loader shape and saved-file SHA-256 manifests are checked before loading. Old Accelerate directories without manifests are rejected; automatic discovery only considers owned valid epoch directories. Interrupted mid-epoch work does not masquerade as a resumable completed epoch.
+
+**Callers must preserve dataset identity.** Loader shape and saved-file checksums do not detect changed corpus content with the same shape. The public CLI's separately tested completed-epoch resume remains distinct. Manual trainer accumulation is tested, but exact manual-trainer resume is not claimed. GPU/MPS, distributed Accelerate, Inductor acceleration and model quality remain unverified by this CPU suite; the scaler-construction spy is not a CUDA runtime test.
+
+### Initial failures and why they were fixed
+
+The unchanged `4003de49` snapshot, with broad legacy-test dependencies supplied, initially reported 57 failed, 242 passed and 16 skipped. A formatter-only candidate added 30 passing regressions but retained the same 57 failed IDs. These results were diagnostic baselines, not accepted delivery:
+
+| Initial group | Failed | Resolution |
+|---|---:|---|
+| `test/test_training.py` | 31 | Resolve actual source paths from the test file; isolate working directories instead of requiring `/workspace`. |
+| `test/test_gradient_checkpointing.py` | 16 | Implement the shared real model policy and test actual outputs/gradients and layer ratios. |
+| `test/test_compile.py` | 9 | Replace unsupported private-wrapper assumptions with PyTorch's supported compile and trainer contracts. |
+| `test/test_accelerate.py` | 1 | Replace misleading mocked division with real gradients; then exercise the optional Accelerate implementation and its genuine update/resume defects. |
+
+Ten legacy pytest wrappers also returned booleans/tuples that pytest ignored, and a second `test_edge_cases` definition shadowed ten parameterized cases. The wrappers now assert helper outcomes while script helpers retain their return values; the shadowed cases were restored. Failure injection verifies that false helper results and failing script checks yield failures/nonzero exits. This closes a test-result reliability issue rather than hiding failures with skips.
+
+## Historical audit — 2026-11-15
+
+The remainder is preserved as the original audit record, including its then-current blockers and proposed next steps. Use the current evidence section above for the branch's verified engineering status.
+
 Source audit: **2026-11-15**, commit `01a5b3b9faf04ff0a70bfdbbd2ee97f76c5a2c4f`  
 This date records a source/evidence review, not successful full training verification. The previous report was dated 2026-07-18.
 

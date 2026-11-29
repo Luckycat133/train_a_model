@@ -1,7 +1,7 @@
 """Shared defaults for the package and standalone configuration entry points."""
 
 # ─── Version ─────────────────────────────────────────────────────────────────
-VERSION = "0.9.4"
+VERSION = "0.9.5"
 
 # ─── Model Architecture ──────────────────────────────────────────────────────
 DEFAULT_D_MODEL = 768
@@ -56,10 +56,10 @@ LABEL_SMOOTHING = 0.1  # Standard in modern LLMs (LLaMA-3, Qwen3) for better gen
 USE_FLASH_ATTENTION = True  # Use Flash Attention via PyTorch SDPA (auto-detected)
 NUM_KV_HEADS = None  # None = MHA, < nhead = GQA (modern LLMs use GQA)
 HEAD_DIM = 64  # Standard head dimension for modern LLMs
-USE_CHECKPOINT = False  # Use activation checkpointing in legacy mode
+USE_CHECKPOINT = False  # Opt-in activation checkpointing in modern and legacy modes
 
 # ─── torch.compile() Settings (2025-2026 Performance Optimization) ──────────────
-USE_COMPILE = False  # Use torch.compile() for ~30% speedup on PyTorch 2.0+
+USE_COMPILE = False  # Opt-in torch.compile(); speed depends on workload and backend
 
 # ─── Weight Tying ───────────────────────────────────────────────────────────────
 USE_WEIGHT_TYING = True  # Tie embedding and output layer weights (reduces params ~20%)

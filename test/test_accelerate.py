@@ -1,429 +1,368 @@
-"""Tests for HuggingFace Accelerate integration in BaseTrainer.
+"""Real single-process CPU optimizer/accumulation contracts, with optional Accelerate."""
 
-2025-2026 Best Practice Tests:
-- Accelerate availability detection
-- use_accelerate=True vs use_accelerate=False modes
-- accelerator.prepare() integration
-- accelerator.backward() for gradient scaling
-- Mixed precision (bf16/fp16) configuration
-- Checkpoint save/load with Accelerator
-"""
+import copy
+import math
+import json
+import random
+import shutil
 
-import tempfile
-from abc import ABC
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+import numpy as np
+import signal
 
 import pytest
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+
+from src.training.base_trainer import ACCELERATE_AVAILABLE, BaseTrainer, TrainingConfig
 
 
-class AbstractTestMixin(ABC):
-    """Mixin to make BaseTrainer tests work with abstract class."""
-
-    def get_concrete_trainer(self, config, **kwargs):
-        """Get a concrete trainer instance for testing."""
-        from src.training.base_trainer import BaseTrainer, TrainingConfig
-
-        class ConcreteTrainer(BaseTrainer):
-            def build_model(self):
-                return MagicMock()
-
-            def compute_loss(self, batch, **kwargs):
-                mock_loss = MagicMock()
-                mock_loss.item.return_value = 1.0
-                return mock_loss, {"accuracy": 0.9}
-
-        return ConcreteTrainer(config, **kwargs)
+@pytest.fixture(autouse=True)
+def isolate_training_state(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    previous_flags = (BaseTrainer.TERMINATE_TRAINING, BaseTrainer.SAVE_CHECKPOINT_SIGNAL)
+    BaseTrainer.TERMINATE_TRAINING = BaseTrainer.SAVE_CHECKPOINT_SIGNAL = False
+    python_rng, numpy_rng = random.getstate(), np.random.get_state()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(731)
+        yield
+    BaseTrainer.TERMINATE_TRAINING, BaseTrainer.SAVE_CHECKPOINT_SIGNAL = previous_flags
+    random.setstate(python_rng)
+    np.random.set_state(numpy_rng)
+    for sig, handler in handlers.items():
+        signal.signal(sig, handler)
 
 
-class TestAccelerateImport:
-    """Test Accelerate library availability."""
+class LinearTrainer(BaseTrainer):
+    """A real mean-squared-error objective with an explicit optional denominator."""
 
-    def test_accelerate_import(self):
-        """Test that accelerate can be imported."""
-        try:
-            from accelerate import Accelerator
-            from src.training.base_trainer import ACCELERATE_AVAILABLE
-            assert ACCELERATE_AVAILABLE is not None
-        except ImportError:
-            pytest.skip("accelerate not installed")
+    def __init__(self, *args, weight_key=None, **kwargs):
+        self.weight_key = weight_key
+        self.updates = []
+        super().__init__(*args, **kwargs)
 
-    def test_accelerate_optional_import(self):
-        """Test that base_trainer works without accelerate."""
-        from src.training.base_trainer import Accelerator, ACCELERATE_AVAILABLE
-        if not ACCELERATE_AVAILABLE:
-            assert Accelerator is None
-        else:
-            assert Accelerator is not None
+    def build_model(self):
+        return nn.Linear(2, 1).double()
+
+    def build_optimizer(self):
+        optimizer = torch.optim.SGD(self.model.parameters(), lr=self.config.learning_rate, momentum=0.2)
+        optimizer.register_step_post_hook(lambda opt, args, kwargs: self.updates.append({
+            "lr": opt.param_groups[0]["lr"],
+            "weights": [p.detach().clone() for p in self.model.parameters()],
+        }))
+        return optimizer
+
+    def build_scheduler(self):
+        return torch.optim.lr_scheduler.StepLR(self.optimizer, step_size=1, gamma=0.8)
+
+    def compute_loss(self, batch, **kwargs):
+        predicted = self.model(batch["input_ids"])
+        target = batch["target_ids"]
+        valid = target != -100
+        loss = (predicted[valid] - target[valid]).square().mean()
+        metrics = {"mse": loss.item()}
+        if self.weight_key:
+            metrics[self.weight_key] = valid.sum().item()
+        return loss, metrics
 
 
-class TestAccelerateConfiguration(AbstractTestMixin):
-    """Test Accelerate configuration options."""
+def dataset(count, masked=False):
+    inputs = torch.linspace(-0.7, 0.9, count * 2, dtype=torch.float64).reshape(count, 2)
+    targets = inputs[:, :1] * 0.6 - inputs[:, 1:] * 0.4 + 0.2
+    if masked:
+        targets[1] = -100
+        targets[7] = -100
+    return TensorDataset(inputs, targets)
 
-    def test_use_accelerate_default_true(self):
-        """Test that use_accelerate defaults to True when available."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE
 
-        if not ACCELERATE_AVAILABLE:
-            pytest.skip("accelerate not installed")
+def config(tmp_path, accumulation=1, epochs=2):
+    return TrainingConfig(
+        use_amp=False, accumulation_steps=accumulation, epochs=epochs,
+        learning_rate=0.05, max_grad_norm=0.0, auto_resume=False,
+        log_interval=1, eval_interval=100, checkpoint_every=1,
+        model_save_dir=str(tmp_path / "checkpoints"),
+    )
 
-        config = MagicMock()
-        config.model_save_dir = "test"
-        config.amp_dtype = "bf16"
-        config.use_amp = True
-        config.accumulation_steps = 1
 
-        trainer = self.get_concrete_trainer(config)
-        assert trainer.use_accelerate is True
+def reference_updates(model, data, batch_size, epochs):
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.05, momentum=0.2)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.8)
+    updates = []
+    for _ in range(epochs):
+        for inputs, targets in DataLoader(data, batch_size=batch_size, shuffle=False):
+            optimizer.zero_grad(set_to_none=True)
+            valid = targets != -100
+            loss = (model(inputs)[valid] - targets[valid]).square().mean()
+            loss.backward()
+            updates.append({"lr": optimizer.param_groups[0]["lr"]})
+            optimizer.step()
+            scheduler.step()
+            updates[-1]["weights"] = [p.detach().clone() for p in model.parameters()]
+    return updates, scheduler
 
-    def test_use_accelerate_false_disables(self):
-        """Test that use_accelerate=False disables Accelerate mode."""
-        from src.training.base_trainer import TrainingConfig
 
-        config = TrainingConfig()
-        trainer = self.get_concrete_trainer(config, use_accelerate=False)
-        assert trainer.use_accelerate is False
+@pytest.mark.parametrize("use_accelerate", [False, True], ids=["legacy", "accelerate"])
+@pytest.mark.parametrize("weight_key,count,accumulation,masked", [
+    (None, 10, 3, False),  # Equal-sized microbatches; incomplete accumulation window.
+    ("loss_weight", 13, 3, False),  # A final microbatch of one example.
+    ("num_tokens", 13, 2, True),  # Explicit valid-target counts vary across microbatches.
+])
+def test_fit_matches_merged_batches_and_scheduler(
+    tmp_path, use_accelerate, weight_key, count, accumulation, masked
+):
+    if use_accelerate and not ACCELERATE_AVAILABLE:
+        pytest.skip("install accelerate to exercise the real optional CPU integration")
+    data = dataset(count, masked)
+    model = nn.Linear(2, 1).double()
+    expected, expected_scheduler = reference_updates(copy.deepcopy(model), data, 2 * accumulation, 2)
+    trainer = LinearTrainer(
+        config(tmp_path, accumulation), model=model,
+        train_loader=DataLoader(data, batch_size=2, shuffle=False),
+        device=torch.device("cpu"), use_accelerate=use_accelerate, weight_key=weight_key,
+    )
+    assert trainer.device.type == "cpu"
+    trainer.fit()
+    assert len(trainer.updates) == len(expected) == 2 * math.ceil(math.ceil(count / 2) / accumulation)
+    for actual, reference in zip(trainer.updates, expected):
+        assert actual["lr"] == pytest.approx(reference["lr"])
+        for actual_weight, reference_weight in zip(actual["weights"], reference["weights"]):
+            torch.testing.assert_close(actual_weight, reference_weight, rtol=1e-10, atol=1e-12)
+    assert trainer.stats.current_step == 2 * math.ceil(count / 2)  # Existing microbatch meaning.
+    assert trainer.stats.optimizer_updates == len(expected)
+    assert trainer.scheduler.get_last_lr() == expected_scheduler.get_last_lr()
+    assert trainer.scheduler.state_dict()["last_epoch"] == len(expected)
+    assert all(parameter.grad is None for parameter in trainer.model.parameters())
+    if use_accelerate:
+        assert trainer.accelerator.num_processes == 1
+        assert trainer.accelerator.device.type == "cpu"
+        assert list((tmp_path / "checkpoints" / "final").glob("scheduler*"))
+    else:
         assert trainer.accelerator is None
-
-    def test_accelerate_initialized_when_available(self):
-        """Test that accelerator is initialized when accelerate is available."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE
-
-        if not ACCELERATE_AVAILABLE:
-            pytest.skip("accelerate not installed")
-
-        from src.training.base_trainer import TrainingConfig
-
-        config = TrainingConfig(use_amp=True, amp_dtype="bf16")
-        trainer = self.get_concrete_trainer(config, use_accelerate=True)
-
-        assert trainer.accelerator is not None
-        assert hasattr(trainer.accelerator, "prepare")
-        assert hasattr(trainer.accelerator, "backward")
-        assert hasattr(trainer.accelerator, "step")
-        assert hasattr(trainer.accelerator, "zero_grad")
-
-    def test_mixed_precision_config_bf16(self):
-        """Test BF16 mixed precision configuration."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE
-
-        if not ACCELERATE_AVAILABLE:
-            pytest.skip("accelerate not installed")
-
-        from src.training.base_trainer import TrainingConfig
-
-        config = TrainingConfig(use_amp=True, amp_dtype="bf16")
-        trainer = self.get_concrete_trainer(config, use_accelerate=True)
-
-        assert trainer.accelerator is not None
-
-    def test_mixed_precision_config_fp16(self):
-        """Test FP16 mixed precision configuration."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE
-
-        if not ACCELERATE_AVAILABLE:
-            pytest.skip("accelerate not installed")
-
-        from src.training.base_trainer import TrainingConfig
-
-        config = TrainingConfig(use_amp=True, amp_dtype="fp16")
-        trainer = self.get_concrete_trainer(config, use_accelerate=True)
-
-        assert trainer.accelerator is not None
-
-
-class TestAccelerateTrainingStep(AbstractTestMixin):
-    """Test training_step with Accelerate integration."""
-
-    def test_training_step_accelerate_mode(self):
-        """Test training_step uses accelerator.backward() when accelerate enabled."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE, TrainingConfig
-
-        if not ACCELERATE_AVAILABLE:
-            pytest.skip("accelerate not installed")
-
-        config = TrainingConfig()
-        trainer = self.get_concrete_trainer(config, use_accelerate=True)
-
-        mock_accelerator = MagicMock()
-        mock_accelerator.backward = MagicMock()
-        mock_accelerator.step = MagicMock()
-        mock_accelerator.zero_grad = MagicMock()
-        mock_accelerator.clip_grad_norm_ = MagicMock()
-
-        trainer.accelerator = mock_accelerator
-        trainer.model = MagicMock()
-        trainer.optimizer = MagicMock()
-        trainer.scheduler = MagicMock()
-
-        mock_loss = MagicMock()
-        mock_loss.item = MagicMock(return_value=0.5)
-        trainer.compute_loss = MagicMock(return_value=(mock_loss, {"accuracy": 0.9}))
-
-        batch = {"input_ids": MagicMock()}
-        metrics = trainer.training_step(batch)
-
-        mock_accelerator.backward.assert_called_once_with(mock_loss)
-
-    def test_training_step_legacy_mode(self):
-        """Test training_step uses manual scaler when accelerate disabled."""
-        from src.training.base_trainer import TrainingConfig
-
-        config = TrainingConfig(use_amp=False)
-        trainer = self.get_concrete_trainer(config, use_accelerate=False)
-
-        trainer.model = MagicMock()
-        trainer.optimizer = MagicMock()
-        trainer.scheduler = MagicMock()
-        trainer.scaler = None
-        trainer.device = MagicMock()
-        trainer.device.type = "cpu"
-        trainer.config.device = trainer.device
-
-        mock_loss = MagicMock()
-        mock_loss.item = MagicMock(return_value=0.5)
-        mock_loss.clone = MagicMock(return_value=mock_loss)
-        mock_loss.div = MagicMock(return_value=mock_loss)
-        mock_loss.backward = MagicMock()
-
-        trainer.compute_loss = MagicMock(return_value=(mock_loss, {"accuracy": 0.9}))
-
-        batch = {"input_ids": MagicMock()}
-        metrics = trainer.training_step(batch)
-
-        mock_loss.backward.assert_called()
-
-
-class TestAccelerateGradientAccumulation(AbstractTestMixin):
-    """Test gradient accumulation with Accelerate."""
-
-    def test_accelerate_gradient_accumulation_steps(self):
-        """Test that gradient accumulation steps is configured in Accelerator."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE, TrainingConfig
-
-        if not ACCELERATE_AVAILABLE:
-            pytest.skip("accelerate not installed")
-
-        accumulation_steps = 4
-        config = TrainingConfig(accumulation_steps=accumulation_steps)
-        trainer = self.get_concrete_trainer(config, use_accelerate=True)
-
-        assert trainer.config.accumulation_steps == accumulation_steps
-
-    def test_training_step_accumulates_gradients(self):
-        """Test that gradients are accumulated correctly with accelerate."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE, TrainingConfig
-
-        if not ACCELERATE_AVAILABLE:
-            pytest.skip("accelerate not installed")
-
-        config = TrainingConfig(accumulation_steps=2)
-        trainer = self.get_concrete_trainer(config, use_accelerate=True)
-
-        mock_accelerator = MagicMock()
-        trainer.accelerator = mock_accelerator
-        trainer.model = MagicMock()
-        trainer.optimizer = MagicMock()
-        trainer.scheduler = MagicMock()
-
-        mock_loss = MagicMock()
-        mock_loss.item = MagicMock(return_value=1.0)
-        trainer.compute_loss = MagicMock(return_value=(mock_loss, {}))
-
-        trainer.stats.current_step = 0
-        batch = {"input_ids": MagicMock()}
-
-        trainer.training_step(batch)
-        trainer.stats.current_step = 1
-        trainer.training_step(batch)
-
-        assert mock_accelerator.step.call_count >= 1
-
-
-class TestAccelerateCheckpoint(AbstractTestMixin):
-    """Test checkpoint save/load with Accelerate."""
-
-    def test_accelerate_checkpoint_manager_initialized(self):
-        """Test that checkpoint manager is initialized with Accelerate."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE, TrainingConfig
-
-        if not ACCELERATE_AVAILABLE:
-            pytest.skip("accelerate not installed")
-
-        config = TrainingConfig(model_save_dir="test_checkpoints")
-        trainer = self.get_concrete_trainer(config, use_accelerate=True)
-
-        assert trainer.checkpoint_manager is not None
-        assert trainer.checkpoint_manager.save_dir.name == "test_checkpoints"
-
-    def test_fit_saves_state_with_accelerate(self):
-        """Test that fit() uses accelerator.save_state() when accelerate enabled."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE, TrainingConfig
-
-        if not ACCELERATE_AVAILABLE:
-            pytest.skip("accelerate not installed")
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config = TrainingConfig(
-                model_save_dir=tmpdir,
-                epochs=1,
-                checkpoint_every=1,
-            )
-
-            trainer = self.get_concrete_trainer(config, use_accelerate=True)
-            trainer.accelerator = MagicMock()
-            trainer.accelerator.save_state = MagicMock()
-
-            trainer.model = MagicMock()
-            trainer.optimizer = MagicMock()
-            trainer.scheduler = MagicMock()
-            trainer.scheduler.get_last_lr = MagicMock(return_value=[1e-4])
-            trainer.train_loader = [MagicMock()]
-
-            mock_loss = MagicMock()
-            mock_loss.item = MagicMock(return_value=1.0)
-            trainer.compute_loss = MagicMock(return_value=(mock_loss, {}))
-
-            try:
-                trainer.fit()
-            except Exception:
-                pass
-
-            trainer.accelerator.save_state.assert_called()
-
-
-class TestAccelerateDeviceManagement(AbstractTestMixin):
-    """Test device management with Accelerate."""
-
-    def test_accelerate_device_auto_detected(self):
-        """Test that device is auto-detected with Accelerate."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE, TrainingConfig
-
-        if not ACCELERATE_AVAILABLE:
-            pytest.skip("accelerate not installed")
-
-        config = TrainingConfig()
-        trainer = self.get_concrete_trainer(config, use_accelerate=True)
-
-        assert trainer.accelerator is not None
-        assert trainer.device is not None
-
-    def test_legacy_mode_device_manual(self):
-        """Test that device is manually managed in legacy mode."""
-        from src.training.base_trainer import TrainingConfig
-
-        config = TrainingConfig()
-        trainer = self.get_concrete_trainer(config, use_accelerate=False, device=None)
-
-        if trainer.device is None or str(trainer.device) == "None":
-            pytest.skip("Device detection returned None")
-        elif trainer.device.type == "cuda":
-            pytest.skip("CUDA not available")
-        else:
-            assert trainer.device is not None
-            assert trainer.accelerator is None
-
-
-class TestAccelerateBackwardCompatibility(AbstractTestMixin):
-    """Test backward compatibility with legacy training."""
-
-    def test_legacy_mode_same_api(self):
-        """Test that legacy mode has the same API as before."""
-        from src.training.base_trainer import TrainingConfig
-
-        config = TrainingConfig(use_amp=False)
-        trainer = self.get_concrete_trainer(config, use_accelerate=False)
-
-        required_methods = [
-            "training_step",
-            "eval_step",
-            "build_model",
-            "build_optimizer",
-            "build_scheduler",
-            "_prepare_batch",
-            "_evaluate",
-        ]
-
-        for method in required_methods:
-            assert hasattr(trainer, method), f"Missing method: {method}"
-
-    def test_both_modes_produce_training_metrics(self):
-        """Test that both modes can produce training metrics."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE, TrainingConfig
-
-        config = TrainingConfig()
-
-        for use_accelerate in [True, False]:
-            if use_accelerate and not ACCELERATE_AVAILABLE:
-                continue
-
-            trainer = self.get_concrete_trainer(config, use_accelerate=use_accelerate)
-            assert hasattr(trainer, "stats")
-            assert hasattr(trainer.stats, "losses")
-            assert hasattr(trainer.stats, "learning_rates")
-
-
-class TestAccelerateDistributedInfo(AbstractTestMixin):
-    """Test distributed training information."""
-
-    def test_accelerate_num_processes(self):
-        """Test that num_processes is accessible from accelerator."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE, TrainingConfig
-
-        if not ACCELERATE_AVAILABLE:
-            pytest.skip("accelerate not installed")
-
-        config = TrainingConfig()
-        trainer = self.get_concrete_trainer(config, use_accelerate=True)
-
-        assert hasattr(trainer.accelerator, "num_processes")
-        num_processes = trainer.accelerator.num_processes
-        assert num_processes >= 1
-
-    def test_accelerate_is_main_process(self):
-        """Test that is_local_main_process is accessible."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE, TrainingConfig
-
-        if not ACCELERATE_AVAILABLE:
-            pytest.skip("accelerate not installed")
-
-        config = TrainingConfig()
-        trainer = self.get_concrete_trainer(config, use_accelerate=True)
-
-        assert hasattr(trainer.accelerator, "is_local_main_process")
-
-
-class TestAccelerateErrorHandling(AbstractTestMixin):
-    """Test error handling in Accelerate integration."""
-
-    def test_fit_without_train_loader_raises(self):
-        """Test that fit() raises error without train_loader."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE, TrainingConfig
-
-        if not ACCELERATE_AVAILABLE:
-            pytest.skip("accelerate not installed")
-
-        config = TrainingConfig()
-        trainer = self.get_concrete_trainer(config, use_accelerate=True)
-        trainer.model = MagicMock()
-
-        with pytest.raises(RuntimeError, match="Train loader not provided"):
-            trainer.fit()
-
-    def test_training_step_without_model_raises(self):
-        """Test that training_step raises error without model."""
-        from src.training.base_trainer import ACCELERATE_AVAILABLE, TrainingConfig
-
-        if not ACCELERATE_AVAILABLE:
-            pytest.skip("accelerate not installed")
-
-        config = TrainingConfig()
-        trainer = self.get_concrete_trainer(config, use_accelerate=True)
-        trainer.model = None
-
-        with pytest.raises(RuntimeError, match="Model not initialized"):
-            trainer.training_step({})
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+        assert list((tmp_path / "checkpoints").glob("checkpoint_epoch_*.pt"))
+
+
+@pytest.mark.parametrize("use_accelerate", [False, True], ids=["legacy", "accelerate"])
+def test_missing_loader_and_uninitialized_model_fail_explicitly(tmp_path, use_accelerate):
+    if use_accelerate and not ACCELERATE_AVAILABLE:
+        pytest.skip("install accelerate to exercise the real optional CPU integration")
+    trainer = LinearTrainer(config(tmp_path), device=torch.device("cpu"), use_accelerate=use_accelerate)
+    with pytest.raises(RuntimeError, match="Model not initialized"):
+        trainer.training_step({})
+    with pytest.raises(RuntimeError, match="Train loader not provided"):
+        trainer.fit()
+
+
+@pytest.mark.parametrize("invalid_weight", [0, -1, float("nan"), float("inf"), True])
+def test_invalid_explicit_loss_weights_fail_before_backward(tmp_path, invalid_weight):
+    class InvalidWeightTrainer(LinearTrainer):
+        def compute_loss(self, batch, **kwargs):
+            loss, metrics = super().compute_loss(batch, **kwargs)
+            return loss, {**metrics, "loss_weight": invalid_weight}
+
+    trainer = InvalidWeightTrainer(
+        config(tmp_path), train_loader=DataLoader(dataset(2), batch_size=2),
+        device=torch.device("cpu"), use_accelerate=False,
+    )
+    with pytest.raises(ValueError, match="loss weight"):
+        trainer.fit()
+    assert trainer.updates == []
+    assert all(parameter.grad is None for parameter in trainer.model.parameters())
+
+
+class StochasticTrainer(LinearTrainer):
+    def compute_loss(self, batch, **kwargs):
+        loss, metrics = super().compute_loss(batch, **kwargs)
+        return loss * (1 + 0.01 * (random.random() + np.random.random())), metrics
+
+
+def seeded(seed):
+    torch.manual_seed(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+
+
+def assert_same_state(actual, expected):
+    if isinstance(expected, torch.Tensor):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    elif isinstance(expected, dict):
+        assert actual.keys() == expected.keys()
+        for key in expected:
+            assert_same_state(actual[key], expected[key])
+    elif isinstance(expected, (list, tuple)):
+        assert len(actual) == len(expected)
+        for item, reference in zip(actual, expected):
+            assert_same_state(item, reference)
+    else:
+        assert actual == expected
+
+
+def stochastic_trainer(path, epochs, *, resume_from=None, auto_resume=False):
+    settings = config(path, accumulation=3, epochs=epochs)
+    settings.resume_from = str(resume_from) if resume_from else None
+    settings.auto_resume = auto_resume
+    model = nn.Sequential(nn.Linear(2, 4), nn.Dropout(0.25), nn.Linear(4, 1)).double()
+    return StochasticTrainer(
+        settings, model=model,
+        train_loader=DataLoader(dataset(13), batch_size=2, shuffle=True,
+                                generator=torch.Generator().manual_seed(88)),
+        device=torch.device("cpu"), use_accelerate=True, weight_key="loss_weight",
+    )
+
+
+@pytest.mark.parametrize("automatic", [False, True], ids=["explicit", "auto"])
+def test_accelerate_epoch_resume_matches_uninterrupted_optimizer_scheduler_and_rng(tmp_path, automatic):
+    if not ACCELERATE_AVAILABLE:
+        pytest.skip("install accelerate to exercise real checkpoint restore")
+    seeded(123)
+    continuous = stochastic_trainer(tmp_path / "continuous", 3)
+    continuous.fit()
+    expected_model = copy.deepcopy(continuous.model.state_dict())
+    expected_optimizer = copy.deepcopy(continuous.optimizer.state_dict())
+    expected_scheduler = copy.deepcopy(continuous.scheduler.state_dict())
+    expected_rng = (torch.rand(4), random.random(), np.random.random())
+
+    seeded(123)
+    first = stochastic_trainer(tmp_path / "split", 1)
+    first.fit()
+    owned = tmp_path / "split" / "checkpoints"
+    noise = owned / "epoch_999_step_999"
+    noise.mkdir()
+    (noise / "trainer-manifest.json").write_text("{}")
+    seeded(999)  # Restore must replace unrelated process and loader RNG state.
+    resumed = stochastic_trainer(tmp_path / "split", 3,
+                                 resume_from=None if automatic else owned / "final",
+                                 auto_resume=automatic)
+    resumed.fit()
+    assert_same_state(resumed.model.state_dict(), expected_model)
+    assert_same_state(resumed.optimizer.state_dict(), expected_optimizer)
+    assert_same_state(resumed.scheduler.state_dict(), expected_scheduler)
+    assert_same_state((torch.rand(4), random.random(), np.random.random()), expected_rng)
+    assert resumed.stats.current_epoch == 2
+    assert resumed.stats.current_step == continuous.stats.current_step == 21
+    assert resumed.stats.optimizer_updates == continuous.stats.optimizer_updates == 9
+    assert resumed.stats.losses == continuous.stats.losses
+    assert resumed.stats.learning_rates == continuous.stats.learning_rates
+    assert len(resumed.updates) == 6  # Only the two remaining epochs ran.
+
+
+@pytest.mark.parametrize("damage", ["missing_manifest", "corrupt_weights", "changed_config"])
+def test_accelerate_rejects_unverified_resume_before_loading(tmp_path, damage):
+    if not ACCELERATE_AVAILABLE:
+        pytest.skip("install accelerate to exercise real checkpoint validation")
+    trainer = stochastic_trainer(tmp_path / "source", 1)
+    trainer.fit()
+    checkpoint = tmp_path / "candidate"
+    shutil.copytree(tmp_path / "source" / "checkpoints" / "final", checkpoint)
+    if damage == "missing_manifest":
+        (checkpoint / "trainer-manifest.json").unlink()
+    elif damage == "corrupt_weights":
+        with (checkpoint / "model.safetensors").open("ab") as handle:
+            handle.write(b"corrupt")
+    resumed = stochastic_trainer(tmp_path / "destination", 2, resume_from=checkpoint)
+    if damage == "changed_config":
+        resumed.config.accumulation_steps = 2
+    initial = copy.deepcopy(resumed.model.state_dict())
+    files_before = {p.name: p.read_bytes() for p in checkpoint.iterdir()}
+    with pytest.raises(ValueError, match="manifest|integrity|contract"):
+        resumed.fit()
+    assert_same_state(resumed.model.state_dict(), initial)
+    assert resumed.updates == []
+    assert {p.name: p.read_bytes() for p in checkpoint.iterdir()} == files_before
+
+
+@pytest.mark.parametrize("stop_after", [2, 9])
+@pytest.mark.parametrize("use_accelerate", [False, True], ids=["legacy", "accelerate"])
+def test_interrupt_does_not_publish_partial_epoch_as_resumable(tmp_path, stop_after, use_accelerate):
+    if use_accelerate and not ACCELERATE_AVAILABLE:
+        pytest.skip("install accelerate to exercise real checkpoint boundaries")
+
+    class InterruptTrainer(LinearTrainer):
+        def _log_metrics(self, metrics, step_type="train"):
+            if self.stats.current_step == stop_after:
+                BaseTrainer.TERMINATE_TRAINING = True
+
+    trainer = InterruptTrainer(
+        config(tmp_path, accumulation=3, epochs=3),
+        train_loader=DataLoader(dataset(13), batch_size=2),
+        device=torch.device("cpu"), use_accelerate=use_accelerate, weight_key="loss_weight",
+    )
+    trainer.fit()
+    assert trainer.stats.current_step == stop_after
+    manifests = list((tmp_path / "checkpoints").glob("*/trainer-manifest.json"))
+    assert len(manifests) == (1 if use_accelerate and stop_after == 9 else 0)
+    if not use_accelerate:
+        checkpoints = list((tmp_path / "checkpoints").glob("checkpoint_epoch_*.pt"))
+        assert len(checkpoints) == (0 if stop_after == 2 else 1)
+        if checkpoints:
+            saved = torch.load(checkpoints[0], weights_only=True)
+            assert saved["epoch"] == 0
+            assert saved["step"] == 7
+    if manifests:
+        saved = json.loads(manifests[0].read_text())
+        assert saved["completed_epoch"] == 0
+        assert saved["current_step"] == 7
+    assert not (tmp_path / "checkpoints" / "final").exists()
+
+
+@pytest.mark.parametrize("use_accelerate", [False, True], ids=["legacy", "accelerate"])
+def test_empty_loader_is_not_a_successful_epoch(tmp_path, use_accelerate):
+    if use_accelerate and not ACCELERATE_AVAILABLE:
+        pytest.skip("install accelerate to exercise real empty-loader validation")
+    trainer = LinearTrainer(
+        config(tmp_path), train_loader=DataLoader(dataset(0), batch_size=2),
+        device=torch.device("cpu"), use_accelerate=use_accelerate,
+    )
+    with pytest.raises(RuntimeError, match="Train loader is empty"):
+        trainer.fit()
+    assert not list((tmp_path / "checkpoints").iterdir())
+
+
+@pytest.mark.parametrize("amp_dtype,enabled", [("fp16", True), ("bf16", False)])
+def test_scaler_uses_supported_constructor_without_running_cuda(tmp_path, monkeypatch, amp_dtype, enabled):
+    import src.training.base_trainer as module
+
+    trainer = LinearTrainer(config(tmp_path), device=torch.device("cpu"), use_accelerate=False)
+    trainer.config.use_amp = True
+    trainer.config.amp_dtype = amp_dtype
+    trainer.device = torch.device("cuda")  # Device descriptor only; no allocation or CUDA calls.
+    calls = []
+    marker = object()
+
+    def record_scaler(*args, **kwargs):
+        calls.append((args, kwargs))
+        return marker
+
+    monkeypatch.setattr(module, "GradScaler", record_scaler)
+    assert trainer.build_scaler() is marker
+    assert calls == [(("cuda",), {"enabled": enabled})]
+
+
+def test_interrupted_resume_preserves_previous_completed_final(tmp_path):
+    if not ACCELERATE_AVAILABLE:
+        pytest.skip("install accelerate to exercise real checkpoint boundaries")
+
+    class InterruptTrainer(LinearTrainer):
+        stop_after = None
+
+        def _log_metrics(self, metrics, step_type="train"):
+            if self.stats.current_step == self.stop_after:
+                BaseTrainer.TERMINATE_TRAINING = True
+
+    def trainer(epochs, resume=None):
+        settings = config(tmp_path, accumulation=3, epochs=epochs)
+        settings.resume_from = str(resume) if resume else None
+        return InterruptTrainer(
+            settings, train_loader=DataLoader(dataset(13), batch_size=2),
+            device=torch.device("cpu"), use_accelerate=True, weight_key="loss_weight",
+        )
+
+    first = trainer(1)
+    first.fit()
+    directory = tmp_path / "checkpoints"
+    before = {str(p.relative_to(directory)): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+    resumed = trainer(3, directory / "final")
+    resumed.stop_after = 9
+    resumed.fit()
+    assert resumed.stats.current_step == 9
+    assert {str(p.relative_to(directory)): p.read_bytes() for p in directory.rglob("*") if p.is_file()} == before

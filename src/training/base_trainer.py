@@ -1,35 +1,26 @@
-"""Base trainer interface for the Lingmao Moyun training system.
+"""Shared experimental trainer lifecycle, with optional Hugging Face Accelerate.
 
-2025-2026 Best Practice: This module integrates HuggingFace Accelerate for
-simplified distributed training. Key features:
-- Automatic multi-GPU/TPU handling via Accelerator
-- Mixed precision (bf16/fp16) with automatic device management
-- Simplified gradient checkpointing and accumulation
-- No manual rank/sync判断 needed
-- Zero code changes when switching single/multi-GPU
-
-Usage:
-    trainer = BaseTrainer(config, use_accelerate=True)  # Recommended (default)
-    trainer = BaseTrainer(config, use_accelerate=False)  # Legacy mode
-
-Accelerate Benefits:
-    - 4-5 lines to enable distributed training
-    - Automatic gradient scaling and device placement
-    - Simplified checkpoint saving/loading across ranks
+CPU tests cover optimizer accumulation and completed-epoch resume. Device-specific
+precision and distributed execution require their own hardware validation.
 """
 
 from __future__ import annotations
 
 import glob
+import hashlib
+import json
 import math
 import os
 import signal
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, TypeVar, Union
+
+from src.config import VERSION
 
 try:
     import torch
@@ -230,6 +221,9 @@ class TrainingStats:
     best_loss: float = float("inf")
     current_epoch: int = 0
     current_step: int = 0
+    optimizer_updates: int = 0
+    best_epoch_loss: float = float("inf")
+    patience_counter: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -241,13 +235,16 @@ class TrainingStats:
             "best_loss": self.best_loss,
             "current_epoch": self.current_epoch,
             "current_step": self.current_step,
+            "optimizer_updates": self.optimizer_updates,
+            "best_epoch_loss": self.best_epoch_loss,
+            "patience_counter": self.patience_counter,
         }
 
 
 class CheckpointManager:
     """Manages checkpoint save/load operations."""
 
-    def __init__(self, save_dir: str, version: str = "0.8.5"):
+    def __init__(self, save_dir: str, version: str = VERSION):
         self.save_dir = Path(save_dir)
         self.save_dir.mkdir(parents=True, exist_ok=True)
         self.version = version
@@ -337,6 +334,85 @@ class CheckpointManager:
         files.sort(key=os.path.getmtime, reverse=True)
         return files[0]
 
+    @staticmethod
+    def _artifact_digest(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+
+    def save_accelerate(self, accelerator, name: str, contract: Dict[str, Any], stats: TrainingStats) -> Path:
+        """Publish the completion manifest only after all Accelerate state is saved."""
+        target = self.save_dir / name
+        marker = target / "trainer-manifest.json"
+        if target.exists():
+            self.validate_accelerate(target, contract)
+            if accelerator.is_main_process:
+                marker.unlink()
+        accelerator.wait_for_everyone()
+        accelerator.save_state(str(target))
+        accelerator.wait_for_everyone()
+        if accelerator.is_main_process:
+            artifacts = {
+                item.name: self._artifact_digest(item)
+                for item in sorted(target.iterdir()) if item.is_file()
+            }
+            manifest = {
+                "format": "lingmao-base-trainer-accelerate", "schema_version": 1,
+                "version": self.version, "contract": contract,
+                "completed_epoch": stats.current_epoch, "current_step": stats.current_step,
+                "optimizer_updates": stats.optimizer_updates, "artifacts": artifacts,
+            }
+            temporary = target / ".trainer-manifest.tmp"
+            temporary.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+            os.replace(temporary, marker)
+        accelerator.wait_for_everyone()
+        return target
+
+    def validate_accelerate(self, path: Path, contract: Dict[str, Any]) -> Dict[str, Any]:
+        """Reject incomplete, unrelated or altered state before calling load_state."""
+        path = Path(path)
+        marker = path / "trainer-manifest.json"
+        try:
+            manifest = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ValueError("Exact resume requires a valid completed-epoch trainer manifest") from error
+        if (not isinstance(manifest, dict)
+                or manifest.get("format") != "lingmao-base-trainer-accelerate"
+                or type(manifest.get("schema_version")) is not int
+                or manifest.get("schema_version") != 1 or manifest.get("contract") != contract):
+            raise ValueError("Checkpoint trainer/configuration contract does not match this run")
+        for key in ("completed_epoch", "current_step", "optimizer_updates"):
+            if type(manifest.get(key)) is not int or manifest[key] < 0:
+                raise ValueError("Checkpoint has invalid completed-epoch progress")
+        artifacts = manifest.get("artifacts")
+        required = {"optimizer.bin", "scheduler.bin", "random_states_0.pkl", "custom_checkpoint_0.pkl"}
+        if (not isinstance(artifacts, dict) or not required.issubset(artifacts)
+                or not {"model.safetensors", "pytorch_model.bin"}.intersection(artifacts)):
+            raise ValueError("Checkpoint is missing required training state")
+        actual_files = {item.name for item in path.iterdir() if item.name != marker.name}
+        if actual_files != set(artifacts):
+            raise ValueError("Checkpoint artifact inventory does not match its manifest")
+        for name, digest in artifacts.items():
+            artifact = path / name
+            if (Path(name).name != name or artifact.is_symlink() or not artifact.is_file()
+                    or self._artifact_digest(artifact) != digest):
+                raise ValueError(f"Checkpoint artifact integrity check failed: {name}")
+        return manifest
+
+    def find_latest_accelerate(self, contract: Dict[str, Any]) -> Optional[str]:
+        candidates = []
+        for path in self.save_dir.glob("epoch_*_step_*"):
+            if not path.is_dir() or path.is_symlink():
+                continue
+            try:
+                manifest = self.validate_accelerate(path, contract)
+            except ValueError:
+                continue
+            candidates.append((manifest["completed_epoch"], manifest["current_step"], str(path)))
+        return max(candidates)[2] if candidates else None
+
 
 class BaseTrainer(ABC):
     """Abstract base class for all trainers.
@@ -381,6 +457,8 @@ class BaseTrainer(ABC):
             - Simplified gradient accumulation
             - No manual .to(device) or rank判断 needed
         """
+        if type(config.accumulation_steps) is not int or config.accumulation_steps < 1:
+            raise ValueError("accumulation_steps must be a positive integer")
         self.config = config
         self.model = model
         self.train_loader = train_loader
@@ -393,7 +471,8 @@ class BaseTrainer(ABC):
             self.accelerator = Accelerator(
                 mixed_precision=amp_dtype if config.use_amp else "no",
                 gradient_accumulation_steps=config.accumulation_steps,
-                device_placement=False,
+                cpu=device is not None and torch.device(device).type == "cpu",
+                device_placement=True,
             )
             self.device = self.accelerator.device
         else:
@@ -402,13 +481,15 @@ class BaseTrainer(ABC):
         self.stats = TrainingStats()
         self.checkpoint_manager = CheckpointManager(
             config.model_save_dir,
-            version="0.8.5"
+            version=VERSION
         )
 
         self.optimizer: Optional[Optimizer] = None
         self.scheduler: Optional[LambdaLR] = None
         self.scaler: Optional[GradScaler] = None
         self.criterion: Optional[nn.Module] = None
+        self._pending_microbatches = 0
+        self._accumulated_weight = 0.0
 
         self._setup_signal_handlers()
         self._setup_metrics()
@@ -456,77 +537,105 @@ class BaseTrainer(ABC):
             **kwargs: Additional arguments specific to the training paradigm.
 
         Returns:
-            Tuple of (loss tensor, metrics dictionary).
+            Tuple of (mean loss tensor, metrics dictionary). By default,
+            accumulation averages microbatch losses equally. For differently
+            sized means, metrics may provide a positive finite ``loss_weight``
+            denominator; the existing SFT ``num_tokens`` count is also supported.
+            No denominator is inferred from tensor shapes.
         """
         pass
 
     def training_step(
         self,
-        batch: Dict[str, torch.Tensor]
+        batch: Dict[str, torch.Tensor],
+        *,
+        is_last_batch: bool = False,
     ) -> Dict[str, float]:
-        """Execute a single training step.
+        """Accumulate one real microbatch and update at a window boundary.
 
-        2025-2026 Best Practice:
-            When use_accelerate=True:
-                loss, metrics = self.compute_loss(batch)
-                accelerator.backward(loss)  # 自动处理混合精度和梯度缩放
-                accelerator.step(self.optimizer)
-                accelerator.zero_grad()
-
-            When use_accelerate=False (Legacy):
-                使用手动autocast + GradScaler管理
+        Prepared Accelerate optimizers own step/zero_grad suppression; the
+        accumulate context also flushes the prepared dataloader's final batch.
+        Legacy callers use is_last_batch to flush an incomplete final window.
         """
         if self.model is None:
             raise RuntimeError("Model not initialized")
 
-        if self.use_accelerate:
-            loss, metrics = self.compute_loss(batch)
-            self.accelerator.backward(loss)
-
-            if (self.stats.current_step + 1) % self.config.accumulation_steps == 0:
-                if self.config.max_grad_norm > 0:
-                    self.accelerator.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
-                self.accelerator.step(self.optimizer)
-                self.accelerator.zero_grad()
-                if self.scheduler:
-                    self.scheduler.step()
-
-            return {"loss": loss.item(), **metrics}
-        else:
+        context = self.accelerator.accumulate(self.model) if self.use_accelerate else nullcontext()
+        with context:
             use_amp = self.config.use_amp and self.device.type == "cuda"
             amp_dtype = torch.bfloat16 if self.config.amp_dtype == "bf16" else torch.float16
-
-            with autocast(enabled=use_amp, device_type=self.device.type, dtype=amp_dtype):
+            precision = (self.accelerator.autocast() if self.use_accelerate else
+                         autocast(enabled=use_amp, device_type=self.device.type, dtype=amp_dtype))
+            with precision:
                 loss, metrics = self.compute_loss(batch)
-
-            loss = loss / self.config.accumulation_steps
-
-            if self.scaler is not None:
-                self.scaler.scale(loss).backward()
+            weight = metrics.get("loss_weight", metrics.get("num_tokens", 1))
+            if (isinstance(weight, bool) or not isinstance(weight, (int, float))
+                    or not math.isfinite(weight) or weight <= 0):
+                raise ValueError("loss weight must be a positive finite number")
+            self._pending_microbatches += 1
+            self._accumulated_weight += weight
+            weighted_loss = loss * weight
+            if self.use_accelerate:
+                # backward divides by accumulation_steps; normalization below
+                # instead uses the actual window denominator, including its tail.
+                self.accelerator.backward(weighted_loss * self.accelerator.gradient_accumulation_steps)
+                update = self.accelerator.sync_gradients
             else:
-                loss.backward()
-
-            step_metrics = {"loss": loss.item() * self.config.accumulation_steps, **metrics}
-
-            if (self.stats.current_step + 1) % self.config.accumulation_steps == 0:
-                if self.config.max_grad_norm > 0:
-                    if self.scaler is not None:
-                        self.scaler.unscale_(self.optimizer)
-                    torch.nn.utils.clip_grad_norm_(
-                        self.model.parameters(), self.config.max_grad_norm
-                    )
-
                 if self.scaler is not None:
+                    self.scaler.scale(weighted_loss).backward()
+                else:
+                    weighted_loss.backward()
+                update = self._pending_microbatches == self.config.accumulation_steps or is_last_batch
+
+            if update:
+                self._normalize_accumulated_gradients()
+                if self.config.max_grad_norm > 0:
+                    if self.use_accelerate:
+                        self.accelerator.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+                    else:
+                        if self.scaler is not None:
+                            self.scaler.unscale_(self.optimizer)
+                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+
+            if self.use_accelerate:
+                self.optimizer.step()
+                updated = update and not self.accelerator.optimizer_step_was_skipped
+                self.optimizer.zero_grad(set_to_none=True)
+            elif update:
+                if self.scaler is not None:
+                    previous_scale = self.scaler.get_scale()
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
+                    updated = self.scaler.get_scale() >= previous_scale
                 else:
                     self.optimizer.step()
+                    updated = True
+                self.optimizer.zero_grad(set_to_none=True)
+            else:
+                updated = False
 
-                self.optimizer.zero_grad()
-                if self.scheduler:
+            if updated:
+                self.stats.optimizer_updates += 1
+                if self.scheduler is not None:
                     self.scheduler.step()
+            if update:
+                self._pending_microbatches = 0
+                self._accumulated_weight = 0.0
 
-            return step_metrics
+        return {"loss": loss.item(), **metrics}
+
+    def _normalize_accumulated_gradients(self) -> None:
+        denominator = self._accumulated_weight
+        if self.use_accelerate and self.accelerator.num_processes > 1:
+            # DDP averages each rank's gradient numerator, so normalize by the
+            # matching mean of rank denominators, not the local token count.
+            total = self.accelerator.reduce(
+                torch.tensor(denominator, device=self.device), reduction="sum"
+            )
+            denominator = total.item() / self.accelerator.num_processes
+        for parameter in self.model.parameters():
+            if parameter.grad is not None:
+                parameter.grad.div_(denominator)
 
     def eval_step(self, batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
         """Execute a single evaluation step."""
@@ -595,9 +704,58 @@ class BaseTrainer(ABC):
         if not self.config.use_amp or self.device.type != "cuda":
             return None
 
-        if torch.cuda.is_bf16_supported():
-            return GradScaler('cuda', bf16=True)
-        return GradScaler('cuda', bf16=False)
+        return GradScaler("cuda", enabled=self.config.amp_dtype == "fp16")
+
+    def _resume_contract(self) -> Dict[str, Any]:
+        configuration = asdict(self.config)
+        for key in ("epochs", "model_save_dir", "resume_from", "auto_resume"):
+            configuration.pop(key, None)
+        # Path/device-valued custom config fields have stable textual forms.
+        configuration = json.loads(json.dumps(configuration, default=str, allow_nan=False))
+        return {
+            "trainer": f"{type(self).__module__}.{type(self).__qualname__}",
+            "configuration": configuration,
+            "num_processes": self.accelerator.num_processes,
+            "device": self.device.type,
+            "model": {name: {"shape": list(value.shape), "dtype": str(value.dtype)}
+                      for name, value in self.accelerator.unwrap_model(self.model).state_dict().items()},
+            "trainer_state": json.loads(json.dumps(self._get_extra_checkpoint_state(), default=str)),
+            "batches_per_epoch": len(self.train_loader),
+            "batch_size": getattr(self.train_loader.batch_sampler, "batch_size", None),
+            "drop_last": self.train_loader.drop_last,
+            "loader_generators": [[generator is not None for generator in self._loader_generators(loader)]
+                                  for loader in (self.train_loader, self.eval_loader)],
+        }
+
+    @staticmethod
+    def _loader_generators(loader):
+        if loader is None:
+            return []
+        sampler = loader.get_sampler() if hasattr(loader, "get_sampler") else loader.sampler
+        return [getattr(loader, "generator", None), getattr(sampler, "generator", None)]
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Accelerate custom state for completed-epoch progress and loader RNG."""
+        return {
+            "stats": self.stats.to_dict(),
+            "loaders": [[generator.get_state() if generator is not None else None
+                         for generator in self._loader_generators(loader)]
+                        for loader in (self.train_loader, self.eval_loader)],
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        self.stats = TrainingStats(**state["stats"])
+        for loader, states in zip((self.train_loader, self.eval_loader), state["loaders"]):
+            generators = self._loader_generators(loader)
+            if len(generators) != len(states):
+                raise ValueError("Checkpoint data-loader RNG contract does not match")
+            for generator, saved in zip(generators, states):
+                if (generator is None) != (saved is None):
+                    raise ValueError("Checkpoint data-loader RNG contract does not match")
+                if generator is not None:
+                    generator.set_state(saved.cpu())
+            if loader is not None and hasattr(loader, "set_epoch"):
+                loader.set_epoch(self.stats.current_epoch + 1)
 
     def fit(self) -> nn.Module:
         """Main training loop with Accelerate integration.
@@ -609,23 +767,29 @@ class BaseTrainer(ABC):
             - No manual rank判断 needed
             - Automatic mixed precision via Accelerator
         """
+        if self.train_loader is None:
+            raise RuntimeError("Train loader not provided")
+        if len(self.train_loader) == 0:
+            raise RuntimeError("Train loader is empty")
         if self.model is None:
             self.model = self.build_model()
 
         self.optimizer = self.build_optimizer()
-
+        self.scheduler = self.build_scheduler()
         if self.use_accelerate:
-            self.model, self.optimizer, self.train_loader = self.accelerator.prepare(
-                self.model, self.optimizer, self.train_loader
+            self.model, self.optimizer, self.train_loader, self.scheduler = self.accelerator.prepare(
+                self.model, self.optimizer, self.train_loader, self.scheduler
             )
             if self.eval_loader is not None:
                 self.eval_loader = self.accelerator.prepare(self.eval_loader)
             self.scaler = None
+            self.accelerator.register_for_checkpointing(self)
         else:
             self.model.to(self.device)
             self.scaler = self.build_scaler()
-
-        self.scheduler = self.build_scheduler()
+        self.optimizer.zero_grad(set_to_none=True)
+        self._pending_microbatches = 0
+        self._accumulated_weight = 0.0
 
         self._apply_compile()
         self._apply_gradient_checkpointing()
@@ -633,46 +797,39 @@ class BaseTrainer(ABC):
         self._before_training()
 
         start_epoch = 0
-        if self.config.resume_from:
-            if os.path.exists(self.config.resume_from):
-                if self.use_accelerate:
-                    self.accelerator.load_state(self.config.resume_from)
-                    logger.info(f"Resumed from {self.config.resume_from}")
-                else:
-                    epoch, step, best_loss, _ = self.checkpoint_manager.load(
-                        self.config.resume_from, self.model, self.optimizer,
-                        self.scheduler, self.device
-                    )
-                    start_epoch = epoch + 1
-                    self.stats.best_loss = best_loss
-                    self.stats.current_step = step
-                    logger.info(f"Resumed from epoch {epoch}, step {step}")
-        elif self.config.auto_resume:
-            latest = self.checkpoint_manager.find_latest()
-            if latest:
-                try:
-                    if self.use_accelerate:
-                        self.accelerator.load_state(latest)
-                        logger.info(f"Auto-resumed from {latest}")
-                    else:
-                        epoch, step, best_loss, _ = self.checkpoint_manager.load(
-                            latest, self.model, self.optimizer,
-                            self.scheduler, self.device
-                        )
-                        start_epoch = epoch + 1
-                        self.stats.best_loss = best_loss
-                        self.stats.current_step = step
-                        logger.info(f"Auto-resumed from {latest}")
-                except Exception as e:
-                    logger.warning(f"Could not load checkpoint: {e}")
+        if self.use_accelerate:
+            contract = self._resume_contract()
+            resume_path = self.config.resume_from
+            if not resume_path and self.config.auto_resume:
+                resume_path = self.checkpoint_manager.find_latest_accelerate(contract)
+            if resume_path:
+                manifest = self.checkpoint_manager.validate_accelerate(Path(resume_path), contract)
+                self.accelerator.load_state(resume_path)
+                if (self.stats.current_epoch != manifest["completed_epoch"]
+                        or self.stats.current_step != manifest["current_step"]
+                        or self.stats.optimizer_updates != manifest["optimizer_updates"]):
+                    raise ValueError("Checkpoint progress does not match its completion manifest")
+                start_epoch = self.stats.current_epoch + 1
+                logger.info(f"Resumed after completed epoch {start_epoch}")
+        else:
+            resume_path = self.config.resume_from
+            if not resume_path and self.config.auto_resume:
+                resume_path = self.checkpoint_manager.find_latest()
+            if resume_path:
+                epoch, step, best_loss, _ = self.checkpoint_manager.load(
+                    resume_path, self.model, self.optimizer, self.scheduler, self.device
+                )
+                start_epoch = epoch + 1
+                self.stats.best_loss = best_loss
+                self.stats.current_step = step
+                logger.info(f"Resumed from epoch {epoch}, step {step}")
 
-        if self.train_loader is None:
-            raise RuntimeError("Train loader not provided")
-
-        best_eval_loss = float("inf")
-        patience_counter = 0
+        best_eval_loss = self.stats.best_epoch_loss
+        patience_counter = self.stats.patience_counter
+        completed_epoch = False
 
         for epoch in range(start_epoch, self.config.epochs):
+            completed_epoch = False
             if BaseTrainer.TERMINATE_TRAINING:
                 logger.warning("Terminating training early")
                 break
@@ -695,7 +852,9 @@ class BaseTrainer(ABC):
                     break
 
                 batch = self._prepare_batch(batch)
-                metrics = self.training_step(batch)
+                metrics = self.training_step(
+                    batch, is_last_batch=batch_idx + 1 == len(self.train_loader)
+                )
 
                 epoch_loss += metrics.get("loss", 0)
                 num_batches += 1
@@ -727,6 +886,7 @@ class BaseTrainer(ABC):
                         is_best = False
                         patience_counter += 1
 
+                    self.stats.patience_counter = patience_counter
                     self._on_eval_complete(eval_metrics, is_best)
 
                     if (self.config.early_stopping_patience > 0 and
@@ -739,6 +899,13 @@ class BaseTrainer(ABC):
                             )
                             break
 
+            if num_batches != len(self.train_loader) or self._pending_microbatches:
+                # A signal/early-stop inside an epoch is not an exact-resume boundary.
+                # Keep the last completed checkpoint; do not label partial state final.
+                logger.warning("Stopped during an incomplete epoch; keeping the last completed checkpoint")
+                break
+            completed_epoch = True
+
             epoch_time = time.time() - epoch_start
             self.stats.epoch_times.append(epoch_time)
 
@@ -748,14 +915,17 @@ class BaseTrainer(ABC):
                 f"loss: {avg_epoch_loss:.4f}, time: {epoch_time:.1f}s"
             )
 
+            self._on_epoch_complete(epoch, avg_epoch_loss)
             if (epoch + 1) % self.config.checkpoint_every == 0 or epoch == self.config.epochs - 1:
                 is_best = avg_epoch_loss < best_eval_loss
                 if is_best:
                     best_eval_loss = avg_epoch_loss
+                    self.stats.best_epoch_loss = best_eval_loss
 
                 if self.use_accelerate:
-                    save_dir = self.checkpoint_manager.save_dir
-                    self.accelerator.save_state(str(save_dir / f"epoch_{epoch}_step_{self.stats.current_step}"))
+                    self.checkpoint_manager.save_accelerate(
+                        self.accelerator, f"epoch_{epoch}_step_{self.stats.current_step}", contract, self.stats
+                    )
                 else:
                     self.checkpoint_manager.save(
                         model=self.model,
@@ -769,14 +939,14 @@ class BaseTrainer(ABC):
                         extra_state=self._get_extra_checkpoint_state(),
                     )
 
-            self._on_epoch_complete(epoch, avg_epoch_loss)
 
         self._after_training()
 
-        if self.model is not None:
+        if self.model is not None and completed_epoch:
             if self.use_accelerate:
-                final_dir = self.checkpoint_manager.save_dir / "final"
-                self.accelerator.save_state(str(final_dir))
+                final_dir = self.checkpoint_manager.save_accelerate(
+                    self.accelerator, "final", contract, self.stats
+                )
                 logger.info(f"Training complete. Final state saved to {final_dir}")
             else:
                 final_path = self.checkpoint_manager.save(
@@ -785,7 +955,7 @@ class BaseTrainer(ABC):
                     scheduler=self.scheduler,
                     scaler=self.scaler,
                     stats=self.stats,
-                    epoch=self.config.epochs - 1,
+                    epoch=self.stats.current_epoch,
                     step=self.stats.current_step,
                     is_best=False,
                     extra_state=self._get_extra_checkpoint_state(),
@@ -836,7 +1006,6 @@ class BaseTrainer(ABC):
     def _apply_gradient_checkpointing(self) -> None:
         """Configure gradient checkpointing for memory-efficient training.
         
-        Gradient checkpointing trades 20-30% more compute for 30-50% less memory.
         It recomputes activations during backward pass instead of storing them.
         """
         if not self.config.use_gradient_checkpointing:
@@ -847,6 +1016,10 @@ class BaseTrainer(ABC):
             return
         
         if hasattr(self.model, 'enable_gradient_checkpointing'):
+            if hasattr(self.model, 'set_gradient_checkpointing_ratio'):
+                self.model.set_gradient_checkpointing_ratio(self.config.gradient_checkpointing_ratio)
+            elif self.config.gradient_checkpointing_ratio != 1.0:
+                raise ValueError('Model does not support a partial gradient checkpointing ratio')
             self.model.enable_gradient_checkpointing()
             logger.info(
                 f"Gradient checkpointing enabled with ratio={self.config.gradient_checkpointing_ratio:.1f}"

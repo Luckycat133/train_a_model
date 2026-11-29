@@ -24,7 +24,7 @@ from tokenizer import ClassicalTokenizer
 from processor import MemoryPool
 from train_model import LMDataset
 
-def test_classical_tokenizer():
+def check_classical_tokenizer():
     """测试优化后的分词器性能"""
     logger.info("开始测试 ClassicalTokenizer 性能...")
     
@@ -63,7 +63,7 @@ def test_classical_tokenizer():
     
     return True
 
-def test_memory_pool():
+def check_memory_pool():
     """测试优化后的内存池性能"""
     logger.info("开始测试 MemoryPool 性能...")
     
@@ -93,7 +93,7 @@ def test_memory_pool():
     
     return True
 
-def test_lm_dataset():
+def check_lm_dataset():
     """测试优化后的数据集加载性能"""
     logger.info("开始测试 LMDataset 性能...")
     
@@ -136,14 +136,29 @@ def test_lm_dataset():
     
     return True
 
+
+
+# Pytest treats returned False as a pass; require each CLI check to succeed.
+def test_classical_tokenizer():
+    assert check_classical_tokenizer() is True
+
+
+def test_memory_pool():
+    assert check_memory_pool() is True
+
+
+def test_lm_dataset():
+    assert check_lm_dataset() is True
+
+
 def run_all_tests():
     """运行所有性能测试"""
     logger.info("开始运行所有性能测试...")
     
     tests = [
-        ("ClassicalTokenizer", test_classical_tokenizer),
-        ("MemoryPool", test_memory_pool),
-        ("LMDataset", test_lm_dataset)
+        ("ClassicalTokenizer", check_classical_tokenizer),
+        ("MemoryPool", check_memory_pool),
+        ("LMDataset", check_lm_dataset)
     ]
     
     results = {}
@@ -189,4 +204,4 @@ def run_all_tests():
     return all_passed
 
 if __name__ == "__main__":
-    run_all_tests()
+    raise SystemExit(0 if run_all_tests() else 1)

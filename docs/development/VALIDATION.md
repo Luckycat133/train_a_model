@@ -1,8 +1,10 @@
 # 验证门禁与证据规范
 
-更新日期：2026-11-15。当前代码状态见 [ROADMAP](../../ROADMAP.md)，问题编号见 [审查](AUDIT_2026-11-15.md)。
+门禁规范基线：2026-11-15；证据更新：2026-11-29。当前工程验收见 [实验报告](../../EXPERIMENT_REPORT.md)，历史计划见 [ROADMAP](../../ROADMAP.md)，问题编号见 [审查](AUDIT_2026-11-15.md)。
 
-**以下 G1–G6 是必须实现并执行的验收要求，不是本次已增加的测试或 CI job。当前 CI 仅覆盖 G0 中的源码编译和 CLI 测试。**
+**G0–G6 是验收要求，不能整组推定通过。** 2026-11-29 实查 `4003de49` 的 [CI run 46243864424](https://github.com/Luckycat133/train_a_model/actions/runs/46243864424)，baseline、Tokenizer ID/dataset、Real CPU training and epoch resume 三个 job 均成功。当前覆盖还包括 MLA 数值/cache、两次相同微型基准构建和 checkpoint 加载 CPU SFT。具体命令见 [workflow](../../.github/workflows/ci.yml)，候选版本回归与未覆盖项见实验报告。 0.9.5 本地完整 `tests test` 门禁为430通过、1项CUDA性能用例跳过；编译通过。Accelerate 1.16.0 的单进程CPU积累及完成epoch精确恢复已经实际执行；完整环境、命令和恢复数据身份限制见实验报告，不能扩展为多进程/GPU验收。
+
+历史状态：2026-11-15 制定本规范时，CI 仅有源码编译和两个 CLI 测试；该快照已被后续 CPU/MLA/SFT 工程证据补充。
 
 ## 结果与证据格式
 
@@ -21,15 +23,15 @@ python -m pytest -q tests/test_cli_contract.py
 python -m src.run --help
 ```
 
-基线历史 CI 只执行前面安装/编译/pytest 三项；`--help` 在其中一个测试里运行。该文件有两个测试，另一个仅检查 quick preset 的参数，并未验证训练随机性。
+2026-11-15 基线历史 CI 只执行前面安装/编译/pytest 三项；`--help` 在其中一个测试里运行。该文件有两个测试，另一个仅检查 quick preset 的参数，并未验证训练随机性。
 
-后续实现需要在依赖合规的环境收集两个目录并保留结果：
+完整验收须在依赖合规的环境收集两个目录并保留结果：
 
 ```bash
 python -m pytest --collect-only -q test tests
 ```
 
-该收集命令在基线未由本次审查执行；架构测试引用缺失 MLA 类是已知静态阻断。默认路径测试必须可收集；可选 MLA 测试应单独隔离并说明未实现，不能连带跳过基础注意力测试。禁止把收集错误改写成“0 tests passed”。
+历史记录：2026-11-15 未执行上述收集，且当时架构测试引用了缺失的 MLA 类。当前已有 MLA 实现及 CPU 测试；完整 `test/` 与 `tests/` 运行结果和可选依赖跳过须单独记录。默认路径测试必须可收集，不得连带跳过基础注意力或把收集错误改写成“0 tests passed”。
 
 配置验收包括 CLI > YAML > 默认值优先级、拒绝未知键和非法类型、解析配置回显、实际导入的 `src.config.__file__`、tokenizer 与模型词表一致性。不能静默丢弃嵌套配置。干净环境安装须满足仓库要求；仅能运行低版本探针不算通过。
 
@@ -65,13 +67,13 @@ MLA 另需真实类、模型路由、压缩 cache 格式与位置编码设计，
 
 关闭 AMP、compile、MoE、未验收 checkpointing，使用有版本的小数据及真实模型/optimizer，完成至少两次 optimizer update。loss、梯度和参数必须有限，至少一组非冻结参数变化。记录有效 token 数、更新数、学习率序列；零有效 batch 必须报错。
 
-修复后执行当前真实 smoke 入口：
+当前真实 CPU smoke 入口：
 
 ```bash
 python -m src.run --quick --no_cuda
 ```
 
-基线状态为 BLOCKED；该命令存在并不代表已通过。还需独立固定 seed 小样本过拟合测试，预算/成功阈值在运行前写入测试；不能用它替代 G2，也不能称为泛化质量。
+2026-11-15 基线状态曾为 BLOCKED。后续 `tests/test_cpu_training.py` 和上述远端 CI 已验证真实 CPU 更新及完成 epoch 精确恢复。声明更强的训练收敛能力时仍需固定 seed、预先确定预算/阈值的小样本过拟合测试；不能用它替代 G2，也不能称为泛化质量。
 
 checkpoint 需要真实写入、重载并比较 logits。连续 N 次更新，对比分段 K 次更新、保存/重载、再 N-K 次更新：比较参数、optimizer、scheduler、适用 scaler、global step、RNG 及采样游标。只恢复权重应标为 warm start，不是 resume。GPU/非确定性误差单独定义，CPU 不能靠跳过状态比较通过。
 
@@ -107,7 +109,7 @@ Accelerate/DDP 使用真实多进程短运行验证设备放置、accumulate/syn
 
 ## CI 落地与声明规则
 
-下一代码 PR 应新增真实 CPU 合约/数值/smoke job；job 名称与测试文件在实现时确定，本文件不虚构已存在的 workflow。默认训练声明至少需 G0–G3；SFT 还需 G4；优化/设备声明需相应 G5；质量/加速声明需 G6。
+2026-11-15 的后续计划是增加真实 CPU 合约/数值/smoke job；当前 workflow 已包含 baseline、tokenizer-id、cpu-training 三项。后续变更须将实际新增回归接入相应 job，并核对该提交的远端结果。默认训练声明至少需 G0–G3；SFT 还需 G4；优化/设备声明需相应 G5；质量/加速声明需 G6。
 
 发布或状态升级必须附结果清单。纯文档 PR 只能报告文档校验与历史/静态证据，不能关闭运行时阻断。
 
@@ -115,7 +117,9 @@ Accelerate/DDP 使用真实多进程短运行验证设备放置、accumulate/syn
 
 2026-11-15 核对官方文档：[SDPA](https://docs.pytorch.org/docs/2.15/generated/torch.nn.functional.scaled_dot_product_attention.html)、[torch.save](https://docs.pytorch.org/docs/2.15/generated/torch.save.html)、[AMP](https://docs.pytorch.org/docs/2.15/amp.html)、[Accelerate accumulation](https://huggingface.co/docs/accelerate/usage_guides/gradient_accumulation)。这些是契约依据，不是本项目已经在文档版本上运行的证据；实际支持版本仍需记录并执行门禁。
 
-## 2026-11-22 CPU training evidence
+## Historical 2026-11-22 CPU training evidence
+
+The following record describes its dated baseline. In particular, its missing-MLA observation was superseded by the 2026-11-29 implementation/tests and CI evidence above; retain the historical result without treating it as current status.
 
 Baseline `6c4ef975`: the public CPU quick command reached model and dataset setup,
 then its four hard-coded data-loader workers hit restricted IPC before update 1.

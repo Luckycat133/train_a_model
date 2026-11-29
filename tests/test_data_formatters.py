@@ -1,0 +1,109 @@
+"""Regression coverage for formatter data preservation and public entry points."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from src.data import JSONLFormatter, SentenceFormatter, DialogueFormatter
+from src.data.formatters import create_formatter
+
+
+@pytest.mark.parametrize('body', ['{"text":"hello"}', ' \n {"text":"hello"}', '{\n  "text": "hello"\n}', '[{"text":"hello"}]', '\n [{"text":"hello"}]'])
+def test_json_detection_handles_objects_arrays_and_whitespace(tmp_path, body):
+    source = tmp_path / 'source.json'
+    source.write_text(body)
+    output = tmp_path / 'out.jsonl'
+    stats = create_formatter('jsonl').convert(source, output)
+    assert json.loads(output.read_text()) == {'text': 'hello'}
+    assert (stats.input_count, stats.output_count) == (1, 1)
+
+
+def test_jsonl_with_json_extension(tmp_path):
+    source = tmp_path / 'source.json'
+    source.write_text('{"text":"one"}\n{"text":"two"}\n')
+    output = tmp_path / 'out.jsonl'
+    stats = JSONLFormatter().convert(source, output)
+    assert [json.loads(line)['text'] for line in output.read_text().splitlines()] == ['one', 'two']
+    assert stats.output_count == 2
+
+
+def test_sentence_metadata_is_written_and_counted(tmp_path):
+    source = tmp_path / 'source.jsonl'
+    source.write_text('{"id":"source-1","text":"Hello world. Another sentence."}\n')
+    output = tmp_path / 'out.jsonl'
+    formatter = create_formatter('sentence', add_metadata=True)
+    stats = formatter.format_file(source, output, output_key='segments')
+    row = json.loads(output.read_text())
+    assert row['id'] == 'source-1'
+    assert row['text'] == 'Hello world. Another sentence.'
+    assert row['segments'] == formatter.format(row['text'])
+    assert row['sentence_count'] == len(row['segments'])
+    assert (stats.input_count, stats.output_count, stats.skipped_count) == (1, 1, 0)
+
+
+CASES = [
+    ('auto', '{"text":"one"}\n'),
+    ('json', '{"text":"one"}'),
+    ('jsonl', '{"text":"one"}\n'),
+    ('csv', 'text\none\n'),
+    ('text', 'one\n'),
+    ('sentence', '{"text":"Hello world."}\n'),
+    ('dialogue', '{"messages":[{"role":"user","content":"hello"}]}\n'),
+]
+
+
+def convert(kind, source, output):
+    if kind == 'sentence':
+        return SentenceFormatter().format_file(source, output)
+    if kind == 'dialogue':
+        return DialogueFormatter().convert(source, output, input_format='openai')
+    formatter = JSONLFormatter()
+    if kind == 'auto':
+        return formatter.convert(source, output, input_format='jsonl')
+    return getattr(formatter, f'convert_{kind}_to_jsonl')(source, output)
+
+
+@pytest.mark.parametrize('kind,body', CASES)
+@pytest.mark.parametrize('alias', ['same', 'symlink', 'hardlink'])
+def test_output_alias_rejected_without_truncating_input(tmp_path, kind, body, alias):
+    source = tmp_path / 'source'
+    source.write_text(body)
+    source.chmod(0o640)
+    output = source if alias == 'same' else tmp_path / 'output'
+    if alias == 'symlink':
+        output.symlink_to(source)
+    elif alias == 'hardlink':
+        os.link(source, output)
+    with pytest.raises(ValueError, match='same file'):
+        convert(kind, source, output)
+    assert source.read_text() == body
+    assert source.stat().st_mode & 0o777 == 0o640
+    assert output.is_symlink() == (alias == 'symlink')
+
+
+def test_unrelated_output_keeps_permissions_and_symlink(tmp_path):
+    source = tmp_path / 'source.jsonl'
+    source.write_text('{"text":"one"}\n')
+    target = tmp_path / 'target.jsonl'
+    target.write_text('old output')
+    target.chmod(0o640)
+    output = tmp_path / 'output.jsonl'
+    output.symlink_to(target)
+    inode = target.stat().st_ino
+    JSONLFormatter().convert(source, output)
+    assert output.is_symlink()
+    assert target.stat().st_ino == inode
+    assert target.stat().st_mode & 0o777 == 0o640
+    assert target.read_text() == source.read_text().replace(':', ': ')
+
+
+def test_formatter_module_cli(tmp_path):
+    source = tmp_path / 'source.json'
+    source.write_text('{"text":"hello"}')
+    output = tmp_path / 'output.jsonl'
+    result = subprocess.run([sys.executable, '-m', 'src.data.formatters', '--input', str(source), '--output', str(output)], cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(output.read_text()) == {'text': 'hello'}
