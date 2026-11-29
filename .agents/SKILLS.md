@@ -12,7 +12,7 @@ Load only the Skill whose trigger matches the current task. A Skill may be reuse
 | `lingmao-experiment-closeout` | Default experiment reproduction, resume provenance, report and archive evidence |
 | `pytorch-patterns` | Existing model-training workflow |
 | `managing-python-dependencies` | Python environment and dependency changes |
-| `github-actions` | Training-project CI and security workflows |
+| [github-actions](skills/github-actions/SKILL.md) | Training-project CI and security workflows |
 
 ## Maintenance rules
 
@@ -21,3 +21,15 @@ Load only the Skill whose trigger matches the current task. A Skill may be reuse
 - Prefer links for IDE-specific discovery so Codex and Claude read the same maintained content.
 - Add or expand a Skill only when it captures repeatable project knowledge that is not already clear from code or repository documentation.
 - For small changes, run focused checks first and expand testing only when failures, risk, or new scope justify it.
+
+## Bundled GitHub Actions references
+
+The community `github-actions` 1.0.0 skill card uses an older `artifact/`
+layout. Keep that source unchanged; use these existing sibling documents:
+[setup](skills/github-actions/setup.md),
+[workflow patterns](skills/github-actions/workflow-patterns.md),
+[security](skills/github-actions/security-model.md),
+[debugging](skills/github-actions/debugging-playbook.md),
+[releases](skills/github-actions/release-patterns.md), and
+[performance](skills/github-actions/performance-tuning.md).
+The [Skill entry](skills/github-actions/SKILL.md) also lists the correct paths.

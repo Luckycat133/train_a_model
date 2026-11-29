@@ -2,7 +2,7 @@ name: "CodeQL Analysis"
 
 on:
   push:
-    branches: [ "main", "master", "remake" ]
+    branches: [ "main", "master", "remake", "chore/refactor-redundancy-train_a_model-20261128-b07cecb" ]
   pull_request:
     branches: [ "main", "master", "remake" ]
   schedule:
