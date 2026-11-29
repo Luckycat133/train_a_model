@@ -134,6 +134,11 @@ def prepare_texts_from_jsonl(jsonl_path):
     return texts
 
 
+def _model_logits(model, input_ids):
+    output = model(input_ids)
+    return output[0] if isinstance(output, tuple) else output
+
+
 def train_model(
     train_file: str,
     model_save_dir: str = "model_weights/usable_model",
@@ -199,18 +204,18 @@ def train_model(
     # 3. Create model
     logger.info("Creating model...")
     vocab_size = len(tokenizer.token_to_id)
-    model = SimpleTransformer(
-        vocab_size=vocab_size,
-        d_model=d_model,
-        nhead=nhead,
-        num_layers=num_layers,
-        dim_feedforward=dim_feedforward,
-        dropout=dropout,
-        max_len=context_length * 2,
-        mode="modern",
-        use_weight_tying=True,
-    ).to(device)
-    
+    model_config = {
+        "vocab_size": vocab_size,
+        "d_model": d_model,
+        "nhead": nhead,
+        "num_layers": num_layers,
+        "dim_feedforward": dim_feedforward,
+        "dropout": dropout,
+        "max_len": context_length * 2,
+        "mode": "modern",
+    }
+    model = SimpleTransformer(**model_config, use_weight_tying=True).to(device)
+
     # 4. Training setup
     optimizer = optim.AdamW(
         model.parameters(),
@@ -239,7 +244,7 @@ def train_model(
             input_ids = batch["input_ids"].to(device)
             target_ids = batch["target_ids"].to(device)
             
-            logits, _ = model(input_ids)
+            logits = _model_logits(model, input_ids)
             loss = criterion(
                 logits.view(-1, vocab_size),
                 target_ids.view(-1)
@@ -263,43 +268,23 @@ def train_model(
         
         # Save checkpoint
         checkpoint_path = os.path.join(model_save_dir, f"checkpoint_epoch_{epoch + 1}.pt")
-        torch.save({
+        checkpoint = {
             "epoch": epoch,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "loss": avg_loss,
-            "model_config": {
-                "vocab_size": vocab_size,
-                "d_model": d_model,
-                "nhead": nhead,
-                "num_layers": num_layers,
-                "dim_feedforward": dim_feedforward,
-                "dropout": dropout,
-                "max_len": context_length * 2,
-                "mode": "modern",
-            },
-        }, checkpoint_path)
+            "model_config": model_config,
+        }
+        torch.save(checkpoint, checkpoint_path)
         logger.info(f"Checkpoint saved to {checkpoint_path}")
         
         # Save best model
         if avg_loss < best_loss:
             best_loss = avg_loss
             best_path = os.path.join(model_save_dir, "best_model.pt")
-            torch.save({
-                "epoch": epoch,
-                "model_state_dict": model.state_dict(),
-                "loss": avg_loss,
-                "model_config": {
-                    "vocab_size": vocab_size,
-                    "d_model": d_model,
-                    "nhead": nhead,
-                    "num_layers": num_layers,
-                    "dim_feedforward": dim_feedforward,
-                    "dropout": dropout,
-                    "max_len": context_length * 2,
-                    "mode": "modern",
-                },
-            }, best_path)
+            best_checkpoint = checkpoint.copy()
+            del best_checkpoint["optimizer_state_dict"]
+            torch.save(best_checkpoint, best_path)
             logger.info(f"New best model saved: {avg_loss:.4f}")
     
     elapsed = time.time() - start_time
@@ -309,16 +294,7 @@ def train_model(
     final_path = os.path.join(model_save_dir, "final_model.pt")
     torch.save({
         "model_state_dict": model.state_dict(),
-        "model_config": {
-            "vocab_size": vocab_size,
-            "d_model": d_model,
-            "nhead": nhead,
-            "num_layers": num_layers,
-            "dim_feedforward": dim_feedforward,
-            "dropout": dropout,
-            "max_len": context_length * 2,
-            "mode": "modern",
-        },
+        "model_config": model_config,
     }, final_path)
     logger.info(f"Final model saved to {final_path}")
     
@@ -368,7 +344,7 @@ def generate_text(model, tokenizer, prompt, max_length=100, temperature=0.8, dev
     generated = list(prompt)
     with torch.no_grad():
         for i in range(max_length):
-            logits, _ = model(input_tensor)
+            logits = _model_logits(model, input_tensor)
             next_logits = logits[0, -1, :] / temperature
             
             # Sample

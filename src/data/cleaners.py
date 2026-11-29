@@ -656,14 +656,7 @@ class QualityFilter:
         self.remove_noise = remove_noise
         self.remove_incomplete = remove_incomplete
 
-        self._stats = {
-            "total_input": 0,
-            "total_output": 0,
-            "removed_length": 0,
-            "removed_language": 0,
-            "removed_noise": 0,
-            "removed_repeat": 0,
-        }
+        self._reset_stats()
 
         self._init_noise_patterns()
 

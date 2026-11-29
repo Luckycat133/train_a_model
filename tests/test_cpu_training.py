@@ -140,3 +140,38 @@ def test_causal_sliding_window_and_boolean_key_mask_keep_only_allowed_past(use_s
     allowed = x.clone()
     allowed[:, 4] = torch.randn(1, 32)
     assert (a(allowed, attention_mask=mask)[0][:, 5] - original[:, 5]).abs().max() > 1e-5
+
+
+def test_usable_model_checkpoint_formats_round_trip(tmp_path):
+    from train_usable_model import generate_text, load_model, train_model as train_usable_model
+
+    train_file = tmp_path / "sample.jsonl"
+    train_file.write_text('{"text":"甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳"}\n', encoding="utf-8")
+    model, tokenizer = train_usable_model(
+        str(train_file), str(tmp_path), context_length=4, batch_size=8,
+        d_model=16, nhead=4, num_layers=1, dim_feedforward=32, dropout=0.0,
+        epochs=1, device=torch.device("cpu"),
+    )
+    base_keys = {"model_config", "model_state_dict"}
+    for name, extra_keys in [
+        ("checkpoint_epoch_1.pt", {"epoch", "loss", "optimizer_state_dict"}),
+        ("best_model.pt", {"epoch", "loss"}),
+        ("final_model.pt", set()),
+    ]:
+        checkpoint = torch.load(tmp_path / name, map_location="cpu", weights_only=True)
+        assert set(checkpoint) == base_keys | extra_keys
+        assert checkpoint["model_config"] == {
+            "vocab_size": len(tokenizer.token_to_id), "d_model": 16, "nhead": 4, "num_layers": 1,
+            "dim_feedforward": 32, "dropout": 0.0, "max_len": 8, "mode": "modern",
+        }
+        restored, _ = load_model(tmp_path / name)
+        assert restored.use_weight_tying
+        for key, value in model.state_dict().items():
+            assert torch.equal(restored.state_dict()[key], value)
+    assert generate_text(restored, tokenizer, "甲", max_length=1, device="cpu").startswith("甲")
+
+    class CachedOutput(torch.nn.Module):
+        def forward(self, input_ids):
+            return restored(input_ids, use_cache=True)
+
+    assert generate_text(CachedOutput(), tokenizer, "甲", max_length=1, device="cpu").startswith("甲")

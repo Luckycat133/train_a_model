@@ -87,6 +87,7 @@ class BaseDownloader(ABC):
         output_dir: Optional[str] = None,
         filename: str = "data.jsonl",
         progress_callback: Optional[Callable[[int, int], None]] = None,
+        **fetch_options: Any,
     ) -> Dict[str, int]:
         """下载并保存数据。
 
@@ -94,6 +95,7 @@ class BaseDownloader(ABC):
             output_dir: 输出目录，默认使用初始化时指定的目录。
             filename: 输出文件名。
             progress_callback: 进度回调函数，接收(current, total)参数。
+            **fetch_options: 传给 fetch_data 的来源筛选条件与数量上限。
 
         Returns:
             包含下载统计信息的字典。
@@ -108,7 +110,7 @@ class BaseDownloader(ABC):
         logger.info(f"开始下载数据到: {file_path}")
 
         with open(file_path, "w", encoding="utf-8") as f:
-            for item in self.fetch_data():
+            for item in self.fetch_data(**fetch_options):
                 total += 1
                 parsed = self.parse_item(item)
 
@@ -448,6 +450,7 @@ class WikiDownloader(BaseDownloader):
         return self.download(
             output_dir=output_dir,
             filename=filename,
+            mode="category", category=category, max_pages=max_pages,
         )
 
     def download_random(
@@ -468,6 +471,7 @@ class WikiDownloader(BaseDownloader):
         return self.download(
             output_dir=output_dir,
             filename=filename,
+            mode="random", max_pages=max_pages,
         )
 
 
@@ -541,7 +545,7 @@ class PoetryDownloader(BaseDownloader):
         fetched_count = 0
 
         for filename in files_to_fetch:
-            if max_poems and fetched_count >= max_poems:
+            if max_poems is not None and fetched_count >= max_poems:
                 break
 
             repo_path = filename
@@ -551,7 +555,7 @@ class PoetryDownloader(BaseDownloader):
                 try:
                     poems = json.loads(content)
                     for poem in poems:
-                        if max_poems and fetched_count >= max_poems:
+                        if max_poems is not None and fetched_count >= max_poems:
                             break
                         poem["_source_file"] = filename
                         yield poem
@@ -668,6 +672,7 @@ class PoetryDownloader(BaseDownloader):
         return self.download(
             output_dir=output_dir,
             filename="poetry_all.jsonl",
+            max_poems=max_poems,
         )
 
     def download_tang(
@@ -687,6 +692,8 @@ class PoetryDownloader(BaseDownloader):
         return self.download(
             output_dir=output_dir,
             filename="poetry_tang.jsonl",
+            dynasty="tang",
+            max_poems=max_poems,
         )
 
     def download_song(
@@ -706,6 +713,8 @@ class PoetryDownloader(BaseDownloader):
         return self.download(
             output_dir=output_dir,
             filename="poetry_song.jsonl",
+            dynasty="song",
+            max_poems=max_poems,
         )
 
 

@@ -876,5 +876,74 @@ class TestIntegration:
             os.unlink(path)
 
 
+@pytest.mark.parametrize("mode", ["category", "random"])
+def test_wiki_download_selects_requested_source_and_limit(tmp_path, monkeypatch, mode):
+    from src.data.downloaders import WikiDownloader
+
+    downloader = WikiDownloader(language="en", output_dir=str(tmp_path))
+    calls = []
+
+    def pages(source, limit):
+        calls.append((source, limit))
+        for index in range(limit):
+            yield {"title": str(index), "content": "A" * 100}
+
+    monkeypatch.setattr(downloader, "_fetch_by_category", pages)
+    monkeypatch.setattr(downloader, "_fetch_random", lambda limit: pages("random", limit))
+    if mode == "category":
+        downloader.download_by_category("Poetry", max_pages=2)
+        source = "Poetry"
+    else:
+        downloader.download_random(max_pages=2)
+        source = "random"
+
+    assert calls == [(source, 2)]
+    rows = (tmp_path / f"wiki_en_{source}.jsonl").read_text().splitlines()
+    assert [json.loads(row)["title"] for row in rows] == ["0", "1"]
+
+
+@pytest.mark.parametrize("mode", ["category", "random"])
+def test_wiki_zero_page_limit_makes_no_request(tmp_path, monkeypatch, mode):
+    from src.data.downloaders import WikiDownloader
+
+    downloader = WikiDownloader(output_dir=str(tmp_path))
+    monkeypatch.setattr(downloader, "_make_request", lambda *args, **kwargs: pytest.fail("unexpected request"))
+    if mode == "category":
+        stats = downloader.download_by_category("唐朝", max_pages=0)
+    else:
+        stats = downloader.download_random(max_pages=0)
+    assert stats["total_downloaded"] == 0
+    assert next(tmp_path.glob("*.jsonl")).read_bytes() == b""
+
+
+@pytest.mark.parametrize(
+    ("kind", "limit", "expected_files", "expected_dynasties"),
+    [
+        ("all", 3, ["tang.json", "song.json"], ["唐", "唐", "宋"]),
+        ("tang", 1, ["tang.json"], ["唐"]),
+        ("song", 1, ["song.json"], ["宋"]),
+        ("all", 0, [], []),
+        ("song", None, ["song.json"], ["宋", "宋"]),
+    ],
+)
+def test_poetry_download_limits_requests_and_output(
+    tmp_path, monkeypatch, kind, limit, expected_files, expected_dynasties
+):
+    from src.data.downloaders import PoetryDownloader
+
+    downloader = PoetryDownloader(output_dir=str(tmp_path))
+    monkeypatch.setattr(downloader, "POETRY_FILES", {"tang": ["tang.json"], "song": ["song.json"]})
+    calls = []
+
+    def fetch(filename):
+        calls.append(filename)
+        return json.dumps([{"paragraphs": ["床前明月光，疑是地上霜。"]}] * 2)
+
+    monkeypatch.setattr(downloader, "_fetch_github_file", fetch)
+    getattr(downloader, f"download_{kind}")(max_poems=limit)
+    rows = (tmp_path / f"poetry_{kind}.jsonl").read_text().splitlines()
+    assert calls == expected_files
+    assert [json.loads(row)["dynasty"] for row in rows] == expected_dynasties
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])

@@ -4,7 +4,7 @@
 包括词级别、序列级别、语义级别等多维度的多样性评估功能。
 """
 
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 from dataclasses import dataclass, field
 from collections import Counter, defaultdict
 import math
@@ -40,6 +40,36 @@ class DiversityMetrics:
     vocabulary_richness: float = 0.0
     ngram_diversity: Dict[int, float] = field(default_factory=dict)
     semantic_spread: float = 0.0
+
+
+def _simpson_concentration(tokens: List[int]) -> float:
+    total = len(tokens)
+    concentration = 0.0
+    for count in Counter(tokens).values():
+        concentration += (count / total) ** 2
+    return concentration
+
+
+def _token_batches(model: Any, dataset: Any) -> Iterator[List[int]]:
+    if torch is None:
+        return
+    model.eval()
+    with torch.no_grad():
+        for batch in dataset:
+            input_ids = batch.get("input_ids") if isinstance(batch, dict) else batch
+            if isinstance(input_ids, torch.Tensor):
+                yield input_ids.flatten().tolist()
+
+
+@dataclass
+class _TokenMetric:
+    """A registered dataset metric that can also score tokens already collected."""
+
+    score: Callable[[List[int]], float]
+    collect: Callable[[Any, Any], List[int]]
+
+    def __call__(self, model: Any, dataset: Any, **kwargs) -> float:
+        return self.score(self.collect(model, dataset))
 
 
 class DIVERSITYMETRICS:
@@ -191,18 +221,8 @@ class DIVERSITYMETRICS:
         返回:
             Simpson指数，范围[0, 1]
         """
-        if not tokens:
-            return 0.0
-        
-        freq_counter = Counter(tokens)
-        total = len(tokens)
-        
-        simpson_sum = 0.0
-        for freq in freq_counter.values():
-            simpson_sum += (freq / total) ** 2
-        
-        return 1 - simpson_sum
-    
+        return 1 - _simpson_concentration(tokens) if tokens else 0.0
+
     @staticmethod
     def inverse_simpson_index(tokens: List[int]) -> float:
         """计算逆Simpson指数
@@ -216,18 +236,8 @@ class DIVERSITYMETRICS:
         返回:
             逆Simpson指数
         """
-        if not tokens:
-            return 0.0
-        
-        freq_counter = Counter(tokens)
-        total = len(tokens)
-        
-        simpson_sum = 0.0
-        for freq in freq_counter.values():
-            simpson_sum += (freq / total) ** 2
-        
-        return 1 / simpson_sum if simpson_sum > 0 else 0.0
-    
+        return 1 / _simpson_concentration(tokens) if tokens else 0.0
+
     @staticmethod
     def ngram_diversity(
         tokens: List[int],
@@ -443,144 +453,21 @@ class DiversityEvaluator(BaseEvaluator):
     
     def _register_diversity_metrics(self) -> None:
         """注册多样性指标"""
-        self.register_metric("type_token_ratio", self._compute_ttr)
-        self.register_metric("shannon_entropy", self._compute_entropy)
-        self.register_metric("simpson_diversity", self._compute_simpson)
-        self.register_metric("hapax_ratio", self._compute_hapax)
-        self.register_metric("yule_k", self._compute_yule_k)
-    
-    def _collect_tokens(
-        self,
-        model: Any,
-        dataset: Any,
-    ) -> List[int]:
-        """从数据集收集词元
-        
-        参数:
-            model: 语言模型
-            dataset: 数据集
-            
-        返回:
-            收集的词元列表
-        """
+        for name, score in (
+            ("type_token_ratio", DIVERSITYMETRICS.type_token_ratio),
+            ("shannon_entropy", DIVERSITYMETRICS.shannon_entropy),
+            ("simpson_diversity", DIVERSITYMETRICS.simpson_diversity_index),
+            ("hapax_ratio", DIVERSITYMETRICS.hapax_legomena_ratio),
+            ("yule_k", DIVERSITYMETRICS.yule_k_statistic),
+        ):
+            self.register_metric(name, _TokenMetric(score, self._collect_tokens))
+
+    def _collect_tokens(self, model: Any, dataset: Any) -> List[int]:
         tokens = []
-        
-        if torch is None:
-            return tokens
-        
-        model.eval()
-        
-        with torch.no_grad():
-            for batch in dataset:
-                if isinstance(batch, dict):
-                    input_ids = batch.get("input_ids")
-                    if input_ids is None:
-                        continue
-                elif isinstance(batch, torch.Tensor):
-                    input_ids = batch
-                else:
-                    continue
-                
-                if isinstance(input_ids, torch.Tensor):
-                    tokens.extend(input_ids.flatten().tolist())
-        
+        for batch in _token_batches(model, dataset):
+            tokens.extend(batch)
         return tokens
-    
-    def _compute_ttr(
-        self,
-        model: Any,
-        dataset: Any,
-        **kwargs,
-    ) -> float:
-        """计算类型-词元比率
-        
-        参数:
-            model: 语言模型
-            dataset: 数据集
-            **kwargs: 额外参数
-            
-        返回:
-            TTR值
-        """
-        tokens = self._collect_tokens(model, dataset)
-        return DIVERSITYMETRICS.type_token_ratio(tokens)
-    
-    def _compute_entropy(
-        self,
-        model: Any,
-        dataset: Any,
-        **kwargs,
-    ) -> float:
-        """计算香农熵
-        
-        参数:
-            model: 语言模型
-            dataset: 数据集
-            **kwargs: 额外参数
-            
-        返回:
-            熵值
-        """
-        tokens = self._collect_tokens(model, dataset)
-        return DIVERSITYMETRICS.shannon_entropy(tokens)
-    
-    def _compute_simpson(
-        self,
-        model: Any,
-        dataset: Any,
-        **kwargs,
-    ) -> float:
-        """计算Simpson多样性指数
-        
-        参数:
-            model: 语言模型
-            dataset: 数据集
-            **kwargs: 额外参数
-            
-        返回:
-            Simpson指数
-        """
-        tokens = self._collect_tokens(model, dataset)
-        return DIVERSITYMETRICS.simpson_diversity_index(tokens)
-    
-    def _compute_hapax(
-        self,
-        model: Any,
-        dataset: Any,
-        **kwargs,
-    ) -> float:
-        """计算Hapax比率
-        
-        参数:
-            model: 语言模型
-            dataset: 数据集
-            **kwargs: 额外参数
-            
-        返回:
-            Hapax比率
-        """
-        tokens = self._collect_tokens(model, dataset)
-        return DIVERSITYMETRICS.hapax_legomena_ratio(tokens)
-    
-    def _compute_yule_k(
-        self,
-        model: Any,
-        dataset: Any,
-        **kwargs,
-    ) -> float:
-        """计算Yule's K统计量
-        
-        参数:
-            model: 语言模型
-            dataset: 数据集
-            **kwargs: 额外参数
-            
-        返回:
-            Yule's K值
-        """
-        tokens = self._collect_tokens(model, dataset)
-        return DIVERSITYMETRICS.yule_k_statistic(tokens)
-    
+
     def _evaluate(
         self,
         model: Any,
@@ -598,58 +485,37 @@ class DiversityEvaluator(BaseEvaluator):
             评估结果列表
         """
         results = []
-        
-        if self.compute_ttr:
-            ttr = self.compute_metric("type_token_ratio", model, dataset)
-            if ttr is not None:
-                results.append(
-                    EvaluationResult(
-                        metric_name="type_token_ratio",
-                        value=ttr,
-                        metadata={"higher_is_better": True},
-                    )
-                )
-        
-        if self.compute_entropy:
-            entropy = self.compute_metric("shannon_entropy", model, dataset)
-            if entropy is not None:
-                results.append(
-                    EvaluationResult(
-                        metric_name="shannon_entropy",
-                        value=entropy,
-                        metadata={"higher_is_better": True},
-                    )
-                )
-        
-        if self.compute_simpson:
-            simpson = self.compute_metric("simpson_diversity", model, dataset)
-            if simpson is not None:
-                results.append(
-                    EvaluationResult(
-                        metric_name="simpson_diversity",
-                        value=simpson,
-                        metadata={"higher_is_better": True},
-                    )
-                )
-        
-        results.append(
-            EvaluationResult(
-                metric_name="hapax_ratio",
-                value=self.compute_metric("hapax_ratio", model, dataset) or 0.0,
-                metadata={"higher_is_better": True},
-            )
+        enabled_metrics = [
+            name for name, enabled in (
+                ("type_token_ratio", self.compute_ttr),
+                ("shannon_entropy", self.compute_entropy),
+                ("simpson_diversity", self.compute_simpson),
+                ("hapax_ratio", True),
+                ("yule_k", True),
+            ) if enabled
+        ]
+        # A custom metric can consume or mutate the original dataset. Run a
+        # mixed evaluation in order, with the same dataset object for each call.
+        use_shared_tokens = (
+            type(self).compute_metric is BaseEvaluator.compute_metric
+            and all(isinstance(self.metrics.get(name), _TokenMetric) for name in enabled_metrics)
         )
-        
-        results.append(
-            EvaluationResult(
-                metric_name="yule_k",
-                value=self.compute_metric("yule_k", model, dataset) or 0.0,
-                metadata={"lower_is_better": True},
-            )
-        )
-        
+        tokens = self._collect_tokens(model, dataset) if use_shared_tokens else None
+        for name in enabled_metrics:
+            if tokens is None:
+                value = self.compute_metric(name, model, dataset)
+            else:
+                value = self.metrics[name].score(tokens)
+            if name in ("hapax_ratio", "yule_k"):
+                value = value or 0.0
+            elif value is None:
+                continue
+            direction = "lower_is_better" if name == "yule_k" else "higher_is_better"
+            results.append(EvaluationResult(metric_name=name, value=value, metadata={direction: True}))
+
         if self.compute_ngram:
-            tokens = self._collect_tokens(model, dataset)
+            if tokens is None:
+                tokens = self._collect_tokens(model, dataset)
             for n in range(self.ngram_range[0], self.ngram_range[1] + 1):
                 ngram_metrics = DIVERSITYMETRICS.ngram_diversity(tokens, n)
                 results.append(
@@ -786,12 +652,7 @@ class StreamingDiversityEvaluator(DiversityEvaluator):
         """
         super().__init__(name=name, **kwargs)
         
-        self._streaming_stats = {
-            "total_tokens": 0,
-            "unique_tokens": set(),
-            "token_frequencies": Counter(),
-            "ngram_frequencies": defaultdict(Counter),
-        }
+        self.reset_stats()
     
     def reset_stats(self) -> None:
         """重置流式统计信息"""
@@ -884,23 +745,9 @@ class StreamingDiversityEvaluator(DiversityEvaluator):
         if torch is None:
             return []
         
-        model.eval()
-        
-        with torch.no_grad():
-            for batch in dataset:
-                if isinstance(batch, dict):
-                    input_ids = batch.get("input_ids")
-                    if input_ids is None:
-                        continue
-                elif isinstance(batch, torch.Tensor):
-                    input_ids = batch
-                else:
-                    continue
-                
-                if isinstance(input_ids, torch.Tensor):
-                    tokens = input_ids.flatten().tolist()
-                    self.update_stats(tokens)
-        
+        for tokens in _token_batches(model, dataset):
+            self.update_stats(tokens)
+
         metrics = self.get_metrics()
         
         results = []

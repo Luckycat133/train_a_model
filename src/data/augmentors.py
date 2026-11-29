@@ -517,14 +517,7 @@ class TextAugmentor:
         self.deleter = RandomDeleter() if enable_delete else None
         self.swapper = SwapAugmentor() if enable_swap else None
 
-        self._stats = {
-            "total_input": 0,
-            "total_output": 0,
-            "synonym_replaced": 0,
-            "inserted": 0,
-            "deleted": 0,
-            "swapped": 0,
-        }
+        self.reset_stats()
 
     def augment(
         self,

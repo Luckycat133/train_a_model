@@ -42,6 +42,7 @@ from src.evaluation.open_evaluator import (
     OPENENDEDMETRICS,
 )
 from src.evaluation.diversity import (
+    StreamingDiversityEvaluator,
     DiversityEvaluator,
     DIVERSITYMETRICS,
 )
@@ -646,6 +647,70 @@ class TestDiversityEvaluator:
         assert "type_token_ratio" in evaluator.metrics
         assert "shannon_entropy" in evaluator.metrics
         assert "simpson_diversity" in evaluator.metrics
+
+
+    @pytest.mark.skipif(not HAS_TORCH, reason="requires torch")
+    def test_single_pass_metrics_and_streaming_batch_boundaries(self):
+        model = nn.Identity()
+        batches = [torch.tensor([[1, 2]]), {"input_ids": torch.tensor([1, 2])}, {}, None]
+        expected = DIVERSITYMETRICS.simpson_diversity_index([1, 2, 1, 2])
+
+        evaluator = DiversityEvaluator(ngram_range=(2, 2))
+        ordinary = {r.metric_name: r for r in evaluator.evaluate(model, iter(batches)).results}
+        assert ordinary["simpson_diversity"].value == expected == 0.5
+        assert ordinary["shannon_entropy"].value == 1.0
+        assert ordinary["ngram_2_diversity"].value == pytest.approx(2 / 3)
+        assert DIVERSITYMETRICS.inverse_simpson_index([]) == 0.0
+        assert DIVERSITYMETRICS.inverse_simpson_index([1, 2, 1, 2]) == 2.0
+
+        streaming = StreamingDiversityEvaluator(ngram_range=(2, 2))
+        for _ in range(2):
+            results = {r.metric_name: r for r in streaming.evaluate(model, iter(batches)).results}
+            assert results["simpson_diversity"].value == expected
+            assert results["ngram_2_diversity"].metadata["total_count"] == 2
+            assert results["ngram_2_diversity"].value == 0.5
+
+    @pytest.mark.skipif(not HAS_TORCH, reason="requires torch")
+    def test_registered_diversity_override_receives_original_dataset(self):
+        evaluator = DiversityEvaluator()
+        model = nn.Identity()
+        dataset = [torch.tensor([1, 2])]
+
+        def override(received_model, received_dataset):
+            assert received_model is model and received_dataset is dataset
+            return 0.25
+
+        evaluator.register_metric("simpson_diversity", override)
+        values = {r.metric_name: r.value for r in evaluator.evaluate(model, dataset).results}
+        assert values["simpson_diversity"] == 0.25
+        assert evaluator.compute_metric("type_token_ratio", model, dataset) == 1.0
+
+
+    @pytest.mark.skipif(not HAS_TORCH, reason="requires torch")
+    def test_custom_metrics_observe_single_use_iterator_in_registration_order(self):
+        evaluator = DiversityEvaluator(ngram_range=(2, 2))
+        dataset = iter([torch.tensor([9]), torch.tensor([1, 2])])
+        order = []
+
+        def consume_first(model, rows):
+            assert rows is dataset
+            order.append("first")
+            return float(next(rows).item())
+
+        def after_entropy(model, rows):
+            assert rows is dataset
+            order.append("after_entropy")
+            assert next(rows, None) is None
+            return 0.25
+
+        evaluator.register_metric("type_token_ratio", consume_first)
+        evaluator.register_metric("simpson_diversity", after_entropy)
+        values = {r.metric_name: r.value for r in evaluator.evaluate(nn.Identity(), dataset).results}
+        assert order == ["first", "after_entropy"]
+        assert values["type_token_ratio"] == 9.0
+        assert values["shannon_entropy"] == 1.0
+        assert values["simpson_diversity"] == 0.25
+        assert values["hapax_ratio"] == values["ngram_2_diversity"] == 0.0
 
 
 class TestIntegration:
