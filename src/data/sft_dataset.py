@@ -5,7 +5,6 @@
 支持不同角色和特殊标记的处理。
 """
 
-import json
 import re
 from dataclasses import dataclass
 from enum import Enum
@@ -20,6 +19,7 @@ except Exception:
     torch = None
 
 from src.data.base_dataset import BaseDataset
+from src.data.records import iter_jsonl, read_json
 from src.logger import get_logger
 
 logger = get_logger("LingmaoMoyun.Data.SFT")
@@ -157,46 +157,10 @@ class SFTDataset(BaseDataset):
             return []
 
     def _load_jsonl(self, path: Path) -> List[Dict[str, Any]]:
-        """加载 JSONL 格式的对话数据。
-
-        参数：
-            path: JSONL 文件路径。
-
-        返回：
-            数据项列表。
-        """
-        items = []
-        with open(path, "r", encoding="utf-8", errors="strict") as f:
-            for line_idx, line in enumerate(f):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                    items.append(item)
-                except json.JSONDecodeError:
-                    logger.warning(f"跳过第 {line_idx + 1} 行的格式错误JSON")
-        return items
+        return list(iter_jsonl(path, lambda n: logger.warning(f"跳过第 {n} 行的格式错误JSON")))
 
     def _load_json(self, path: Path) -> List[Dict[str, Any]]:
-        """加载 JSON 格式的对话数据。
-
-        参数：
-            path: JSON 文件路径。
-
-        返回：
-            数据项列表。
-        """
-        with open(path, "r", encoding="utf-8", errors="strict") as f:
-            try:
-                data = json.load(f)
-                if isinstance(data, list):
-                    return data
-                else:
-                    return [data]
-            except json.JSONDecodeError:
-                logger.warning(f"无法解析JSON文件：{path}")
-                return []
+        return read_json(path, lambda p: logger.warning(f"无法解析JSON文件：{p}"))
 
     def _normalize_conversation(self, item: Dict[str, Any]) -> List[Dict[str, str]]:
         """根据配置格式标准化对话数据。

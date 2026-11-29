@@ -355,6 +355,26 @@ class TestLMEvaluator:
         assert evaluator.compute_perplexity
         assert evaluator.compute_bpc
 
+    @pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not available")
+    def test_all_metrics_share_each_batch_on_a_one_shot_iterator(self):
+        class CountedModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def forward(self, input_ids):
+                self.calls += 1
+                return torch.nn.functional.one_hot(input_ids, num_classes=5).float()
+
+        model = CountedModel()
+        evaluator = LMEvaluator(vocab_size=5, compute_bpc=True)
+        batches = [torch.tensor([[1, 1, 2]]), {}, {"input_ids": torch.tensor([[1, 2]])}]
+        expected = [evaluator.compute_metric(key, model, batches) for key in ("perplexity", "bpc", "accuracy")]
+        model.calls = 0
+        results = evaluator.evaluate(model, iter(batches)).results
+        assert [result.value for result in results] == pytest.approx(expected)
+        assert model.calls == 2
+
     def test_evaluate_single_sequence(self):
         """测试单序列评估"""
         if not HAS_TORCH:

@@ -11,23 +11,29 @@ This directory contains executable scripts for the Lingmao Moyun project.
 
 ## Data Pipeline
 
-The `data_pipeline.sh` script provides a complete data preparation workflow:
+From the repository root, run the data pipeline with Python 3 and Bash:
 
 ```bash
+# Preview the full pipeline
+bash scripts/data_pipeline.sh --full --dry-run
+
 # Run full pipeline (download → clean → merge → validate)
-./data_pipeline.sh --full
+bash scripts/data_pipeline.sh --full
 
 # Download data
-./data_pipeline.sh --download --source poetry
+bash scripts/data_pipeline.sh --download --source poetry
 
 # Clean data
-./data_pipeline.sh --clean -i raw.jsonl -o cleaned.jsonl
+bash scripts/data_pipeline.sh --clean -i raw.jsonl -o cleaned.jsonl
 
 # Validate data
-./data_pipeline.sh --validate -i dataset/merged.jsonl
+bash scripts/data_pipeline.sh --validate -i dataset/merged.jsonl
+
+# Encode content with the repository's tokenizer.json
+bash scripts/data_pipeline.sh --tokenize -i cleaned.jsonl -o tokenized.jsonl
 
 # Show statistics
-./data_pipeline.sh --stats
+bash scripts/data_pipeline.sh --stats
 ```
 
 For detailed documentation, see [docs/data/README.md](../docs/data/README.md).

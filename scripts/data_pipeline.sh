@@ -11,7 +11,6 @@ PROCESSED_DIR="$DATA_DIR/processed"
 TOKENIZED_DIR="$DATA_DIR/tokenized"
 
 DOWNLOAD_SOURCES=()
-WORKERS=1
 VERBOSE=false
 DRY_RUN=false
 FORCE=false
@@ -48,27 +47,7 @@ create_directories() {
 }
 
 check_dependencies() {
-    info "Checking dependencies..."
-    
-    local missing_deps=()
-    
-    if ! command -v python3 &> /dev/null; then
-        missing_deps+=("python3")
-    fi
-    
-    if ! python3 -c "import json" 2>/dev/null; then
-        missing_deps+=("json (python)")
-    fi
-    
-    if ! python3 -c "import chardet" 2>/dev/null; then
-        missing_deps+=("chardet (python)")
-    fi
-    
-    if [ ${#missing_deps[@]} -gt 0 ]; then
-        error "Missing dependencies: ${missing_deps[*]}. Please install them first."
-    fi
-    
-    info "All dependencies are available"
+    command -v python3 >/dev/null || error "Missing dependency: python3"
 }
 
 download_data() {
@@ -187,13 +166,14 @@ clean_data() {
         error "Input file not found: $input_file"
     fi
     
-    python3 << PYTHON_SCRIPT
+    [[ "$input_file" -ef "$output_file" ]] && error "Input and output must be different files"
+
+    python3 - "$input_file" "$output_file" <<'PYTHON_SCRIPT'
 import json
 import re
 import sys
 
-input_file = "$input_file"
-output_file = "$output_file"
+input_file, output_file = sys.argv[1:]
 
 html_pattern = re.compile(r'<[^>]+>')
 url_pattern = re.compile(r'https?://\S+')
@@ -233,8 +213,6 @@ with open(input_file, 'r', encoding='utf-8') as fin:
 
 print(f"Cleaned: {cleaned_count}/{total_count} records")
 PYTHON_SCRIPT
-    
-    info "Data cleaning completed: $cleaned_count records"
 }
 
 convert_format() {
@@ -255,11 +233,11 @@ convert_format() {
             fi
             ;;
         json)
-            python3 << PYTHON_SCRIPT
+            python3 - "$input_file" "$output_file" <<'PYTHON_SCRIPT'
 import json
+import sys
 
-input_file = "$input_file"
-output_file = "$output_file"
+input_file, output_file = sys.argv[1:]
 
 records = []
 with open(input_file, 'r', encoding='utf-8') as f:
@@ -293,8 +271,15 @@ merge_datasets() {
         input_files=("$PROCESSED_DIR/poetry.jsonl" "$DATA_DIR/classical.jsonl" "$PROCESSED_DIR/terms.jsonl")
     fi
     
+    local input_file
+    for input_file in "${input_files[@]}"; do
+        if [[ "$input_file" -ef "$output_file" ]]; then
+            error "Merge output must differ from input: $input_file"
+        fi
+    done
+
     local total_records=0
-    
+
     > "$output_file"
     
     for input_file in "${input_files[@]}"; do
@@ -321,11 +306,11 @@ validate_data() {
         error "Input file not found: $input_file"
     fi
     
-    python3 << PYTHON_SCRIPT
+    python3 - "$input_file" <<'PYTHON_SCRIPT'
 import json
 import sys
 
-input_file = "$input_file"
+input_file = sys.argv[1]
 
 required_fields = ['content', 'book', 'chapter', 'paragraph_index']
 stats = {
@@ -375,7 +360,8 @@ print("="*50)
 print(f"Total records: {stats['total']}")
 print(f"Total errors: {stats['errors']}")
 print(f"Average content length: {stats['avg_length']:.1f} characters")
-print(f"Error rate: {(stats['errors']/stats['total']*100):.2f}%")
+if stats['total']:
+    print(f"Error rate: {(stats['errors']/stats['total']*100):.2f}%")
 print(f"\nRecords by book:")
 for book, count in sorted(stats['by_book'].items(), key=lambda x: -x[1])[:10]:
     print(f"  {book}: {count}")
@@ -395,14 +381,6 @@ else:
     print("\n✗ Validation FAILED")
     sys.exit(1)
 PYTHON_SCRIPT
-    
-    local exit_code=$?
-    
-    if [ $exit_code -eq 0 ]; then
-        info "Data validation passed"
-    else
-        error "Data validation failed"
-    fi
 }
 
 tokenize_data() {
@@ -415,23 +393,22 @@ tokenize_data() {
         error "Input file not found: $input_file"
     fi
     
+    [[ "$input_file" -ef "$output_file" ]] && error "Input and output must be different files"
+
     mkdir -p "$TOKENIZED_DIR"
-    
-    python3 << PYTHON_SCRIPT
+
+    python3 - "$input_file" "$output_file" "$PROJECT_ROOT" <<'PYTHON_SCRIPT'
 import json
 import sys
-sys.path.insert(0, '$PROJECT_ROOT')
 
-try:
-    from tokenizer import ClassicalTokenizer
-    tokenizer = ClassicalTokenizer()
-    use_custom_tokenizer = True
-except ImportError:
-    use_custom_tokenizer = False
-    print("Warning: ClassicalTokenizer not found, using char-level tokenization")
+input_file, output_file, project_root = sys.argv[1:]
+sys.path.insert(0, project_root)
 
-input_file = "$input_file"
-output_file = "$output_file"
+from pathlib import Path
+from tokenizer import ClassicalTokenizer
+
+tokenizer = ClassicalTokenizer()
+tokenizer.load(str(Path(project_root) / "tokenizer.json"))
 
 tokenized_count = 0
 total_count = 0
@@ -444,10 +421,7 @@ with open(input_file, 'r', encoding='utf-8') as fin:
                 record = json.loads(line.strip())
                 content = record.get('content', '')
                 
-                if use_custom_tokenizer:
-                    tokens = tokenizer.encode(content)
-                else:
-                    tokens = [ord(c) for c in content]
+                tokens = tokenizer.encode(content)
                 
                 record['tokens'] = tokens
                 record['token_count'] = len(tokens)
@@ -461,8 +435,6 @@ with open(input_file, 'r', encoding='utf-8') as fin:
 
 print(f"Tokenized: {tokenized_count}/{total_count} records")
 PYTHON_SCRIPT
-    
-    info "Tokenization completed: $tokenized_count records"
 }
 
 show_stats() {
@@ -474,7 +446,7 @@ show_stats() {
     echo "│ File                           │ Records │ Size            │"
     echo "├─────────────────────────────────────────────────────────────┤"
     
-    for file in "$PROCESSED_DIR"/*.jsonl "$DATA_DIR"/*.jsonl "$DATA_DIR"/*.json 2>/dev/null; do
+    for file in "$PROCESSED_DIR"/*.jsonl "$DATA_DIR"/*.jsonl "$DATA_DIR"/*.json; do
         if [ -f "$file" ]; then
             local records
             records=$(wc -l < "$file" 2>/dev/null || echo "0")
@@ -516,7 +488,7 @@ OPTIONS:
     -s, --source      Specify data source (poetry, classical, terms, all)
     -i, --input       Input file path
     -o, --output      Output file path
-    -w, --workers     Number of worker threads (default: 1)
+    -w, --workers     Accepted for compatibility; commands run serially
     -f, --force       Force overwrite existing files
     -v, --verbose     Enable verbose output
     -n, --dry-run     Show what would be done without executing
@@ -550,8 +522,9 @@ main() {
     
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            download|clean|convert|merge|tokenize|validate|stats|full)
-                command="$1"
+            download|clean|convert|merge|tokenize|validate|stats|full|\
+            --download|--clean|--convert|--merge|--tokenize|--validate|--stats|--full)
+                command="${1#--}"
                 shift
                 ;;
             -s|--source)
@@ -567,7 +540,6 @@ main() {
                 shift 2
                 ;;
             -w|--workers)
-                WORKERS="$2"
                 shift 2
                 ;;
             -f|--force)
@@ -600,8 +572,15 @@ main() {
         exit 1
     fi
     
-    create_directories
+    if [ "$DRY_RUN" = true ]; then
+        info "Dry run: $command (input: ${INPUT_FILE:-default}, output: ${OUTPUT_FILE:-default})"
+        return 0
+    fi
+    if [ "$VERBOSE" = true ]; then
+        info "Running $command in $PROJECT_ROOT"
+    fi
     check_dependencies
+    create_directories
     
     case "$command" in
         download)

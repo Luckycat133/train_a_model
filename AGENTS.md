@@ -11,5 +11,6 @@ Read `README.md`, `EXPERIMENT_REPORT.md`, and `.agents/SKILLS.md` before substan
 
 ## Skill Routing
 
+- Training code, tokenizer/evaluation contracts, and engineering review: [train-a-model-development](.agents/skills/train-a-model-development/SKILL.md).
 - Default experiment reproduction, checkpoint provenance, report, and archive closeout: `.agents/skills/lingmao-experiment-closeout/SKILL.md`
 - Additional curated skills (`pytorch-patterns`, `managing-python-dependencies`, `github-actions`): see `.agents/SKILLS.md`. Load only the Skill matching the current task.

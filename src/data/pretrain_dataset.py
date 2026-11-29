@@ -4,7 +4,6 @@ Handles large-scale pretraining data with support for various formats
 and efficient data loading strategies.
 """
 
-import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -16,6 +15,7 @@ except Exception:
     torch = None
 
 from src.data.base_dataset import BaseDataset, StreamingDataset
+from src.data.records import iter_jsonl, iter_text, read_json, read_packing_records
 from src.logger import get_logger
 
 logger = get_logger("LingmaoMoyun.Data.Pretrain")
@@ -83,63 +83,13 @@ class PretrainDataset(BaseDataset):
             return []
     
     def _load_jsonl(self, path: Path) -> List[Dict[str, Any]]:
-        """Load JSONL format pretraining data.
-        
-        Args:
-            path: Path to JSONL file.
-            
-        Returns:
-            List of parsed items.
-        """
-        items = []
-        with open(path, 'r', encoding='utf-8', errors='strict') as f:
-            for line_idx, line in enumerate(f):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                    items.append(item)
-                except json.JSONDecodeError:
-                    logger.warning(f"Skipping malformed JSON at line {line_idx + 1}")
-        return items
+        return list(iter_jsonl(path, lambda n: logger.warning(f"Skipping malformed JSON at line {n}")))
     
     def _load_json(self, path: Path) -> List[Dict[str, Any]]:
-        """Load JSON format pretraining data (expects array).
-        
-        Args:
-            path: Path to JSON file.
-            
-        Returns:
-            List of parsed items.
-        """
-        with open(path, 'r', encoding='utf-8', errors='strict') as f:
-            try:
-                data = json.load(f)
-                if isinstance(data, list):
-                    return data
-                else:
-                    return [data]
-            except json.JSONDecodeError:
-                logger.warning(f"Failed to parse JSON file: {path}")
-                return []
+        return read_json(path, lambda p: logger.warning(f"Failed to parse JSON file: {p}"))
     
     def _load_txt(self, path: Path) -> List[Dict[str, Any]]:
-        """Load plain text file as pretraining data.
-        
-        Args:
-            path: Path to text file.
-            
-        Returns:
-            List of items with text field.
-        """
-        items = []
-        with open(path, 'r', encoding='utf-8', errors='strict') as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    items.append({'text': line})
-        return items
+        return list(iter_text(path))
     
     def _extract_text(self, item: Dict[str, Any]) -> Optional[str]:
         """Extract text content from a data item.
@@ -268,33 +218,7 @@ class ConcatPretrainDataset(BaseDataset):
         )
     
     def _load_single_file(self, path: Path) -> List[Dict[str, Any]]:
-        """Load pretraining data file."""
-        suffix = path.suffix.lower()
-        
-        if suffix == '.jsonl':
-            items = []
-            with open(path, 'r', encoding='utf-8', errors='strict') as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        try:
-                            items.append(json.loads(line))
-                        except json.JSONDecodeError:
-                            continue
-            return items
-        elif suffix == '.json':
-            with open(path, 'r', encoding='utf-8', errors='strict') as f:
-                data = json.load(f)
-                return data if isinstance(data, list) else [data]
-        elif suffix == '.txt':
-            items = []
-            with open(path, 'r', encoding='utf-8', errors='strict') as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        items.append({'text': line})
-            return items
-        return []
+        return read_packing_records(path)
     
     def _process_single_item(self, item: Dict[str, Any]) -> Optional[Union[Dict[str, Any], List[Dict[str, Any]]]]:
         """Items are not processed individually; see _process_items."""

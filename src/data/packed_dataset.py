@@ -4,7 +4,6 @@
 固定长度的序列，从而提高训练效率和GPU利用率。
 """
 
-import json
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -18,6 +17,7 @@ except Exception:
     Dataset = object
 
 from src.data.base_dataset import BaseDataset
+from src.data.records import iter_jsonl, iter_text, read_json, read_packing_records
 from src.logger import get_logger
 
 logger = get_logger("LingmaoMoyun.Data.Packed")
@@ -93,63 +93,13 @@ class PackedDataset(BaseDataset):
             return []
 
     def _load_jsonl(self, path: Path) -> List[Dict[str, Any]]:
-        """加载JSONL格式数据。
-
-        参数：
-            path: JSONL文件路径。
-
-        返回：
-            数据项列表。
-        """
-        items = []
-        with open(path, "r", encoding="utf-8", errors="strict") as f:
-            for line_idx, line in enumerate(f):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                    items.append(item)
-                except json.JSONDecodeError:
-                    logger.warning(f"跳过第 {line_idx + 1} 行的格式错误JSON")
-        return items
+        return list(iter_jsonl(path, lambda n: logger.warning(f"跳过第 {n} 行的格式错误JSON")))
 
     def _load_json(self, path: Path) -> List[Dict[str, Any]]:
-        """加载JSON格式数据。
-
-        参数：
-            path: JSON文件路径。
-
-        返回：
-            数据项列表。
-        """
-        with open(path, "r", encoding="utf-8", errors="strict") as f:
-            try:
-                data = json.load(f)
-                if isinstance(data, list):
-                    return data
-                else:
-                    return [data]
-            except json.JSONDecodeError:
-                logger.warning(f"无法解析JSON文件：{path}")
-                return []
+        return read_json(path, lambda p: logger.warning(f"无法解析JSON文件：{p}"))
 
     def _load_txt(self, path: Path) -> List[Dict[str, Any]]:
-        """加载纯文本格式数据。
-
-        参数：
-            path: 文本文件路径。
-
-        返回：
-            数据项列表。
-        """
-        items = []
-        with open(path, "r", encoding="utf-8", errors="strict") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    items.append({"text": line})
-        return items
+        return list(iter_text(path))
 
     def _extract_text(self, item: Dict[str, Any]) -> Optional[str]:
         """从数据项中提取文本内容。
@@ -510,32 +460,7 @@ class DynamicPackingDataset(BaseDataset):
         )
 
     def _load_single_file(self, path: Path) -> List[Dict[str, Any]]:
-        """加载数据文件。"""
-        suffix = path.suffix.lower()
-        if suffix == ".jsonl":
-            items = []
-            with open(path, "r", encoding="utf-8", errors="strict") as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        try:
-                            items.append(json.loads(line))
-                        except json.JSONDecodeError:
-                            continue
-            return items
-        elif suffix == ".json":
-            with open(path, "r", encoding="utf-8", errors="strict") as f:
-                data = json.load(f)
-                return data if isinstance(data, list) else [data]
-        elif suffix == ".txt":
-            items = []
-            with open(path, "r", encoding="utf-8", errors="strict") as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        items.append({"text": line})
-            return items
-        return []
+        return read_packing_records(path)
 
     def _process_items(self, items: List[Dict[str, Any]]) -> None:
         """预处理所有数据项。"""

@@ -8,6 +8,7 @@ Load only the Skill whose trigger matches the current task. A Skill may be reuse
 
 | Skill | Use here for |
 |---|---|
+| [train-a-model-development](skills/train-a-model-development/SKILL.md) | Training and evaluation code, numerical contracts, CLI changes and focused regression gates |
 | `lingmao-experiment-closeout` | Default experiment reproduction, resume provenance, report and archive evidence |
 | `pytorch-patterns` | Existing model-training workflow |
 | `managing-python-dependencies` | Python environment and dependency changes |

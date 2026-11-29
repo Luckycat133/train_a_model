@@ -239,43 +239,16 @@ class PoetryDataset(Dataset):
 
 ### 一键数据准备
 
-使用项目提供的一键脚本准备数据：
+从仓库根目录运行。`--dry-run` 显示选定的命令和输入输出路径。
 
 ```bash
-# 赋予执行权限
-chmod +x scripts/data_pipeline.sh
-
-# 运行完整数据管道
-./scripts/data_pipeline.sh --full
-
-# 仅下载数据
-./scripts/data_pipeline.sh --download
-
-# 仅预处理数据
-./scripts/data_pipeline.sh --process
-
-# 指定数据源
-./scripts/data_pipeline.sh --source poetry --source classical
+bash scripts/data_pipeline.sh --full --dry-run
+bash scripts/data_pipeline.sh --download --source poetry
+bash scripts/data_pipeline.sh --clean --input raw.jsonl --output cleaned.jsonl
+bash scripts/data_pipeline.sh --validate --input cleaned.jsonl
 ```
 
-### 使用示例
-
-```bash
-# 示例 1：完整流程
-cd /workspace
-./scripts/data_pipeline.sh --full --workers 4
-
-# 示例 2：仅下载诗词数据
-./scripts/data_pipeline.sh --download --type poetry
-
-# 示例 3：仅处理现有数据
-./scripts/data_pipeline.sh --process --input dataset/raw --output dataset/processed
-
-# 示例 4：指定自定义配置
-./scripts/data_pipeline.sh --config config/data_pipeline.yaml
-```
-
----
+运行 `bash scripts/data_pipeline.sh --help` 查看合并、格式转换和分词等子命令。
 
 ## 常见问题
 

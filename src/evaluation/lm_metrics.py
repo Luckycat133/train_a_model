@@ -214,6 +214,38 @@ class LMMETRICS:
         return mi
 
 
+def _next_token_scores(model, input_ids):
+    outputs = model(input_ids)
+    logits = getattr(outputs, "logits", outputs)
+    return logits[..., :-1, :].contiguous(), input_ids[..., 1:].contiguous()
+
+
+def _batch_scores(model, dataset, *, need_loss, need_accuracy):
+    """Yield summed loss, correct predictions, and shifted label count per batch."""
+    if torch is None or not (need_loss or need_accuracy):
+        return
+    model.eval()
+    with torch.no_grad():
+        for batch in dataset:
+            if isinstance(batch, dict):
+                input_ids = batch.get("input_ids")
+                if input_ids is None:
+                    continue
+            elif isinstance(batch, torch.Tensor):
+                input_ids = batch
+            else:
+                continue
+
+            logits, labels = _next_token_scores(model, input_ids)
+            loss = 0.0
+            if need_loss:
+                loss = F.cross_entropy(
+                    logits.view(-1, logits.size(-1)), labels.view(-1), reduction="sum",
+                ).item()
+            correct = (logits.argmax(dim=-1) == labels).sum().item() if need_accuracy else 0
+            yield loss, correct, labels.numel()
+
+
 class LMEvaluator(BaseEvaluator):
     """Evaluator for standard language model metrics.
     
@@ -265,185 +297,34 @@ class LMEvaluator(BaseEvaluator):
         self.register_metric("bpc", self._compute_bpc)
         self.register_metric("accuracy", self._compute_accuracy)
     
-    def _compute_perplexity(
-        self,
-        model: Any,
-        dataset: Any,
-        **kwargs,
-    ) -> float:
-        """Compute perplexity for the model on the dataset.
-        
-        Args:
-            model: The language model
-            dataset: The evaluation dataset
-            **kwargs: Additional arguments
-            
-        Returns:
-            Perplexity score
-        """
-        if torch is None:
-            return float("inf")
-        
-        model.eval()
-        total_log_likelihood = 0.0
-        total_tokens = 0
-        
-        with torch.no_grad():
-            for batch in dataset:
-                if isinstance(batch, dict):
-                    input_ids = batch.get("input_ids")
-                    if input_ids is None:
-                        continue
-                elif isinstance(batch, torch.Tensor):
-                    input_ids = batch
-                else:
-                    continue
-                
-                outputs = model(input_ids)
-                
-                if hasattr(outputs, "logits"):
-                    logits = outputs.logits
-                else:
-                    logits = outputs
-                
-                shift_logits = logits[..., :-1, :].contiguous()
-                shift_labels = input_ids[..., 1:].contiguous()
-                
-                loss = F.cross_entropy(
-                    shift_logits.view(-1, shift_logits.size(-1)),
-                    shift_labels.view(-1),
-                    reduction="sum",
-                )
-                
-                total_log_likelihood -= loss.item()
-                total_tokens += shift_labels.numel()
-        
-        if total_tokens == 0:
-            return float("inf")
-        
-        avg_log_likelihood = total_log_likelihood / total_tokens
-        perplexity = math.exp(-avg_log_likelihood)
-        
-        return perplexity
-    
-    def _compute_bpc(
-        self,
-        model: Any,
-        dataset: Any,
-        **kwargs,
-    ) -> float:
-        """Compute bits per character for the model.
-        
-        Args:
-            model: The language model
-            dataset: The evaluation dataset
-            **kwargs: Additional arguments
-            
-        Returns:
-            BPC score
-        """
-        if torch is None:
-            return float("inf")
-        
-        model.eval()
-        total_log_prob = 0.0
-        total_chars = 0
-        
-        with torch.no_grad():
-            for batch in dataset:
-                if isinstance(batch, dict):
-                    input_ids = batch.get("input_ids")
-                    if input_ids is None:
-                        continue
-                elif isinstance(batch, torch.Tensor):
-                    input_ids = batch
-                else:
-                    continue
-                
-                outputs = model(input_ids)
-                
-                if hasattr(outputs, "logits"):
-                    logits = outputs.logits
-                else:
-                    logits = outputs
-                
-                shift_logits = logits[..., :-1, :].contiguous()
-                shift_labels = input_ids[..., 1:].contiguous()
-                
-                log_probs = F.log_softmax(shift_logits, dim=-1)
-                
-                nll = F.nll_loss(
-                    log_probs.view(-1, log_probs.size(-1)),
-                    shift_labels.view(-1),
-                    reduction="sum",
-                )
-                
-                total_log_prob -= nll.item()
-                total_chars += shift_labels.numel()
-        
-        if total_chars == 0:
-            return float("inf")
-        
-        avg_log_prob = total_log_prob / total_chars
-        log2_vocab = math.log2(self.vocab_size)
-        bpc = -avg_log_prob / log2_vocab
-        
-        return bpc
-    
-    def _compute_accuracy(
-        self,
-        model: Any,
-        dataset: Any,
-        **kwargs,
-    ) -> float:
-        """Compute token-level accuracy.
-        
-        Args:
-            model: The language model
-            dataset: The evaluation dataset
-            **kwargs: Additional arguments
-            
-        Returns:
-            Token accuracy
-        """
-        if torch is None:
-            return 0.0
-        
-        model.eval()
-        correct = 0
-        total = 0
-        
-        with torch.no_grad():
-            for batch in dataset:
-                if isinstance(batch, dict):
-                    input_ids = batch.get("input_ids")
-                    if input_ids is None:
-                        continue
-                elif isinstance(batch, torch.Tensor):
-                    input_ids = batch
-                else:
-                    continue
-                
-                outputs = model(input_ids)
-                
-                if hasattr(outputs, "logits"):
-                    logits = outputs.logits
-                else:
-                    logits = outputs
-                
-                shift_logits = logits[..., :-1, :].contiguous()
-                shift_labels = input_ids[..., 1:].contiguous()
-                
-                predictions = shift_logits.argmax(dim=-1)
-                
-                correct += (predictions == shift_labels).sum().item()
-                total += shift_labels.numel()
-        
-        if total == 0:
-            return 0.0
-        
-        return correct / total
-    
+    def _measure(self, model, dataset, *, perplexity=False, bpc=False, accuracy=False):
+        total_loss = 0.0
+        total_correct = total_tokens = 0
+        for loss, correct, tokens in _batch_scores(
+            model, dataset, need_loss=perplexity or bpc, need_accuracy=accuracy,
+        ):
+            total_loss += loss
+            total_correct += correct
+            total_tokens += tokens
+
+        metrics = {}
+        if perplexity:
+            metrics["perplexity"] = math.exp(total_loss / total_tokens) if total_tokens else float("inf")
+        if bpc:
+            metrics["bpc"] = total_loss / total_tokens / math.log2(self.vocab_size) if total_tokens else float("inf")
+        if accuracy:
+            metrics["accuracy"] = total_correct / total_tokens if total_tokens else 0.0
+        return metrics
+
+    def _compute_perplexity(self, model: Any, dataset: Any, **kwargs) -> float:
+        return self._measure(model, dataset, perplexity=True)["perplexity"]
+
+    def _compute_bpc(self, model: Any, dataset: Any, **kwargs) -> float:
+        return self._measure(model, dataset, bpc=True)["bpc"]
+
+    def _compute_accuracy(self, model: Any, dataset: Any, **kwargs) -> float:
+        return self._measure(model, dataset, accuracy=True)["accuracy"]
+
     def _evaluate(
         self,
         model: Any,
@@ -460,34 +341,35 @@ class LMEvaluator(BaseEvaluator):
         Returns:
             List of evaluation results
         """
+        metrics = self._measure(
+            model, dataset, perplexity=self.compute_perplexity,
+            bpc=self.compute_bpc, accuracy=self.compute_accuracy,
+        )
         results = []
         
         if self.compute_perplexity:
-            ppl = self._compute_perplexity(model, dataset, **kwargs)
             results.append(
                 EvaluationResult(
                     metric_name="perplexity",
-                    value=ppl,
+                    value=metrics["perplexity"],
                     metadata={"lower_is_better": True},
                 )
             )
         
         if self.compute_bpc:
-            bpc = self._compute_bpc(model, dataset, **kwargs)
             results.append(
                 EvaluationResult(
                     metric_name="bits_per_character",
-                    value=bpc,
+                    value=metrics["bpc"],
                     metadata={"lower_is_better": True, "vocab_size": self.vocab_size},
                 )
             )
         
         if self.compute_accuracy:
-            acc = self._compute_accuracy(model, dataset, **kwargs)
             results.append(
                 EvaluationResult(
                     metric_name="token_accuracy",
-                    value=acc,
+                    value=metrics["accuracy"],
                     metadata={"higher_is_better": True},
                 )
             )
@@ -519,18 +401,7 @@ class LMEvaluator(BaseEvaluator):
             input_ids = token_ids.unsqueeze(0) if token_ids.dim() == 1 else token_ids
         
         with torch.no_grad():
-            outputs = model(input_ids)
-            
-            if hasattr(outputs, "logits"):
-                logits = outputs.logits
-            else:
-                logits = outputs
-            
-            shift_logits = logits[..., :-1, :].contiguous()
-            shift_labels = input_ids[..., 1:].contiguous()
-            
-            log_probs = F.log_softmax(shift_logits, dim=-1)
-            
+            shift_logits, shift_labels = _next_token_scores(model, input_ids)
             loss = F.cross_entropy(
                 shift_logits.view(-1, shift_logits.size(-1)),
                 shift_labels.view(-1),
@@ -582,12 +453,8 @@ class StreamingLMEvaluator(LMEvaluator):
         
         self.batch_size = batch_size
         self.accumulation_steps = accumulation_steps
-        self._streaming_stats = {
-            "total_tokens": 0,
-            "total_correct": 0,
-            "total_log_likelihood": 0.0,
-        }
-    
+        self.reset_stats()
+
     def reset_stats(self) -> None:
         """Reset streaming statistics."""
         self._streaming_stats = {
@@ -667,47 +534,11 @@ class StreamingLMEvaluator(LMEvaluator):
                 EvaluationResult(metric_name="token_accuracy", value=0.0),
             ]
         
-        model.eval()
-        
-        with torch.no_grad():
-            for batch in dataset:
-                if isinstance(batch, dict):
-                    input_ids = batch.get("input_ids")
-                    if input_ids is None:
-                        continue
-                elif isinstance(batch, torch.Tensor):
-                    input_ids = batch
-                else:
-                    continue
-                
-                outputs = model(input_ids)
-                
-                if hasattr(outputs, "logits"):
-                    logits = outputs.logits
-                else:
-                    logits = outputs
-                
-                shift_logits = logits[..., :-1, :].contiguous()
-                shift_labels = input_ids[..., 1:].contiguous()
-                
-                log_probs = F.log_softmax(shift_logits, dim=-1)
-                
-                nll = F.nll_loss(
-                    log_probs.view(-1, log_probs.size(-1)),
-                    shift_labels.view(-1),
-                    reduction="sum",
-                )
-                
-                predictions = shift_logits.argmax(dim=-1)
-                correct = (predictions == shift_labels).sum().item()
-                tokens = shift_labels.numel()
-                
-                self.update_stats(
-                    tokens=tokens,
-                    correct=correct,
-                    log_likelihood=-nll.item(),
-                )
-        
+        for loss, correct, tokens in _batch_scores(
+            model, dataset, need_loss=True, need_accuracy=True,
+        ):
+            self.update_stats(tokens=tokens, correct=correct, log_likelihood=-loss)
+
         metrics = self.get_metrics()
         
         results = []

@@ -27,7 +27,6 @@ test_output/
 
 # 数据集和收集目录 - 只保留目录结构
 dataset/*
-!dataset/.gitkeep
 collection/*
 !collection/.gitkeep
 

@@ -1,6 +1,5 @@
 """Base dataset interface for the Lingmao Moyun data pipeline."""
 
-import json
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Union
@@ -14,6 +13,7 @@ except Exception:
     torch = None
     Dataset = object
 
+from src.data.records import iter_jsonl, iter_text, read_json
 from src.logger import get_logger
 
 logger = get_logger("LingmaoMoyun.Data.Base")
@@ -254,58 +254,13 @@ class StreamingDataset(BaseDataset):
             return iter([])
     
     def _stream_jsonl(self, path: Path) -> Iterator[Dict[str, Any]]:
-        """Stream JSONL file line by line.
-        
-        Args:
-            path: Path to JSONL file.
-            
-        Yields:
-            Parsed JSON objects.
-        """
-        with open(path, 'r', encoding='utf-8', errors='strict') as f:
-            for line_idx, line in enumerate(f):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    yield json.loads(line)
-                except json.JSONDecodeError:
-                    logger.warning(f"Skipping malformed JSON at line {line_idx + 1} in {path}")
+        yield from iter_jsonl(path, lambda n: logger.warning(f"Skipping malformed JSON at line {n} in {path}"))
     
     def _stream_json(self, path: Path) -> Iterator[Dict[str, Any]]:
-        """Stream JSON file (expects array format).
-        
-        Args:
-            path: Path to JSON file.
-            
-        Yields:
-            Items from JSON array.
-        """
-        with open(path, 'r', encoding='utf-8', errors='strict') as f:
-            try:
-                data = json.load(f)
-                if isinstance(data, list):
-                    for item in data:
-                        yield item
-                else:
-                    yield data
-            except json.JSONDecodeError:
-                logger.warning(f"Failed to parse JSON file: {path}")
+        yield from read_json(path, lambda p: logger.warning(f"Failed to parse JSON file: {p}"))
     
     def _stream_txt(self, path: Path) -> Iterator[Dict[str, Any]]:
-        """Stream text file line by line.
-        
-        Args:
-            path: Path to text file.
-            
-        Yields:
-            Dictionary with text content.
-        """
-        with open(path, 'r', encoding='utf-8', errors='strict') as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    yield {'text': line}
+        yield from iter_text(path)
     
     def _ensure_file_open(self) -> None:
         """Ensure a file iterator is open for the current path."""

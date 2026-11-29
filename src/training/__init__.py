@@ -41,4 +41,4 @@ __all__ = [
     "create_rl_trainer",
 ]
 
-__version__ = "0.9.1"
+from ..config import VERSION as __version__
