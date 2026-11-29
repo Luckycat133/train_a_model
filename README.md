@@ -43,6 +43,8 @@ python -m src.run --help
 
 所有文件格式化入口拒绝输入和输出指向同一个文件（包含软链、硬链接），请指定独立的输出文件。已有的其他输出文件会被覆盖，保留权限并继续跟随输出软链；失败不提供原子回滚，并发操作期间不要替换输入/输出路径。
 
+`scripts/prepare_data.py` 的 `DataCleaner` 在 0.9.6 中修复 URL 字符范围和邮箱后缀误匹配，保留 `[URL]` / `[EMAIL]` 占位符及现有清洗选项。仅验证合成文本：`python -m pytest -q tests/test_prepare_data_cleaner.py`（需要 pytest、tqdm）。这不是完整 URL/邮箱校验，也不改变语料授权或模型质量验收结论。
+
 ## 数据与权重边界
 
 - `.pt`、`.pth`、`.ckpt` 和 `model_weights/` 中的新二进制文件不进入 Git。

@@ -59,8 +59,9 @@ class DataCleaner:
         )
         self.whitespace_pattern = re.compile(r'\s+')
         self.html_pattern = re.compile(r'<[^>]+>')
-        self.url_pattern = re.compile(r'http[s]?://(?:[a-zA-Z]|[0-9]|[$-_@.&+]|[!*\\(\\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+')
-        self.email_pattern = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b')
+        # Keep URL separators (including IPv6 brackets); the final dash is literal.
+        self.url_pattern = re.compile(r"http[s]?://(?:[a-zA-Z]|[0-9]|[$_@.&+/:;=?%'\[\]-]|[!*\\(\\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+")
+        self.email_pattern = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b')
 
     def clean_text(self, text: str, remove_urls: bool = True,
                    remove_emails: bool = True, normalize_whitespace: bool = True) -> str:
