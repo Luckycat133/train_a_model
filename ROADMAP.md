@@ -1,5 +1,17 @@
 # 灵猫墨韵：交付状态与路线图
 
+
+## 当前维护入口 — 2026-12-02
+
+当前重构分支已实现 Tokenizer 整数 ID、CPU smoke/完成 epoch 恢复、MLA、SFT、attention/cache 和可选训练器的有界回归。下方 2026-11-15 矩阵是历史审查，不再表示这些实现缺失。当前事实和分层限制统一见 [实验报告](EXPERIMENT_REPORT.md#current-engineering-evidence--2026-11-29)；执行门禁见 [VALIDATION](docs/development/VALIDATION.md)。
+
+- 源码入口仍分为公开 `src.run` 路径和 `src/training/` 原型路径，不能合并成一个已经验收的训练产品。
+- CI 已有 `baseline`、`tokenizer-id`、`cpu-training` 三项；分支 `1fd15c1` 的 [CI 46256505396](https://github.com/Luckycat133/train_a_model/actions/runs/46256505396) 已通过。这是该提交的历史结果，不替代以后提交的检查。
+- 后续维护先查当前源码与回归，再选择尚未关闭的具体契约；不要按照旧矩阵重复实现已有 MLA 或 Tokenizer 接口。
+- 真实语料训练、GPU/MPS、多卡、质量指标、原始语料权利和最终归档仍是独立事项；CPU 合成回归不能代替它们。
+
+## 历史计划 — 2026-11-15
+
 审查日期：2026-11-15。源码基线：`01a5b3b9faf04ff0a70bfdbbd2ee97f76c5a2c4f`。
 定位：**Experimental — Preparing for Archive**。本次是规范与证据更新，不是训练代码修复，也未启用新的 CI 任务。
 
@@ -7,7 +19,7 @@
 
 “存在”仅指源码/入口存在；“阻断”表示发现会阻止执行或破坏语义的具体问题；“未验收”表示缺少目标环境证据；“已验证”必须限定命令、环境和 commit。不得用实现比例推算交付比例。详细证据见 [审查记录](docs/development/AUDIT_2026-11-15.md)，验收定义见 [门禁](docs/development/VALIDATION.md)。
 
-## 当前交付矩阵
+## 历史交付矩阵（2026-11-15）
 
 | 领域 | 实现事实 | 验收状态与边界 |
 |---|---|---|

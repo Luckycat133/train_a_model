@@ -67,7 +67,7 @@ python -m pytest -q tests/test_cli_contract.py
 python -m src.run --help
 ```
 
-下列是真训练验收目标，**审查基线存在阻断，不是已通过示例**：
+下列是有界 CPU 工程验收命令。2026-11-15 的阻断记录是历史基线；当前实现及已有检查见 `EXPERIMENT_REPORT.md`，新改动仍需核验对应提交：
 
 ```bash
 python -m src.run --quick --no_cuda
@@ -81,7 +81,7 @@ python -m src.run --quick --no_cuda
 
 ## 默认下一步
 
-执行 ROADMAP 的 R1：Tokenizer-ID 接口、CPU 真训练与 checkpoint、注意力数值契约。R2 的 SFT 与 R3 的 MLA/规模实验都不能越过其前置门禁。没有许可证、数据清单、算力预算与固定评估集，不启动无边界从零预训练。
+先读 ROADMAP 顶部当前维护入口和 EXPERIMENT_REPORT 的分层证据；不要把历史 R1–R3 当作全部未实现。按实际变更选择 Tokenizer-ID、数据处理、数值或恢复回归，仍未验证的设备与质量门禁保留开放。没有许可证、数据清单、算力预算与固定评估集，不启动无边界从零预训练。
 
 ## 完成定义
 
