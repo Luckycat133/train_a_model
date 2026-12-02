@@ -37,6 +37,8 @@ python -m src.run --train your-data.jsonl --resume
 python -m src.run --help
 ```
 
+0.9.7 修复 best-fit 数据打包的槽索引和分隔符空间计算，避免满长度文档覆盖先前文档；验证命令：`python -m pytest -q tests/test_packed_dataset_boundaries.py`。
+
 ## 数据格式化
 
 `python -m src.data.formatters --input source.json --output formatted.jsonl` 支持 JSON 数组、对象和 JSONL 转换；`--type sentence` 按句输出，`SentenceFormatter(add_metadata=True)` 则保留原字段并新增句子列表及数量。详情见[格式化器用法](docs/data/formats.md#格式化器用法)。

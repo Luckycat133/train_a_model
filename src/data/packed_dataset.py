@@ -281,10 +281,9 @@ class PackedDataset(BaseDataset):
         返回：
             打包后的样本列表。
         """
-        chunks = []
-        chunk_remaining = [self.context_length] * len(sequences)
-        chunk_sequences = [[] for _ in range(len(sequences))]
-        chunk_boundaries = [[0] for _ in range(len(sequences))]
+        chunk_remaining = []
+        chunk_sequences = []
+        chunk_boundaries = []
 
         for seq in sequences:
             seq_tokens = seq["tokens"]
@@ -300,22 +299,18 @@ class PackedDataset(BaseDataset):
                     best_remaining = remaining - needed
 
             if best_idx == -1:
-                chunks.append({
-                    "tokens": [],
-                    "boundaries": [],
-                    "remaining": self.context_length,
-                })
                 chunk_remaining.append(self.context_length)
                 chunk_sequences.append([])
                 chunk_boundaries.append([0])
-                best_idx = len(chunks) - 1
+                best_idx = len(chunk_sequences) - 1
 
             if chunk_sequences[best_idx]:
                 chunk_sequences[best_idx].extend(delimiter_tokens)
+                chunk_remaining[best_idx] -= len(delimiter_tokens)
                 chunk_boundaries[best_idx].append(len(chunk_sequences[best_idx]))
 
             chunk_sequences[best_idx].extend(seq_tokens)
-            chunk_remaining[best_idx] -= seq_len + len(delimiter_tokens)
+            chunk_remaining[best_idx] -= seq_len
 
         packed = []
         for tokens, boundaries in zip(chunk_sequences, chunk_boundaries):
