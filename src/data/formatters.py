@@ -9,12 +9,11 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
 import re
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Union
 
-from src.data.records import iter_jsonl, iter_text, read_json
+from src.data.records import ensure_distinct_paths, iter_jsonl, iter_text, read_json
 from src.logger import get_logger
 
 logger = get_logger("LingmaoMoyun.Formatter")
@@ -36,9 +35,7 @@ class FormatStats:
             "skipped": self.skipped_count,
             "errors": self.error_count,
             "conversion_rate": (
-                f"{self.output_count / self.input_count * 100:.2f}%"
-                if self.input_count > 0
-                else "0%"
+                f"{self.output_count / self.input_count * 100:.2f}%" if self.input_count > 0 else "0%"
             ),
         }
 
@@ -56,23 +53,13 @@ class BaseFormatter:
 
     def _open_output(self, input_path: Path, output_path: Path):
         """Reject input aliases before opening output for writing (preserves unrelated symlinks/modes)."""
-        input_stat = Path(input_path).stat()
-        try:
-            output_stat = Path(output_path).stat()
-        except FileNotFoundError:
-            output_stat = None
-        if output_stat is not None and os.path.samestat(input_stat, output_stat):
-            raise ValueError("Input and output refer to the same file")
+        ensure_distinct_paths(input_path, output_path)
         return open(output_path, "w", encoding=self.encoding)
 
     def _write_validated_jsonl(
-        self,
-        input_path: Path,
-        output_path: Path,
-        records: Iterable[Dict[str, Any]],
-        *,
+        self, input_path: Path, output_path: Path, records: Iterable[Dict[str, Any]], *,
         validate: Optional[Callable[[Dict[str, Any]], bool]] = None,
-        transform: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        transform: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None
     ) -> FormatStats:
         """Stream validated records to ``output_path`` after alias preflight."""
         with self._open_output(input_path, output_path) as out_f:
@@ -95,9 +82,8 @@ class BaseFormatter:
     @staticmethod
     def _read_jsonl(file_path: Path, encoding: str = "utf-8") -> Iterator[Dict[str, Any]]:
         yield from iter_jsonl(
-            file_path,
-            encoding=encoding,
-            on_invalid_line=lambda _num, line: logger.warning(f"无法解析JSON行: {line[:50]}..."),
+            file_path, encoding=encoding,
+            on_invalid_line=lambda _num, line: logger.warning(f"无法解析JSON行: {line[:50]}...")
         )
 
     @staticmethod
@@ -106,9 +92,7 @@ class BaseFormatter:
 
     @staticmethod
     def _read_text(
-        file_path: Path,
-        encoding: str = "utf-8",
-        include_line_id: bool = True,
+        file_path: Path, encoding: str = "utf-8", include_line_id: bool = True
     ) -> Iterator[Dict[str, Any]]:
         yield from iter_text(file_path, encoding=encoding, include_line_id=include_line_id)
 
@@ -116,20 +100,12 @@ class BaseFormatter:
 class JSONLFormatter(BaseFormatter):
     """支持 JSON 数组/对象、JSONL、CSV 与纯文本统一转换为 JSONL。"""
 
-    def __init__(
-        self,
-        encoding: str = "utf-8",
-        skip_invalid: bool = True,
-        text_field: str = "text",
-    ):
+    def __init__(self, encoding: str = "utf-8", skip_invalid: bool = True, text_field: str = "text"):
         super().__init__(encoding=encoding, skip_invalid=skip_invalid)
         self.text_field = text_field
 
     def convert(
-        self,
-        input_path: Union[str, Path],
-        output_path: Union[str, Path],
-        input_format: Optional[str] = None,
+        self, input_path: Union[str, Path], output_path: Union[str, Path], input_format: Optional[str] = None
     ) -> FormatStats:
         self.reset_stats()
         in_path = Path(input_path)
@@ -178,30 +154,19 @@ class JSONLFormatter(BaseFormatter):
 
     def convert_json_to_jsonl(self, input_path: Path, output_path: Path) -> FormatStats:
         data = self._read_json(input_path, encoding=self.encoding)
-        return self._write_validated_jsonl(
-            input_path, output_path, data, validate=self._validate_item
-        )
+        return self._write_validated_jsonl(input_path, output_path, data, validate=self._validate_item)
 
     def convert_jsonl_to_jsonl(
-        self,
-        input_path: Path,
-        output_path: Path,
-        transform: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        self, input_path: Path, output_path: Path,
+        transform: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None
     ) -> FormatStats:
         return self._write_validated_jsonl(
-            input_path,
-            output_path,
-            self._read_jsonl(input_path, encoding=self.encoding),
-            validate=self._validate_item,
-            transform=transform,
+            input_path, output_path, self._read_jsonl(input_path, encoding=self.encoding), validate=self._validate_item,
+            transform=transform
         )
 
     def convert_csv_to_jsonl(
-        self,
-        input_path: Path,
-        output_path: Path,
-        text_columns: Optional[List[str]] = None,
-        delimiter: str = ",",
+        self, input_path: Path, output_path: Path, text_columns: Optional[List[str]] = None, delimiter: str = ","
     ) -> FormatStats:
         def _enrich_row(row: Dict[str, Any]) -> Dict[str, Any]:
             if text_columns:
@@ -211,24 +176,16 @@ class JSONLFormatter(BaseFormatter):
         with open(input_path, "r", encoding=self.encoding, newline="") as handle:
             reader = csv.DictReader(handle, delimiter=delimiter)
             return self._write_validated_jsonl(
-                input_path,
-                output_path,
-                (_enrich_row(row) for row in reader),
-                validate=self._validate_item,
+                input_path, output_path, (_enrich_row(row) for row in reader), validate=self._validate_item
             )
 
     def convert_text_to_jsonl(
-        self,
-        input_path: Path,
-        output_path: Path,
-        add_line_numbers: bool = False,
+        self, input_path: Path, output_path: Path, add_line_numbers: bool = False
     ) -> FormatStats:
         records = self._read_text(input_path, encoding=self.encoding, include_line_id=True)
-        if not add_line_numbers:
-            # Preserve historical _read_text row shape ({"text": ..., "line_id": idx})
-            pass
+        transform = ((lambda row: {**row, "line_number": row["line_id"] + 1}) if add_line_numbers else None)
         return self._write_validated_jsonl(
-            input_path, output_path, records, validate=self._validate_item
+            input_path, output_path, records, validate=self._validate_item, transform=transform
         )
 
     def _validate_item(self, item: Dict[str, Any]) -> bool:
@@ -247,11 +204,8 @@ class SentenceFormatter(BaseFormatter):
     ENGLISH_PUNCTUATION = ".!?;"
 
     def __init__(
-        self,
-        encoding: str = "utf-8",
-        skip_invalid: bool = True,
-        keep_punctuation: bool = True,
-        add_metadata: bool = False,
+        self, encoding: str = "utf-8", skip_invalid: bool = True, keep_punctuation: bool = True,
+        add_metadata: bool = False
     ):
         super().__init__(encoding=encoding, skip_invalid=skip_invalid)
         self.keep_punctuation = keep_punctuation
@@ -301,16 +255,13 @@ class SentenceFormatter(BaseFormatter):
         sentence = sentence.strip()
         if not sentence:
             return sentence
-        if sentence[-1] not in self.CHINESE_PUNCTUATION and sentence[-1] not in ".!?":
+        if sentence[-1] not in self.CHINESE_PUNCTUATION and sentence[-1] not in self.ENGLISH_PUNCTUATION:
             return sentence + "。"
         return sentence
 
     def format_file(
-        self,
-        input_path: Union[str, Path],
-        output_path: Union[str, Path],
-        text_key: str = "text",
-        output_key: str = "sentences",
+        self, input_path: Union[str, Path], output_path: Union[str, Path], text_key: str = "text",
+        output_key: str = "sentences"
     ) -> FormatStats:
         self.reset_stats()
         in_path = Path(input_path)
@@ -379,21 +330,13 @@ class DialogueFormatter(BaseFormatter):
         "assistant": "助手",
     }
 
-    def __init__(
-        self,
-        encoding: str = "utf-8",
-        skip_invalid: bool = True,
-        default_role: str = "user",
-    ):
+    def __init__(self, encoding: str = "utf-8", skip_invalid: bool = True, default_role: str = "user"):
         super().__init__(encoding=encoding, skip_invalid=skip_invalid)
         self.default_role = default_role
 
     def convert(
-        self,
-        input_path: Union[str, Path],
-        output_path: Union[str, Path],
-        input_format: str,
-        output_format: str = "jsonl",
+        self, input_path: Union[str, Path], output_path: Union[str, Path], input_format: str,
+        output_format: str = "jsonl"
     ) -> FormatStats:
         self.reset_stats()
         in_path = Path(input_path)
@@ -429,9 +372,7 @@ class DialogueFormatter(BaseFormatter):
         return list(self._read_jsonl(file_path, encoding=self.encoding))
 
     def to_sharegpt(
-        self,
-        data: List[Dict[str, Any]],
-        system_prompt: Optional[str] = None,
+        self, data: List[Dict[str, Any]], system_prompt: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
         for item in data:
@@ -445,18 +386,12 @@ class DialogueFormatter(BaseFormatter):
                 for msg in item["messages"]:
                     role = msg.get("role", self.default_role)
                     conversations.append(
-                        {
-                            "from": self._TO_SHAREGPT_ROLE.get(role, role),
-                            "value": msg.get("content", ""),
-                        }
+                        {"from": self._TO_SHAREGPT_ROLE.get(role, role), "value": msg.get("content", "")}
                     )
             elif "dialogue" in item:
                 for turn in item["dialogue"]:
                     conversations.append(
-                        {
-                            "from": turn.get("speaker", self.default_role),
-                            "value": turn.get("text", ""),
-                        }
+                        {"from": turn.get("speaker", self.default_role), "value": turn.get("text", "")}
                     )
             if conversations:
                 result: Dict[str, Any] = {"conversations": conversations}
@@ -466,9 +401,7 @@ class DialogueFormatter(BaseFormatter):
         return results
 
     def to_openai(
-        self,
-        data: List[Dict[str, Any]],
-        system_prompt: Optional[str] = None,
+        self, data: List[Dict[str, Any]], system_prompt: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
         for item in data:
@@ -484,18 +417,12 @@ class DialogueFormatter(BaseFormatter):
                 for conv in item["conversations"]:
                     from_val = conv.get("from", "")
                     messages.append(
-                        {
-                            "role": self._TO_OPENAI_ROLE.get(from_val, self.default_role),
-                            "content": conv.get("value", ""),
-                        }
+                        {"role": self._TO_OPENAI_ROLE.get(from_val, self.default_role), "content": conv.get("value", "")}
                     )
             elif "dialogue" in item:
                 for turn in item["dialogue"]:
                     messages.append(
-                        {
-                            "role": turn.get("speaker", self.default_role),
-                            "content": turn.get("text", ""),
-                        }
+                        {"role": turn.get("speaker", self.default_role), "content": turn.get("text", "")}
                     )
             if messages:
                 result: Dict[str, Any] = {"messages": messages}
@@ -505,10 +432,7 @@ class DialogueFormatter(BaseFormatter):
         return results
 
     def to_training_format(
-        self,
-        data: List[Dict[str, Any]],
-        system_prompt: Optional[str] = None,
-        format_type: str = "plain",
+        self, data: List[Dict[str, Any]], system_prompt: Optional[str] = None, format_type: str = "plain"
     ) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
         for item in self.to_openai(data, system_prompt):
@@ -519,10 +443,7 @@ class DialogueFormatter(BaseFormatter):
                 for idx in range(1, len(messages)):
                     if messages[idx]["role"] == "assistant":
                         results.append(
-                            {
-                                "prompt": self._messages_to_plain_text(messages[:idx]),
-                                "response": messages[idx]["content"],
-                            }
+                            {"prompt": self._messages_to_plain_text(messages[:idx]), "response": messages[idx]["content"]}
                         )
             elif format_type == "full":
                 results.append({"text": self._messages_to_plain_text(messages), "messages": messages})
@@ -536,11 +457,7 @@ class DialogueFormatter(BaseFormatter):
             parts.append(f"{prefix}{msg.get('content', '')}")
         return "\n\n".join(parts)
 
-    def merge_conversations(
-        self,
-        conversations: List[Dict[str, Any]],
-        delimiter: str = "\n\n",
-    ) -> str:
+    def merge_conversations(self, conversations: List[Dict[str, Any]], delimiter: str = "\n\n") -> str:
         parts = []
         for conv in conversations:
             from_val = conv.get("from", "")
@@ -567,11 +484,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Lingmao Moyun 数据格式化工具")
     parser.add_argument(
-        "--type",
-        type=str,
-        default="jsonl",
-        choices=["jsonl", "sentence", "dialogue"],
-        help="格式化器类型",
+        "--type", type=str, default="jsonl", choices=["jsonl", "sentence", "dialogue"], help="格式化器类型"
     )
     parser.add_argument("--input", type=str, required=True, help="输入文件")
     parser.add_argument("--output", type=str, required=True, help="输出文件")
@@ -584,10 +497,7 @@ if __name__ == "__main__":
         formatter.convert(args.input, args.output, input_format=args.input_format)
     elif args.type == "dialogue":
         formatter.convert(
-            args.input,
-            args.output,
-            input_format=args.input_format or "sharegpt",
-            output_format=args.output_format,
+            args.input, args.output, input_format=args.input_format or "sharegpt", output_format=args.output_format
         )
     else:
         formatter.format_file(args.input, args.output)

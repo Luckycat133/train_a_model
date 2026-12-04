@@ -31,18 +31,9 @@ except Exception:  # pragma: no cover - fallback for lightweight non-PyTorch env
 TORCH_AVAILABLE = torch is not None
 
 from src.config import (
-    DEFAULT_D_MODEL,
-    DEFAULT_DIM_FEEDFORWARD,
-    DEFAULT_DROPOUT,
-    DEFAULT_MAX_LEN,
-    DEFAULT_NHEAD,
-    DEFAULT_NUM_LAYERS,
-    MLA_LATENT_DIM,
-    MLA_NUM_LATENT_HEADS,
-    SWA_WINDOW_SIZE,
-    USE_FLASH_ATTENTION,
-    USE_SLIDING_WINDOW,
-    USE_WEIGHT_TYING,
+    DEFAULT_D_MODEL, DEFAULT_DIM_FEEDFORWARD, DEFAULT_DROPOUT, DEFAULT_MAX_LEN, DEFAULT_NHEAD,
+    DEFAULT_NUM_LAYERS, MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS, SWA_WINDOW_SIZE, USE_FLASH_ATTENTION,
+    USE_SLIDING_WINDOW, USE_WEIGHT_TYING
 )
 from src.model_config import ModelArchitectureConfig
 
@@ -59,13 +50,23 @@ def _validate_and_reshape_mask(
     elif mask.ndim != 4:
         raise ValueError("Attention mask must have rank 2, 3, or 4")
     if (
-        mask.shape[-1] != key_len
-        or mask.shape[-2] not in (1, query_len)
-        or mask.shape[0] not in (1, batch)
+        mask.shape[-1] != key_len or mask.shape[-2] not in (1, query_len) or mask.shape[0] not in (1, batch)
         or mask.shape[1] not in (1, heads)
     ):
         raise ValueError("Attention mask must cover current queries and the full KV prefix")
     return mask
+
+
+def _to_additive_mask(
+    attention_mask: torch.Tensor, *, batch: int, heads: int, query_len: int, key_len: int, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    """Convert validated rank-2/3/4 boolean, integer, or additive float masks to ``dtype`` additive biases."""
+    raw = _validate_and_reshape_mask(
+        attention_mask, batch=batch, heads=heads, query_len=query_len, key_len=key_len, device=device
+    )
+    if raw.is_floating_point():
+        return raw.to(dtype=dtype)
+    return torch.zeros(raw.shape, dtype=dtype, device=device).masked_fill(~raw.to(dtype=torch.bool), float("-inf"))
 
 
 def _masked_attention_weights(
@@ -162,15 +163,12 @@ class MoELayer(nn.Module):
     """Top-k Mixture-of-Experts FFN with normalized load-balancing auxiliary loss."""
 
     def __init__(
-        self,
-        d_model: int,
-        dim_feedforward: int,
-        num_experts: int = 8,
-        top_k: int = 2,
-        router_bias: bool = False,
-        aux_loss_coef: float = 0.01,
+        self, d_model: int, dim_feedforward: int, num_experts: int = 8, top_k: int = 2, router_bias: bool = False,
+        aux_loss_coef: float = 0.01
     ) -> None:
         super().__init__()
+        if num_experts < 1 or top_k < 1 or top_k > num_experts:
+            raise ValueError("MoE requires 1 <= top_k <= num_experts")
         self.num_experts = num_experts
         self.top_k = top_k
         self.aux_loss_coef = aux_loss_coef
@@ -214,27 +212,23 @@ class ModernAttention(nn.Module):
     """Causal attention with PyTorch SDPA, RoPE, compact GQA KV cache, and SWA."""
 
     def __init__(
-        self,
-        d_model: int,
-        num_heads: int,
-        num_kv_heads: Optional[int] = None,
-        dropout: float = 0.0,
-        max_seq_len: int = DEFAULT_MAX_LEN,
-        rope_scaling: Optional[dict] = None,
-        attention_dropout: float = 0.05,
-        use_flash_attention: bool = USE_FLASH_ATTENTION,
-        use_sliding_window: bool = USE_SLIDING_WINDOW,
-        window_size: int = SWA_WINDOW_SIZE,
+        self, d_model: int, num_heads: int, num_kv_heads: Optional[int] = None, dropout: float = 0.0,
+        max_seq_len: int = DEFAULT_MAX_LEN, rope_scaling: Optional[dict] = None,
+        attention_dropout: float = 0.05, use_flash_attention: bool = USE_FLASH_ATTENTION,
+        use_sliding_window: bool = USE_SLIDING_WINDOW, window_size: int = SWA_WINDOW_SIZE
     ) -> None:
         super().__init__()
-        assert d_model % num_heads == 0, "d_model must be divisible by num_heads"
+        if num_heads < 1 or d_model < num_heads or d_model % num_heads != 0:
+            raise ValueError("d_model must be divisible by num_heads")
+        if num_kv_heads is not None and num_kv_heads < 1:
+            raise ValueError("num_kv_heads must be positive when specified")
         self.num_heads = num_heads
-        self.num_kv_heads = num_kv_heads or num_heads
+        self.num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
+        if self.num_kv_heads > self.num_heads or self.num_heads % self.num_kv_heads != 0:
+            raise ValueError("num_heads must be divisible by num_kv_heads and >= num_kv_heads")
         self.head_dim = d_model // num_heads
         self.use_sliding_window = use_sliding_window
         self.window_size = window_size
-        assert self.num_kv_heads <= self.num_heads, "num_kv_heads cannot exceed num_heads"
-        assert self.num_heads % self.num_kv_heads == 0, "num_heads must be divisible by num_kv_heads"
 
         self.q_proj = nn.Linear(d_model, self.num_heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(d_model, self.num_kv_heads * self.head_dim, bias=False)
@@ -265,16 +259,11 @@ class ModernAttention(nn.Module):
         batch, length, heads, _ = q.shape
         key_length = k.shape[1]
         past_length = key_length - length
-        attn_mask = None
-        if attention_mask is not None:
-            raw = _validate_and_reshape_mask(
-                attention_mask, batch=batch, heads=heads, query_len=length, key_len=key_length, device=q.device
-            )
-            attn_mask = (
-                raw.to(dtype=q.dtype)
-                if raw.is_floating_point()
-                else torch.zeros(raw.shape, dtype=q.dtype, device=q.device).masked_fill(~raw.to(dtype=torch.bool), float("-inf"))
-            )
+        attn_mask = (
+            _to_additive_mask(
+            attention_mask, batch=batch, heads=heads, query_len=length, key_len=key_length, device=q.device, dtype=q.dtype
+            ) if attention_mask is not None else None
+        )
 
         if self.use_sliding_window or (is_causal and (attn_mask is not None or past_length)):
             q_pos = torch.arange(past_length, key_length, device=q.device)
@@ -291,28 +280,30 @@ class ModernAttention(nn.Module):
         if not self.use_flash_attention:
             return self._naive_attention(q, k, v, attn_mask, is_causal)
         return F.scaled_dot_product_attention(
-            q.transpose(1, 2),
-            k.transpose(1, 2),
-            v.transpose(1, 2),
-            attn_mask=attn_mask,
-            dropout_p=self.attention_dropout if self.training else 0.0,
-            is_causal=is_causal,
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=attn_mask,
+            dropout_p=self.attention_dropout if self.training else 0.0, is_causal=is_causal
         ).transpose(1, 2)
 
     def forward(
-        self,
-        x: torch.Tensor,
-        attention_mask: Optional[torch.Tensor] = None,
-        is_causal: bool = True,
-        use_cache: bool = False,
-        past_key_values: Optional[tuple] = None,
+        self, x: torch.Tensor, attention_mask: Optional[torch.Tensor] = None, is_causal: bool = True,
+        use_cache: bool = False, past_key_values: Optional[tuple] = None
     ) -> tuple[torch.Tensor, Optional[tuple]]:
         batch, length, _ = x.shape
         q = self.q_proj(x).view(batch, length, self.num_heads, self.head_dim)
         k = self.k_proj(x).view(batch, length, self.num_kv_heads, self.head_dim)
         v = self.v_proj(x).view(batch, length, self.num_kv_heads, self.head_dim)
 
-        past_length = past_key_values[0].shape[1] if past_key_values is not None else 0
+        past_length = 0
+        if past_key_values is not None:
+            if (
+                not isinstance(past_key_values, tuple) or len(past_key_values) != 2 or past_key_values[0].ndim != 4
+                or past_key_values[1].shape != past_key_values[0].shape
+                or past_key_values[0].shape[0] != batch
+                or past_key_values[0].shape[2:] != (self.num_kv_heads, self.head_dim)
+            ):
+                raise ValueError("Invalid KV cache shape")
+            past_length = past_key_values[0].shape[1]
+
         cos, sin = self.rotary(past_length + length, device=x.device)
         q, k = self.rotary.apply_rotary_qk(q, k, cos[past_length : past_length + length], sin[past_length : past_length + length])
 
@@ -333,23 +324,16 @@ class MultiHeadLatentAttention(nn.Module):
     """Joint low-rank K/V attention with a decoupled shared RoPE key."""
 
     def __init__(
-        self,
-        d_model: int,
-        num_heads: int,
-        latent_dim: int = MLA_LATENT_DIM,
-        num_latent_heads: int = MLA_NUM_LATENT_HEADS,
-        dropout: float = 0.0,
-        max_seq_len: int = DEFAULT_MAX_LEN,
-        rope_scaling: Optional[dict] = None,
-        attention_dropout: Optional[float] = None,
+        self, d_model: int, num_heads: int, latent_dim: int = MLA_LATENT_DIM,
+        num_latent_heads: int = MLA_NUM_LATENT_HEADS, dropout: float = 0.0,
+        max_seq_len: int = DEFAULT_MAX_LEN, rope_scaling: Optional[dict] = None,
+        attention_dropout: Optional[float] = None
     ) -> None:
         super().__init__()
         if num_heads < 1 or d_model < num_heads or d_model % num_heads:
             raise ValueError("MLA requires d_model divisible by num_heads")
         if (
-            num_latent_heads < 1
-            or latent_dim < num_latent_heads
-            or latent_dim % num_latent_heads
+            num_latent_heads < 1 or latent_dim < num_latent_heads or latent_dim % num_latent_heads
             or num_heads % num_latent_heads
         ):
             raise ValueError("MLA latent_dim and num_heads must divide evenly into latent groups")
@@ -373,12 +357,8 @@ class MultiHeadLatentAttention(nn.Module):
         self.rotary = RotaryEmbedding(self.pos_dim, max_seq_len, rope_scaling=rope_scaling)
 
     def forward(
-        self,
-        x: torch.Tensor,
-        attention_mask: Optional[torch.Tensor] = None,
-        is_causal: bool = True,
-        use_cache: bool = False,
-        past_key_values: Optional[tuple] = None,
+        self, x: torch.Tensor, attention_mask: Optional[torch.Tensor] = None, is_causal: bool = True,
+        use_cache: bool = False, past_key_values: Optional[tuple] = None
     ) -> tuple[torch.Tensor, Optional[tuple]]:
         batch, length, _ = x.shape
         groups, heads, rank = self.num_latent_heads, self.heads_per_group, self.group_dim
@@ -388,11 +368,11 @@ class MultiHeadLatentAttention(nn.Module):
 
         offset = 0
         if past_key_values is not None:
+            if not isinstance(past_key_values, tuple) or len(past_key_values) != 2:
+                raise ValueError("Invalid MLA cache shape")
             past_latent, past_pos = past_key_values
             if (
-                past_latent.ndim != 4
-                or past_latent.shape[0] != batch
-                or past_latent.shape[2:] != (groups, rank)
+                past_latent.ndim != 4 or past_latent.shape[0] != batch or past_latent.shape[2:] != (groups, rank)
                 or past_pos.shape != (batch, past_latent.shape[1], self.pos_dim)
             ):
                 raise ValueError("Invalid MLA cache shape")
@@ -419,10 +399,10 @@ class MultiHeadLatentAttention(nn.Module):
         )
 
         if attention_mask is not None:
-            mask = _validate_and_reshape_mask(
-                attention_mask, batch=batch, heads=self.num_heads, query_len=length, key_len=total, device=x.device
+            scores = scores + _to_additive_mask(
+                attention_mask, batch=batch, heads=self.num_heads, query_len=length, key_len=total, device=x.device,
+                dtype=scores.dtype
             )
-            scores = scores + mask.to(scores.dtype) if mask.is_floating_point() else scores.masked_fill(~mask.bool(), float("-inf"))
 
         weights = _masked_attention_weights(
             scores, is_causal=is_causal, query_offset=offset, dropout_p=self.attention_dropout, training=self.training
@@ -436,65 +416,39 @@ class ModernTransformerBlock(nn.Module):
     """Pre-RMSNorm Transformer block with ModernAttention/MLA and SwiGLU/MoE."""
 
     def __init__(
-        self,
-        d_model: int,
-        num_heads: int,
-        num_kv_heads: Optional[int] = None,
-        dim_feedforward: int = DEFAULT_DIM_FEEDFORWARD,
-        dropout: float = DEFAULT_DROPOUT,
-        use_moe: bool = False,
-        num_experts: int = 8,
-        top_k: int = 2,
-        activation: str = "silu",
-        max_seq_len: int = DEFAULT_MAX_LEN,
-        rope_scaling: Optional[dict] = None,
-        attention_dropout: float = 0.05,
-        use_sliding_window: bool = USE_SLIDING_WINDOW,
-        window_size: int = SWA_WINDOW_SIZE,
-        use_mla: bool = False,
-        mla_latent_dim: int = MLA_LATENT_DIM,
-        mla_num_latent_heads: int = MLA_NUM_LATENT_HEADS,
+        self, d_model: int, num_heads: int, num_kv_heads: Optional[int] = None,
+        dim_feedforward: int = DEFAULT_DIM_FEEDFORWARD, dropout: float = DEFAULT_DROPOUT,
+        use_moe: bool = False, num_experts: int = 8, top_k: int = 2, activation: str = "silu",
+        max_seq_len: int = DEFAULT_MAX_LEN, rope_scaling: Optional[dict] = None,
+        attention_dropout: float = 0.05, use_sliding_window: bool = USE_SLIDING_WINDOW,
+        window_size: int = SWA_WINDOW_SIZE, use_mla: bool = False, mla_latent_dim: int = MLA_LATENT_DIM,
+        mla_num_latent_heads: int = MLA_NUM_LATENT_HEADS
     ) -> None:
         super().__init__()
         if use_mla:
             if use_sliding_window:
                 raise ValueError("Sliding-window attention is not supported with MLA")
             self.attention = MultiHeadLatentAttention(
-                d_model=d_model,
-                num_heads=num_heads,
-                latent_dim=mla_latent_dim,
-                num_latent_heads=mla_num_latent_heads,
-                max_seq_len=max_seq_len,
-                rope_scaling=rope_scaling,
-                attention_dropout=attention_dropout,
+                d_model=d_model, num_heads=num_heads, latent_dim=mla_latent_dim, num_latent_heads=mla_num_latent_heads,
+                max_seq_len=max_seq_len, rope_scaling=rope_scaling, attention_dropout=attention_dropout
             )
         else:
             self.attention = ModernAttention(
-                d_model=d_model,
-                num_heads=num_heads,
-                num_kv_heads=num_kv_heads,
-                dropout=dropout,
-                max_seq_len=max_seq_len,
-                rope_scaling=rope_scaling,
-                attention_dropout=attention_dropout,
-                use_sliding_window=use_sliding_window,
-                window_size=window_size,
+                d_model=d_model, num_heads=num_heads, num_kv_heads=num_kv_heads, dropout=dropout, max_seq_len=max_seq_len,
+                rope_scaling=rope_scaling, attention_dropout=attention_dropout,
+                use_sliding_window=use_sliding_window, window_size=window_size
             )
         self.attention_norm = nn.RMSNorm(d_model)
         self.feed_forward = (
-            MoELayer(d_model=d_model, dim_feedforward=dim_feedforward, num_experts=num_experts, top_k=top_k)
-            if use_moe
+            MoELayer(d_model=d_model, dim_feedforward=dim_feedforward, num_experts=num_experts, top_k=top_k) if use_moe
             else SwiGLUFFN(d_model=d_model, dim_feedforward=dim_feedforward)
         )
         self.ffn_norm = nn.RMSNorm(d_model)
         self.dropout_layer = nn.Dropout(dropout)
 
     def forward(
-        self,
-        x: torch.Tensor,
-        attention_mask: Optional[torch.Tensor] = None,
-        use_cache: bool = False,
-        past_key_values: Optional[tuple] = None,
+        self, x: torch.Tensor, attention_mask: Optional[torch.Tensor] = None, use_cache: bool = False,
+        past_key_values: Optional[tuple] = None
     ) -> tuple[torch.Tensor, Optional[tuple], torch.Tensor]:
         attn_out, present = self.attention(
             self.attention_norm(x), attention_mask, use_cache=use_cache, past_key_values=past_key_values
@@ -511,56 +465,27 @@ class SimpleTransformer(nn.Module):
     """Causal Transformer language model supporting decoupled ``ModelArchitectureConfig``."""
 
     def __init__(
-        self,
-        vocab_size: Optional[int] = None,
-        d_model: int = DEFAULT_D_MODEL,
-        nhead: int = DEFAULT_NHEAD,
-        num_layers: int = DEFAULT_NUM_LAYERS,
-        dim_feedforward: int = DEFAULT_DIM_FEEDFORWARD,
-        dropout: float = DEFAULT_DROPOUT,
-        max_len: int = DEFAULT_MAX_LEN,
-        mode: str = "modern",
-        num_kv_heads: Optional[int] = None,
-        use_moe: bool = False,
-        num_experts: int = 8,
-        top_k: int = 2,
-        rope_scaling: Optional[dict] = None,
-        use_checkpoint: bool = False,
-        use_weight_tying: bool = USE_WEIGHT_TYING,
-        use_sliding_window: bool = USE_SLIDING_WINDOW,
-        window_size: int = SWA_WINDOW_SIZE,
-        use_mla: bool = False,
-        mla_latent_dim: int = MLA_LATENT_DIM,
-        mla_num_latent_heads: int = MLA_NUM_LATENT_HEADS,
-        gradient_checkpointing: Optional[bool] = None,
-        gradient_checkpointing_ratio: float = 1.0,
-        *,
-        arch_config: Optional[ModelArchitectureConfig] = None,
+        self, vocab_size: Optional[int] = None, d_model: int = DEFAULT_D_MODEL, nhead: int = DEFAULT_NHEAD,
+        num_layers: int = DEFAULT_NUM_LAYERS, dim_feedforward: int = DEFAULT_DIM_FEEDFORWARD,
+        dropout: float = DEFAULT_DROPOUT, max_len: int = DEFAULT_MAX_LEN, mode: str = "modern",
+        num_kv_heads: Optional[int] = None, use_moe: bool = False, num_experts: int = 8, top_k: int = 2,
+        rope_scaling: Optional[dict] = None, use_checkpoint: bool = False,
+        use_weight_tying: bool = USE_WEIGHT_TYING, use_sliding_window: bool = USE_SLIDING_WINDOW,
+        window_size: int = SWA_WINDOW_SIZE, use_mla: bool = False, mla_latent_dim: int = MLA_LATENT_DIM,
+        mla_num_latent_heads: int = MLA_NUM_LATENT_HEADS, gradient_checkpointing: Optional[bool] = None,
+        gradient_checkpointing_ratio: float = 1.0, *, arch_config: Optional[ModelArchitectureConfig] = None
     ) -> None:
         super().__init__()
         if arch_config is None:
             if vocab_size is None:
                 raise TypeError("SimpleTransformer requires vocab_size or arch_config")
             arch = ModelArchitectureConfig(
-                vocab_size=vocab_size,
-                d_model=d_model,
-                nhead=nhead,
-                num_layers=num_layers,
-                dim_feedforward=dim_feedforward,
-                dropout=dropout,
-                max_len=max_len,
-                mode=mode,
-                num_kv_heads=num_kv_heads,
-                use_moe=use_moe,
-                num_experts=num_experts,
-                top_k=top_k,
-                rope_scaling=rope_scaling,
-                use_weight_tying=use_weight_tying,
-                use_sliding_window=use_sliding_window,
-                window_size=window_size,
-                use_mla=use_mla,
-                mla_latent_dim=mla_latent_dim,
-                mla_num_latent_heads=mla_num_latent_heads,
+                vocab_size=vocab_size, d_model=d_model, nhead=nhead, num_layers=num_layers, dim_feedforward=dim_feedforward,
+                dropout=dropout, max_len=max_len, mode=mode, num_kv_heads=num_kv_heads, use_moe=use_moe,
+                num_experts=num_experts, top_k=top_k, rope_scaling=rope_scaling,
+                use_weight_tying=use_weight_tying, use_sliding_window=use_sliding_window,
+                window_size=window_size, use_mla=use_mla, mla_latent_dim=mla_latent_dim,
+                mla_num_latent_heads=mla_num_latent_heads
             )
         else:
             arch = ModelArchitectureConfig.from_source(arch_config, vocab_size=vocab_size) if vocab_size is not None else arch_config
@@ -596,18 +521,12 @@ class SimpleTransformer(nn.Module):
 
     @classmethod
     def from_config(
-        cls,
-        arch_config: ModelArchitectureConfig,
-        *,
-        use_checkpoint: bool = False,
-        gradient_checkpointing: Optional[bool] = None,
-        gradient_checkpointing_ratio: float = 1.0,
+        cls, arch_config: ModelArchitectureConfig, *, use_checkpoint: bool = False,
+        gradient_checkpointing: Optional[bool] = None, gradient_checkpointing_ratio: float = 1.0
     ) -> "SimpleTransformer":
         return cls(
-            arch_config=arch_config,
-            use_checkpoint=use_checkpoint,
-            gradient_checkpointing=gradient_checkpointing,
-            gradient_checkpointing_ratio=gradient_checkpointing_ratio,
+            arch_config=arch_config, use_checkpoint=use_checkpoint, gradient_checkpointing=gradient_checkpointing,
+            gradient_checkpointing_ratio=gradient_checkpointing_ratio
         )
 
     @property
@@ -652,12 +571,8 @@ class SimpleTransformer(nn.Module):
             self._tied_weights = False
 
     def forward(
-        self,
-        src: torch.Tensor,
-        attention_mask=None,
-        use_cache: bool = False,
-        past_key_values: Optional[tuple] = None,
-        return_aux_loss: bool = False,
+        self, src: torch.Tensor, attention_mask=None, use_cache: bool = False,
+        past_key_values: Optional[tuple] = None, return_aux_loss: bool = False
     ):
         present = None
         total_aux_loss = torch.tensor(0.0, device=src.device, dtype=src.dtype) if torch is not None else 0.0

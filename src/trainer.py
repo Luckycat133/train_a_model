@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from datetime import datetime
-import hashlib
 import os
 from pathlib import Path
 import signal
@@ -41,47 +40,21 @@ except Exception:  # pragma: no cover
 
 
 from src.config import (
-    DEFAULT_ACCUMULATION_STEPS,
-    DEFAULT_BATCH_SIZE,
-    DEFAULT_CHECKPOINT_EVERY,
-    DEFAULT_CONTEXT_LENGTH,
-    DEFAULT_D_MODEL,
-    DEFAULT_DIM_FEEDFORWARD,
-    DEFAULT_DROPOUT,
-    DEFAULT_EPOCHS,
-    DEFAULT_LEARNING_RATE,
-    DEFAULT_MAX_GRAD_NORM,
-    DEFAULT_NHEAD,
-    DEFAULT_NUM_LAYERS,
-    DEFAULT_WEIGHT_DECAY,
-    LABEL_SMOOTHING,
-    MIN_LR_RATIO,
-    MODEL_SAVE_DIR,
-    NIGHT_MODE_END_HOUR,
-    NIGHT_MODE_GPU_MEMORY_FRAC,
-    NIGHT_MODE_START_HOUR,
-    NUM_KV_HEADS,
-    SWA_WINDOW_SIZE,
-    TOTAL_TRAINING_STEPS,
-    USE_CHECKPOINT,
-    USE_COMPILE,
-    USE_FUSED_ADAMW,
-    USE_GRADIENT_CHECKPOINTING,
-    USE_SLIDING_WINDOW,
-    USE_WEIGHT_TYING,
-    VERSION,
-    WARMUP_STEPS,
+    DEFAULT_ACCUMULATION_STEPS, DEFAULT_BATCH_SIZE, DEFAULT_CHECKPOINT_EVERY, DEFAULT_CONTEXT_LENGTH,
+    DEFAULT_D_MODEL, DEFAULT_DIM_FEEDFORWARD, DEFAULT_DROPOUT, DEFAULT_EPOCHS, DEFAULT_LEARNING_RATE,
+    DEFAULT_MAX_GRAD_NORM, DEFAULT_NHEAD, DEFAULT_NUM_LAYERS, DEFAULT_WEIGHT_DECAY, LABEL_SMOOTHING,
+    MIN_LR_RATIO, MODEL_SAVE_DIR, NIGHT_MODE_END_HOUR, NIGHT_MODE_GPU_MEMORY_FRAC, NIGHT_MODE_START_HOUR,
+    NUM_KV_HEADS, SWA_WINDOW_SIZE, TOTAL_TRAINING_STEPS, USE_CHECKPOINT, USE_COMPILE, USE_FUSED_ADAMW,
+    USE_GRADIENT_CHECKPOINTING, USE_SLIDING_WINDOW, USE_WEIGHT_TYING, VERSION, WARMUP_STEPS
 )
-from src.dataset import LMDataset
 from src.logger import get_logger
 from src.model import MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS, PositionalEncoding, SimpleTransformer
 from src.model_config import ModelArchitectureConfig
 from src.training.runtime import (
-    atomic_torch_save as _atomic_torch_save,
-    build_adamw_param_groups,
-    load_classical_tokenizer,
-    log_architecture_summary,
-    resolve_device,
+    atomic_torch_save as _atomic_torch_save, attach_mla_metadata, build_adamw_optimizer, build_clm_dataloaders,
+    clip_and_step_optimizer, compute_clm_loss, compute_resume_fingerprint as _resume_fingerprint,
+    load_classical_tokenizer, log_architecture_summary, record_step_metrics, resolve_device,
+    unpack_clm_batch as _unpack_batch
 )
 
 logger = get_logger("LingmaoMoyun.Trainer")
@@ -184,52 +157,27 @@ def find_latest_checkpoint(model_save_dir: str) -> Optional[str]:
     return str(max(files, key=lambda p: int(p.stem.removeprefix("model_epoch_")))) if files else None
 
 
-def _resume_fingerprint(tokenizer_path, datasets, parameters) -> str:
-    with Path(tokenizer_path).open("rb") as source:
-        digest = hashlib.file_digest(source, "sha256")
-    digest.update(repr(parameters).encode("utf-8"))
-    for dataset in datasets:
-        digest.update(str(len(dataset) if dataset is not None else "absent").encode("ascii") + b":")
-        if dataset is not None:
-            for sample in dataset.samples:
-                digest.update(sample["input_ids"].tobytes())
-                digest.update(sample["target_ids"].tobytes())
-    return digest.hexdigest()
-
-
 def save_checkpoint(
-    epoch: int,
-    model: nn.Module,
-    optimizer: torch.optim.Optimizer,
-    scheduler: Optional[torch.optim.lr_scheduler.LambdaLR],
-    scaler: Optional[GradScaler],
-    stats: Dict[str, List[Any]],
-    save_dir: Union[str, Path],
-    *,
-    best_loss: Optional[float] = None,
-    name: Optional[str] = None,
-    is_best: bool = False,
-    fingerprint: Optional[str] = None,
+    epoch: int, model: nn.Module, optimizer: torch.optim.Optimizer,
+    scheduler: Optional[torch.optim.lr_scheduler.LambdaLR], scaler: Optional[GradScaler],
+    stats: Dict[str, List[Any]], save_dir: Union[str, Path], *, best_loss: Optional[float] = None,
+    name: Optional[str] = None, is_best: bool = False, fingerprint: Optional[str] = None
 ) -> Path:
     save_dir = Path(save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = save_dir / f"{name or f'checkpoint_epoch_{epoch + 1}'}.pt"
-    checkpoint: Dict[str, Any] = {
-        "epoch": epoch + 1,
-        "model_state_dict": model.state_dict(),
-        "optimizer_state_dict": optimizer.state_dict(),
-        "scheduler_state_dict": scheduler.state_dict() if scheduler else None,
-        "scaler_state_dict": scaler.state_dict() if scaler else None,
-        "stats": stats,
-        "resume_fingerprint": fingerprint,
-        "cpu_rng_state": torch.get_rng_state(),
-        "cuda_rng_state": torch.cuda.get_rng_state_all() if next(model.parameters()).is_cuda else None,
-        "best_loss": best_loss if best_loss is not None else float("inf"),
-    }
-    mla_config = getattr(model, "mla_config", None)
-    if mla_config is not None:
-        checkpoint["mla_config"] = mla_config
-
+    checkpoint: Dict[str, Any] = attach_mla_metadata(
+        {
+            "epoch": epoch + 1, "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict() if scheduler else None,
+            "scaler_state_dict": scaler.state_dict() if scaler else None, "stats": stats,
+            "resume_fingerprint": fingerprint, "cpu_rng_state": torch.get_rng_state(),
+            "cuda_rng_state": torch.cuda.get_rng_state_all() if next(model.parameters()).is_cuda else None,
+            "best_loss": best_loss if best_loss is not None else float("inf"),
+        },
+        model
+    )
     _atomic_torch_save(checkpoint, checkpoint_path)
     logger.info(f"Checkpoint saved → {checkpoint_path}")
     if is_best:
@@ -240,15 +188,10 @@ def save_checkpoint(
 
 
 def load_checkpoint(
-    checkpoint_path: str,
-    model: nn.Module,
-    optimizer: Optional[torch.optim.Optimizer] = None,
-    scheduler: Optional[object] = None,
-    device: Optional[torch.device] = None,
-    *,
-    scaler: Optional[GradScaler] = None,
-    stats: Optional[Dict[str, List[Any]]] = None,
-    fingerprint: Optional[str] = None,
+    checkpoint_path: str, model: nn.Module, optimizer: Optional[torch.optim.Optimizer] = None,
+    scheduler: Optional[object] = None, device: Optional[torch.device] = None, *,
+    scaler: Optional[GradScaler] = None, stats: Optional[Dict[str, List[Any]]] = None,
+    fingerprint: Optional[str] = None
 ) -> Tuple[int, float]:
     device = device or torch.device("cpu")
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
@@ -273,23 +216,9 @@ def load_checkpoint(
     return ckpt.get("epoch", 0), ckpt.get("best_loss", float("inf"))
 
 
-def _unpack_batch(
-    batch: Union[Dict[str, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]], device: torch.device
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    if isinstance(batch, dict):
-        return batch["input_ids"].to(device), batch["target_ids"].to(device)
-    if isinstance(batch, tuple) and len(batch) == 2:
-        return batch[0].to(device), batch[1].to(device)
-    raise ValueError(f"Unknown batch type: {type(batch)}")
-
-
 def evaluate_model(
-    model: nn.Module,
-    test_loader: DataLoader,
-    criterion: nn.CrossEntropyLoss,
-    device: torch.device,
-    use_amp: bool = False,
-    amp_dtype: Optional[torch.dtype] = None,
+    model: nn.Module, test_loader: DataLoader, criterion: nn.CrossEntropyLoss, device: torch.device,
+    use_amp: bool = False, amp_dtype: Optional[torch.dtype] = None
 ) -> float:
     model.eval()
     total_loss = 0.0
@@ -304,8 +233,7 @@ def evaluate_model(
                 logger.warning(f"Skipping batch {step}: {exc}")
                 continue
             with autocast(device_type=device.type, dtype=eval_dtype) if use_autocast else nullcontext():
-                outputs = model(input_ids)
-                loss = criterion(outputs.view(-1, outputs.size(-1)), target_ids.view(-1))
+                loss, _ = compute_clm_loss(model, input_ids, target_ids, criterion)
             total_loss += loss.item()
             pbar.set_postfix({"loss": f"{total_loss / (step + 1):.4f}"})
     return total_loss / max(len(test_loader), 1)
@@ -321,41 +249,12 @@ def make_cosine_schedule_with_warmup(
     return torch.optim.lr_scheduler.SequentialLR(optimizer, schedulers=[warmup_scheduler, cosine_scheduler], milestones=[warmup_steps])
 
 
-def _create_pretrain_dataloaders(
-    train_file: str, test_file: Optional[str], tok: Any, context_length: int, batch_size: int, num_workers: int, device: torch.device
-) -> Tuple[LMDataset, DataLoader, Optional[LMDataset], Optional[DataLoader]]:
-    logger.info(f"Loading training data: {train_file}")
-    train_dataset = LMDataset(train_file, context_length=context_length, tokenizer=tok, stride=context_length // 2)
-    if len(train_dataset) < batch_size:
-        raise ValueError("Training data produces zero complete batches")
-    pin_memory = device.type != "cpu"
-    train_loader = DataLoader(
-        train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=pin_memory, drop_last=True
-    )
-    test_dataset, test_loader = None, None
-    if test_file:
-        logger.info(f"Loading test data: {test_file}")
-        test_dataset = LMDataset(test_file, context_length=context_length, tokenizer=tok, stride=context_length)
-        if not len(test_dataset):
-            raise ValueError("Validation data produces zero batches")
-        test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_memory)
-    return train_dataset, train_loader, test_dataset, test_loader
-
-
 def _build_optimizer_and_amp(
     model: nn.Module, device: torch.device, learning_rate: float, weight_decay: float, use_amp: bool
 ) -> Tuple[torch.optim.Optimizer, Optional[torch.dtype], Optional[GradScaler]]:
-    optimizer_groups = build_adamw_param_groups(model, weight_decay)
-    optimizer = None
-    if USE_FUSED_ADAMW and device.type == "cuda":
-        try:
-            optimizer = torch.optim.AdamW(optimizer_groups, lr=learning_rate, fused=True, foreach=False)
-            logger.info("Using fused AdamW optimizer")
-        except (TypeError, AttributeError):
-            optimizer = None
-    if optimizer is None:
-        optimizer = torch.optim.AdamW(optimizer_groups, lr=learning_rate)
-
+    optimizer = build_adamw_optimizer(
+        model, lr=learning_rate, weight_decay=weight_decay, device=device, allow_fused=USE_FUSED_ADAMW, log=logger
+    )
     amp_dtype, scaler = None, None
     if use_amp and device.type == "cuda":
         if torch.cuda.is_bf16_supported():
@@ -369,9 +268,9 @@ def _build_optimizer_and_amp(
 def _record_step_stats(
     stats: Dict[str, List[Any]], *, current_step: int, avg_loss: float, cur_lr: float, updates: int, tokens: int, step: int, log_stats_interval: int
 ) -> None:
-    stats["steps"].append(current_step)
-    stats["losses"].append(avg_loss)
-    stats["learning_rates"].append(cur_lr)
+    record_step_metrics(
+        stats["losses"], stats["learning_rates"], stats["steps"], step=current_step, avg_loss=avg_loss, lr=cur_lr
+    )
     stats["optimizer_updates"].append(updates)
     stats["tokens"].append(tokens)
     if step % log_stats_interval == 0:
@@ -384,45 +283,22 @@ def _record_step_stats(
 
 
 def train_model(
-    train_file: str,
-    test_file: Optional[str] = None,
-    model_save_dir: str = MODEL_SAVE_DIR,
-    tokenizer_path: str = "tokenizer.json",
-    context_length: int = DEFAULT_CONTEXT_LENGTH,
-    batch_size: int = DEFAULT_BATCH_SIZE,
-    learning_rate: float = DEFAULT_LEARNING_RATE,
-    epochs: int = DEFAULT_EPOCHS,
-    d_model: int = DEFAULT_D_MODEL,
-    nhead: int = DEFAULT_NHEAD,
-    num_layers: int = DEFAULT_NUM_LAYERS,
-    dim_feedforward: int = DEFAULT_DIM_FEEDFORWARD,
-    dropout: float = DEFAULT_DROPOUT,
-    use_amp: bool = True,
-    checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
-    accumulation_steps: int = DEFAULT_ACCUMULATION_STEPS,
-    device: Optional[torch.device] = None,
-    max_grad_norm: float = DEFAULT_MAX_GRAD_NORM,
-    weight_decay: float = DEFAULT_WEIGHT_DECAY,
-    resume_from: Optional[str] = None,
-    auto_resume: bool = True,
-    night_mode: bool = True,
-    use_gradient_checkpointing: bool = USE_GRADIENT_CHECKPOINTING,
-    use_checkpoint: bool = USE_CHECKPOINT,
-    use_compile: bool = USE_COMPILE,
-    use_weight_tying: bool = USE_WEIGHT_TYING,
-    use_sliding_window: bool = USE_SLIDING_WINDOW,
-    window_size: int = SWA_WINDOW_SIZE,
-    mode: str = "modern",
-    num_kv_heads: Optional[int] = NUM_KV_HEADS,
-    use_moe: bool = False,
-    num_experts: int = 8,
-    top_k: int = 2,
-    log_stats_interval: int = 100,
-    seed: Optional[int] = None,
-    num_workers: int = 0,
-    use_mla: bool = False,
-    mla_latent_dim: int = MLA_LATENT_DIM,
-    mla_num_latent_heads: int = MLA_NUM_LATENT_HEADS,
+    train_file: str, test_file: Optional[str] = None, model_save_dir: str = MODEL_SAVE_DIR,
+    tokenizer_path: str = "tokenizer.json", context_length: int = DEFAULT_CONTEXT_LENGTH,
+    batch_size: int = DEFAULT_BATCH_SIZE, learning_rate: float = DEFAULT_LEARNING_RATE,
+    epochs: int = DEFAULT_EPOCHS, d_model: int = DEFAULT_D_MODEL, nhead: int = DEFAULT_NHEAD,
+    num_layers: int = DEFAULT_NUM_LAYERS, dim_feedforward: int = DEFAULT_DIM_FEEDFORWARD,
+    dropout: float = DEFAULT_DROPOUT, use_amp: bool = True,
+    checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY, accumulation_steps: int = DEFAULT_ACCUMULATION_STEPS,
+    device: Optional[torch.device] = None, max_grad_norm: float = DEFAULT_MAX_GRAD_NORM,
+    weight_decay: float = DEFAULT_WEIGHT_DECAY, resume_from: Optional[str] = None, auto_resume: bool = True,
+    night_mode: bool = True, use_gradient_checkpointing: bool = USE_GRADIENT_CHECKPOINTING,
+    use_checkpoint: bool = USE_CHECKPOINT, use_compile: bool = USE_COMPILE,
+    use_weight_tying: bool = USE_WEIGHT_TYING, use_sliding_window: bool = USE_SLIDING_WINDOW,
+    window_size: int = SWA_WINDOW_SIZE, mode: str = "modern", num_kv_heads: Optional[int] = NUM_KV_HEADS,
+    use_moe: bool = False, num_experts: int = 8, top_k: int = 2, log_stats_interval: int = 100,
+    seed: Optional[int] = None, num_workers: int = 0, use_mla: bool = False,
+    mla_latent_dim: int = MLA_LATENT_DIM, mla_num_latent_heads: int = MLA_NUM_LATENT_HEADS
 ) -> nn.Module:
     """Train a causal language model end-to-end with verified completed-epoch resume."""
     global TERMINATE_TRAINING, SAVE_CHECKPOINT_SIGNAL
@@ -445,8 +321,9 @@ def train_model(
     vocab_size = len(tok.token_to_id)
     logger.info(f"Tokenizer loaded, vocab size: {vocab_size}")
 
-    train_dataset, train_loader, test_dataset, test_loader = _create_pretrain_dataloaders(
-        train_file, test_file, tok, context_length, batch_size, num_workers, device
+    train_dataset, train_loader, test_dataset, test_loader = build_clm_dataloaders(
+        train_file, test_file, tokenizer=tok, context_length=context_length, batch_size=batch_size,
+        num_workers=num_workers, pin_memory=device.type != "cpu", log=logger
     )
 
     arch = ModelArchitectureConfig(
@@ -477,17 +354,14 @@ def train_model(
         stats["gpu_memory_usage"] = []
 
     fingerprint = _resume_fingerprint(
-        tokenizer_path,
-        (train_dataset, test_dataset),
-        (
-            context_length, batch_size, num_workers, accumulation_steps, learning_rate, max_grad_norm, weight_decay,
-            d_model, nhead, num_layers, dim_feedforward, dropout, device.type, amp_dtype,
-            use_checkpoint, use_gradient_checkpointing, use_compile, use_weight_tying, use_sliding_window,
-            window_size, mode, num_kv_heads, use_moe, num_experts, top_k,
-            LABEL_SMOOTHING, WARMUP_STEPS, TOTAL_TRAINING_STEPS, MIN_LR_RATIO,
-        )
+        tokenizer_path, (train_dataset, test_dataset), (
+        context_length, batch_size, num_workers, accumulation_steps, learning_rate, max_grad_norm, weight_decay,
+        d_model, nhead, num_layers, dim_feedforward, dropout, device.type, amp_dtype,
+        use_checkpoint, use_gradient_checkpointing, use_compile, use_weight_tying, use_sliding_window,
+        window_size, mode, num_kv_heads, use_moe, num_experts, top_k,
+        LABEL_SMOOTHING, WARMUP_STEPS, TOTAL_TRAINING_STEPS, MIN_LR_RATIO, )
         + (("modern-uncached-attention-v2",) if mode == "modern" else ())
-        + (("mla-v1", mla_latent_dim, mla_num_latent_heads) if use_mla else ()),
+        + (("mla-v1", mla_latent_dim, mla_num_latent_heads) if use_mla else ())
     )
     initial_epoch, best_loss = 0, float("inf")
     resume = resume_from or (find_latest_checkpoint(model_save_dir) if auto_resume else None)
@@ -519,29 +393,18 @@ def train_model(
             window_start = step - step % accumulation_steps
             window_size_steps = min(accumulation_steps, len(train_loader) - window_start)
             with autocast(device_type=device.type, dtype=amp_dtype) if amp_dtype else nullcontext():
-                outputs, _, aux_loss = model(input_ids, return_aux_loss=True)
-                ce_loss = criterion(outputs.view(-1, outputs.size(-1)), target_ids.view(-1))
-                loss = (ce_loss + aux_loss) / window_size_steps
+                step_loss, _ = compute_clm_loss(model, input_ids, target_ids, criterion, include_aux_loss=True)
+                loss = step_loss / window_size_steps
 
             if not torch.isfinite(loss):
                 raise FloatingPointError("Non-finite training loss")
             (scaler.scale(loss) if scaler is not None else loss).backward()
 
             if (step + 1) % accumulation_steps == 0 or (step + 1) == len(train_loader):
-                if max_grad_norm > 0:
-                    if scaler is not None:
-                        scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm, error_if_nonfinite=scaler is None)
-                performed_update = True
-                if scaler is not None:
-                    old_scale = scaler.get_scale()
-                    scaler.step(optimizer)
-                    scaler.update()
-                    performed_update = scaler.get_scale() >= old_scale
-                else:
-                    optimizer.step()
-                optimizer.zero_grad()
-                if performed_update:
+                if clip_and_step_optimizer(
+                    model, optimizer, scaler=scaler, max_grad_norm=max_grad_norm, set_to_none=False,
+                    error_if_nonfinite=(scaler is None)
+                ):
                     scheduler.step()
                     updates += 1
 

@@ -2,43 +2,39 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+import os
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import torch
     import torch.nn as nn
     from torch.utils.data import DataLoader, Dataset
-except Exception:
+except Exception:  # pragma: no cover
     torch = None
     nn = None
 
-try:
-    from src.logger import get_logger
-except ImportError:
-    import logging
-    logging.basicConfig(level=logging.INFO)
-    def get_logger(name):
-        return logging.getLogger(name)
-
-from src.config import MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS
 from src.data.records import read_training_samples
+from src.logger import get_logger
+from src.model import SimpleTransformer
+from src.training.runtime import (
+    attach_mla_metadata, load_classical_tokenizer, load_pretrained_checkpoint, top_p_sample_next_token
+)
 from .base_trainer import BaseTrainer, TrainingConfig
 
 logger = get_logger("LingmaoMoyun.SFT")
 
 
-def _instruction_prompt(template, instruction, input_text):
+def _instruction_prompt(template: str, instruction: str, input_text: str) -> str:
     return template.format(instruction=instruction, input=input_text or "N/A")
 
 
-def _response_prefix(prompt, response_template):
+def _response_prefix(prompt: str, response_template: str) -> str:
     return prompt + response_template
 
 
-def _special_id(tokenizer, modern, legacy):
+def _special_id(tokenizer: Any, modern: str, legacy: str) -> int:
     vocab = tokenizer.token_to_id
     if modern in vocab:
         return vocab[modern]
@@ -49,15 +45,14 @@ def _special_id(tokenizer, modern, legacy):
 
 @dataclass
 class SFTConfig(TrainingConfig):
+    """Configuration for experimental single-process CPU supervised fine-tuning."""
+
     accumulation_steps: int = 1
     response_loss_only: bool = True
     mask_prompt_tokens: bool = True
     max_prompt_length: int = 512
     max_response_length: int = 512
     truncate_response: bool = True
-    use_mla: bool = False
-    mla_latent_dim: int = MLA_LATENT_DIM
-    mla_num_latent_heads: int = MLA_NUM_LATENT_HEADS
     train_file: Optional[str] = None
     test_file: Optional[str] = None
     tokenizer_path: str = "tokenizer.json"
@@ -68,6 +63,8 @@ class SFTConfig(TrainingConfig):
 
 
 class InstructionResponseDataset(Dataset):
+    """Instruction-response dataset supporting OpenAI chat, Alpaca instruction, and prompt/completion rows."""
+
     def __init__(
         self,
         data_path: str,
@@ -93,46 +90,34 @@ class InstructionResponseDataset(Dataset):
         self.prompt_template = prompt_template
         self.ignore_token_id = ignore_token_id
 
-        self.samples = self._load_data(data_path)
+        self.samples = read_training_samples(data_path, self._parse_item, logger.warning)
         if not self.samples:
             raise ValueError("SFT dataset has no supported prompt/response samples")
         logger.info(f"Loaded {len(self.samples)} instruction-response samples")
 
-    def _load_data(self, data_path: str) -> List[Dict[str, Any]]:
-        return read_training_samples(data_path, self._parse_item, logger.warning)
-
     def _parse_item(self, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if "messages" in item:
             return self._parse_chat_format(item)
-        elif "instruction" in item and "output" in item:
-            return self._parse_instruction_format(item)
-        elif "prompt" in item and "completion" in item:
-            return self._parse_completion_format(item)
-        else:
-            logger.warning(f"Unknown data format: {list(item.keys())}")
-            return None
+        if "instruction" in item and "output" in item:
+            prompt = _instruction_prompt(self.prompt_template, item.get("instruction", ""), item.get("input", ""))
+            return {"prompt": prompt, "response": item.get("output", ""), "prompt_ids": None, "response_ids": None}
+        if "prompt" in item and "completion" in item:
+            return {"prompt": item.get("prompt", ""), "response": item.get("completion", ""), "prompt_ids": None, "response_ids": None}
+        logger.warning(f"Unknown data format: {list(item.keys())}")
+        return None
 
-    def _parse_instruction_format(self, item: Dict[str, Any]) -> Dict[str, Any]:
-        instruction = item.get("instruction", "")
-        input_text = item.get("input", "")
-        output = item.get("output", "")
-        prompt = _instruction_prompt(self.prompt_template, instruction, input_text)
-        return {"prompt": prompt, "response": output, "prompt_ids": None, "response_ids": None}
-
-    def _parse_completion_format(self, item: Dict[str, Any]) -> Dict[str, Any]:
-        return {"prompt": item.get("prompt", ""), "response": item.get("completion", ""),
-                "prompt_ids": None, "response_ids": None}
-
-    def _parse_chat_format(self, item: Dict[str, Any]) -> Dict[str, Any]:
+    @staticmethod
+    def _parse_chat_format(item: Dict[str, Any]) -> Dict[str, Any]:
         messages = item["messages"]
         if not messages or messages[-1].get("role") != "assistant":
             raise ValueError("SFT chat must end with the assistant response being supervised")
-        if any(msg.get("role") not in {"system", "user", "assistant"} or not isinstance(msg.get("content"), str)
-               for msg in messages):
+        if any(
+            msg.get("role") not in {"system", "user", "assistant"} or not isinstance(msg.get("content"), str)
+            for msg in messages
+        ):
             raise ValueError("SFT chat only supports textual system, user and assistant messages")
         prompt = "".join(f"### {msg['role']}: {msg['content']}\n\n" for msg in messages[:-1])
-        return {"prompt": prompt, "response": messages[-1]["content"],
-                "prompt_ids": None, "response_ids": None}
+        return {"prompt": prompt, "response": messages[-1]["content"], "prompt_ids": None, "response_ids": None}
 
     def _tokenize_sample(self, sample: Dict[str, Any]) -> Dict[str, Any]:
         if sample["prompt_ids"] is not None:
@@ -156,10 +141,8 @@ class InstructionResponseDataset(Dataset):
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         sample = self._tokenize_sample(self.samples[idx])
         prompt_ids, response_ids = sample["prompt_ids"], sample["response_ids"]
-
         input_ids = prompt_ids + response_ids
         labels = [self.ignore_token_id] * len(prompt_ids) + response_ids
-
         return {
             "input_ids": torch.tensor(input_ids, dtype=torch.long),
             "labels": torch.tensor(labels, dtype=torch.long),
@@ -169,29 +152,25 @@ class InstructionResponseDataset(Dataset):
 
 
 def _collate_sft(samples, *, pad_id: int, ignore_id: int):
-    items = {}
-    for key, value in (("input_ids", pad_id), ("labels", ignore_id), ("attention_mask", 0)):
-        items[key] = torch.nn.utils.rnn.pad_sequence(
-            [sample[key] for sample in samples], batch_first=True, padding_value=value,
+    return {
+        key: torch.nn.utils.rnn.pad_sequence(
+            [sample[key] for sample in samples], batch_first=True, padding_value=value
         )
-    return items
+        for key, value in (("input_ids", pad_id), ("labels", ignore_id), ("attention_mask", 0))
+    }
 
 
 class SFTTrainer(BaseTrainer):
+    """Single-process CPU supervised fine-tuning trainer with explicit pretrained-checkpoint reload."""
 
     def __init__(
-        self,
-        config: Optional[SFTConfig] = None,
-        model: Optional[nn.Module] = None,
-        train_loader: Optional[DataLoader] = None,
-        eval_loader: Optional[DataLoader] = None,
-        accelerator: Optional[Any] = None,
-        tokenizer: Optional[Any] = None,
-        device: Optional[torch.device] = None,
+        self, config: Optional[SFTConfig] = None, model: Optional[nn.Module] = None,
+        train_loader: Optional[DataLoader] = None, eval_loader: Optional[DataLoader] = None,
+        accelerator: Optional[Any] = None, tokenizer: Optional[Any] = None,
+        device: Optional[torch.device] = None
     ):
         if config is None:
             config = SFTConfig()
-
         if accelerator is not None or device not in (None, torch.device("cpu")):
             raise NotImplementedError("Experimental SFT supports only single-process CPU")
         if config.accumulation_steps != 1:
@@ -203,56 +182,43 @@ class SFTTrainer(BaseTrainer):
         if model is not None:
             self._prepare_model(model)
         super().__init__(
-            config=config, model=model, train_loader=train_loader, eval_loader=eval_loader,
-            device=torch.device("cpu"), use_accelerate=False,
+            config=config, model=model, train_loader=train_loader, eval_loader=eval_loader, device=torch.device("cpu"),
+            use_accelerate=False
         )
-
         self.tokenizer = tokenizer
         self.ignore_token_id = config.ignore_token_id
 
     @staticmethod
     def _prepare_model(model: nn.Module) -> nn.Module:
-        from src.model import SimpleTransformer
-
         if not isinstance(model, SimpleTransformer) or model.mode != "modern":
             raise ValueError("Experimental SFT requires a modern SimpleTransformer")
         for block in model.transformer_blocks:
             if block.attention.use_sliding_window:
                 raise ValueError("Sliding-window attention is not validated for SFT")
-            # Set during construction/loading, not as a side effect of computing a loss.
             if hasattr(block.attention, "use_flash_attention"):
                 block.attention.use_flash_attention = False
         return model
 
-    def build_model(self) -> nn.Module:
-        from src.model import SimpleTransformer
+    def _ensure_tokenizer(self, *, strict_exists: bool = False) -> Any:
+        if self.tokenizer is not None:
+            return self.tokenizer
+        if strict_exists and not os.path.exists(self.config.tokenizer_path):
+            raise RuntimeError("Tokenizer required for SFT")
+        try:
+            self.tokenizer = load_classical_tokenizer(self.config.tokenizer_path)
+        except Exception as exc:
+            if strict_exists:
+                logger.warning(f"Failed to load tokenizer: {exc}")
+                raise RuntimeError("Tokenizer required for SFT") from exc
+            raise
+        return self.tokenizer
 
+    def build_model(self) -> nn.Module:
         if self.model is not None:
             return self.model
-
-        cfg = self.config
-        if self.tokenizer is None:
-            from tokenizer import ClassicalTokenizer
-
-            self.tokenizer = ClassicalTokenizer()
-            self.tokenizer.load(cfg.tokenizer_path)
-
-        model = SimpleTransformer(
-            vocab_size=len(self.tokenizer.token_to_id),
-            d_model=cfg.d_model,
-            nhead=cfg.nhead,
-            num_layers=cfg.num_layers,
-            dim_feedforward=cfg.dim_feedforward,
-            dropout=cfg.dropout,
-            max_len=cfg.max_len,
-            mode=cfg.mode,
-            use_weight_tying=cfg.use_weight_tying,
-            use_sliding_window=False,
-            use_mla=cfg.use_mla,
-            mla_latent_dim=cfg.mla_latent_dim,
-            mla_num_latent_heads=cfg.mla_num_latent_heads,
-        )
-
+        tok = self._ensure_tokenizer()
+        arch = self.config.architecture_config(vocab_size=len(tok.token_to_id), use_sliding_window=False)
+        model = SimpleTransformer.from_config(arch)
         logger.info(f"SFT model built with {sum(p.numel() for p in model.parameters()):,} parameters")
         return self._prepare_model(model)
 
@@ -262,15 +228,12 @@ class SFTTrainer(BaseTrainer):
         return super().fit()
 
     def compute_loss(
-        self,
-        batch: Dict[str, torch.Tensor],
-        **kwargs
+        self, batch: Dict[str, torch.Tensor], **kwargs
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         input_ids = batch["input_ids"]
         labels = batch["labels"]
         mask = batch["attention_mask"][:, None, None, :] == 0
-        additive = torch.zeros(mask.shape, device=input_ids.device, dtype=torch.float32)
-        additive = additive.masked_fill(mask, float("-inf"))
+        additive = torch.zeros(mask.shape, device=input_ids.device, dtype=torch.float32).masked_fill(mask, float("-inf"))
         outputs = self.model(input_ids, attention_mask=additive)
         outputs, labels = outputs[:, :-1], labels[:, 1:]
 
@@ -279,158 +242,94 @@ class SFTTrainer(BaseTrainer):
 
         logits_flat = outputs.reshape(-1, outputs.size(-1))
         labels_flat = labels.reshape(-1)
-        if not (labels_flat != self.ignore_token_id).any():
+        valid_mask = labels_flat != self.ignore_token_id
+        if not valid_mask.any():
             raise ValueError("SFT batch has no supervised next tokens")
 
         loss = self.criterion(logits_flat, labels_flat)
-
         with torch.no_grad():
-            valid_mask = labels_flat != self.ignore_token_id
-            if valid_mask.any():
-                preds = logits_flat.argmax(dim=-1)
-                accuracy = (preds[valid_mask] == labels_flat[valid_mask]).float().mean().item()
-                num_tokens = valid_mask.sum().item()
-            else:
-                accuracy = 0.0
-                num_tokens = 0
-
+            preds = logits_flat.argmax(dim=-1)
+            accuracy = (preds[valid_mask] == labels_flat[valid_mask]).float().mean().item()
+            num_tokens = valid_mask.sum().item()
         return loss, {"loss": loss.item(), "accuracy": accuracy, "num_tokens": num_tokens}
 
     def _get_extra_checkpoint_state(self) -> Dict[str, Any]:
-        state = {"trainer_type": "sft", "ignore_token_id": self.ignore_token_id}
-        if self.model.mla_config is not None:
-            state["mla_config"] = self.model.mla_config
-        return state
+        return attach_mla_metadata(
+            {"trainer_type": "sft", "ignore_token_id": self.ignore_token_id}, self.model
+        )
 
-    def create_dataloaders(
-        self,
-        train_file: str,
-        test_file: Optional[str] = None,
-        batch_size: Optional[int] = None,
-        num_workers: int = 0,
-    ) -> Tuple[DataLoader, Optional[DataLoader]]:
-        if batch_size is None:
-            batch_size = self.config.batch_size
-
-        if self.tokenizer is None:
-            if os.path.exists(self.config.tokenizer_path):
-                try:
-                    from tokenizer import ClassicalTokenizer
-                    self.tokenizer = ClassicalTokenizer()
-                    self.tokenizer.load(self.config.tokenizer_path)
-                except Exception as e:
-                    logger.warning(f"Failed to load tokenizer: {e}")
-                    raise RuntimeError("Tokenizer required for SFT")
-            else:
-                raise RuntimeError("Tokenizer required for SFT")
-
-        train_dataset = InstructionResponseDataset(
-            data_path=train_file,
-            tokenizer=self.tokenizer,
-            max_length=self.config.context_length,
+    def _make_loader(self, data_path: str, *, batch_size: int, num_workers: int, shuffle: bool) -> Tuple[InstructionResponseDataset, DataLoader]:
+        ds = InstructionResponseDataset(
+            data_path=data_path, tokenizer=self.tokenizer, max_length=self.config.context_length,
             max_prompt_length=self.config.max_prompt_length,
             max_response_length=self.config.max_response_length,
             truncate_response=self.config.truncate_response,
-            response_template=self.config.response_template,
-            prompt_template=self.config.prompt_template,
-            ignore_token_id=self.config.ignore_token_id,
+            response_template=self.config.response_template, prompt_template=self.config.prompt_template,
+            ignore_token_id=self.config.ignore_token_id
         )
-
-        train_loader = DataLoader(
-            train_dataset,
-            batch_size=batch_size,
-            shuffle=True,
-            num_workers=num_workers,
-            pin_memory=False,
-            collate_fn=partial(_collate_sft, pad_id=train_dataset.pad_id, ignore_id=self.ignore_token_id),
+        loader = DataLoader(
+            ds, batch_size=batch_size, shuffle=shuffle, num_workers=num_workers, pin_memory=False,
+            collate_fn=partial(_collate_sft, pad_id=ds.pad_id, ignore_id=self.ignore_token_id)
         )
+        return ds, loader
 
+    def create_dataloaders(
+        self, train_file: str, test_file: Optional[str] = None, batch_size: Optional[int] = None,
+        num_workers: int = 0
+    ) -> Tuple[DataLoader, Optional[DataLoader]]:
+        effective_bs = self.config.batch_size if batch_size is None else batch_size
+        self._ensure_tokenizer(strict_exists=True)
+
+        train_ds, train_loader = self._make_loader(
+            train_file, batch_size=effective_bs, num_workers=num_workers, shuffle=True
+        )
         eval_loader = None
         if test_file:
-            eval_dataset = InstructionResponseDataset(
-                data_path=test_file,
-                tokenizer=self.tokenizer,
-                max_length=self.config.context_length,
-                max_prompt_length=self.config.max_prompt_length,
-                max_response_length=self.config.max_response_length,
-                truncate_response=self.config.truncate_response,
-                response_template=self.config.response_template,
-                prompt_template=self.config.prompt_template,
-                ignore_token_id=self.config.ignore_token_id,
+            eval_ds, eval_loader = self._make_loader(
+                test_file, batch_size=effective_bs, num_workers=num_workers, shuffle=False
             )
-            eval_loader = DataLoader(
-                eval_dataset,
-                batch_size=batch_size,
-                shuffle=False,
-                num_workers=num_workers,
-                pin_memory=False,
-                collate_fn=partial(_collate_sft, pad_id=eval_dataset.pad_id, ignore_id=self.ignore_token_id),
-            )
-            logger.info(f"Eval dataloader: {len(eval_dataset)} samples")
-
-        logger.info(f"Train dataloader: {len(train_dataset)} samples")
+            logger.info(f"Eval dataloader: {len(eval_ds)} samples")
+        logger.info(f"Train dataloader: {len(train_ds)} samples")
         return train_loader, eval_loader
 
     @classmethod
     def from_pretrained(
-        cls,
-        pretrained_path: str,
-        config: Optional[SFTConfig] = None,
-        accelerator: Optional[Any] = None,
+        cls, pretrained_path: str, config: Optional[SFTConfig] = None, accelerator: Optional[Any] = None
     ) -> "SFTTrainer":
         if config is None:
             config = SFTConfig()
-
-        checkpoint = torch.load(pretrained_path, map_location="cpu", weights_only=True)
-        mla = checkpoint.get("mla_config") if "model_state_dict" in checkpoint else None
-        if mla is not None:
-            if not (isinstance(mla, dict) and set(mla) == {
-                "use_mla", "mla_latent_dim", "mla_num_latent_heads"
-            } and mla["use_mla"] is True and all(
-                type(mla[key]) is int and mla[key] > 0
-                for key in ("mla_latent_dim", "mla_num_latent_heads")
-            )):
-                raise ValueError("Invalid checkpoint MLA configuration")
-            if config.use_mla and (config.mla_latent_dim, config.mla_num_latent_heads) != (
-                mla["mla_latent_dim"], mla["mla_num_latent_heads"]
-            ):
-                raise ValueError("Checkpoint MLA configuration does not match supplied configuration")
-            config = replace(config, **mla)
+        state_dict, mla_cfg, _ = load_pretrained_checkpoint(
+            pretrained_path, current_use_mla=config.use_mla, current_latent_dim=config.mla_latent_dim,
+            current_num_latent_heads=config.mla_num_latent_heads, map_location="cpu"
+        )
+        if mla_cfg is not None:
+            config = replace(config, **mla_cfg)
 
         trainer = cls(config=config, accelerator=accelerator)
         model = trainer.build_model()
-        if "model_state_dict" in checkpoint:
-            model.load_state_dict(checkpoint["model_state_dict"])
-        else:
-            model.load_state_dict(checkpoint)
-
+        model.load_state_dict(state_dict)
         trainer.model = model
         logger.info(f"Loaded pretrained model from {pretrained_path}")
         return trainer
 
     def generate_response(
-        self,
-        instruction: str,
-        input_text: Optional[str] = None,
-        max_new_tokens: int = 256,
-        temperature: float = 0.7,
-        top_p: float = 0.9,
+        self, instruction: str, input_text: Optional[str] = None, max_new_tokens: int = 256,
+        temperature: float = 0.7, top_p: float = 0.9
     ) -> str:
         if self.model is None or self.tokenizer is None:
             raise RuntimeError("Model and tokenizer must be initialized")
-
         if max_new_tokens < 0 or temperature <= 0 or not 0 < top_p <= 1:
             raise ValueError("Invalid generation token budget, temperature, or top_p")
         if max_new_tokens == 0:
             return ""
+
         context = min(self.config.context_length, self.model.max_len)
         prompt = _response_prefix(
-            _instruction_prompt(self.config.prompt_template, instruction, input_text),
-            self.config.response_template,
+            _instruction_prompt(self.config.prompt_template, instruction, input_text), self.config.response_template
         )
-        input_ids = self.tokenizer.encode(prompt)[-min(self.config.max_prompt_length, context):]
+        input_ids = self.tokenizer.encode(prompt)[-min(self.config.max_prompt_length, context) :]
         eos_id = _special_id(self.tokenizer, "<eos>", "[SEP]")
-        generated = []
+        generated: List[int] = []
 
         was_training = self.model.training
         self.model.eval()
@@ -439,77 +338,42 @@ class SFTTrainer(BaseTrainer):
                 for _ in range(max_new_tokens):
                     token_ids = (input_ids + generated)[-context:]
                     batch = torch.tensor([token_ids], dtype=torch.long, device=self.device)
-                    logits = self.model(batch)[0, -1] / temperature
-                    probs = torch.softmax(logits, dim=-1)
-                    if top_p < 1.0:
-                        sorted_probs, sorted_indices = torch.sort(probs, descending=True)
-                        cut = sorted_probs.cumsum(-1) - sorted_probs >= top_p
-                        probs[sorted_indices[cut]] = 0
-                    token = torch.multinomial(probs, num_samples=1).item()
+                    token = top_p_sample_next_token(
+                        self.model(batch)[0, -1], temperature=temperature, top_p=top_p
+                    )
                     if token == eos_id:
                         break
                     generated.append(token)
         finally:
             self.model.train(was_training)
-
         return self.tokenizer.decode(generated)
 
 
 def create_sft_trainer(
-    train_file: str,
-    pretrained_path: Optional[str] = None,
-    test_file: Optional[str] = None,
-    model_save_dir: str = "model_weights/sft",
-    tokenizer_path: str = "tokenizer.json",
-    context_length: int = 1024,
-    batch_size: int = 4,
-    learning_rate: float = 1e-5,
-    epochs: int = 3,
-    accumulation_steps: int = 1,
-    max_grad_norm: float = 1.0,
-    weight_decay: float = 0.01,
-    checkpoint_every: int = 1,
-    response_loss_only: bool = True,
-    accelerator: Optional[Any] = None,
-    **kwargs
+    train_file: str, pretrained_path: Optional[str] = None, test_file: Optional[str] = None,
+    model_save_dir: str = "model_weights/sft", tokenizer_path: str = "tokenizer.json",
+    context_length: int = 1024, batch_size: int = 4, learning_rate: float = 1e-5, epochs: int = 3,
+    accumulation_steps: int = 1, max_grad_norm: float = 1.0, weight_decay: float = 0.01,
+    checkpoint_every: int = 1, response_loss_only: bool = True, accelerator: Optional[Any] = None,
+    num_workers: int = 0, **kwargs
 ) -> SFTTrainer:
     config = SFTConfig(
-        train_file=train_file,
-        test_file=test_file,
-        model_save_dir=model_save_dir,
-        tokenizer_path=tokenizer_path,
-        context_length=context_length,
-        batch_size=batch_size,
-        learning_rate=learning_rate,
-        epochs=epochs,
-        accumulation_steps=accumulation_steps,
-        max_grad_norm=max_grad_norm,
-        weight_decay=weight_decay,
-        checkpoint_every=checkpoint_every,
-        response_loss_only=response_loss_only,
+        train_file=train_file, test_file=test_file, model_save_dir=model_save_dir, tokenizer_path=tokenizer_path,
+        context_length=context_length, batch_size=batch_size, learning_rate=learning_rate, epochs=epochs,
+        accumulation_steps=accumulation_steps, max_grad_norm=max_grad_norm, weight_decay=weight_decay,
+        checkpoint_every=checkpoint_every, response_loss_only=response_loss_only
     )
-
     for key, value in kwargs.items():
         if hasattr(config, key):
             setattr(config, key, value)
 
-    trainer = SFTTrainer(config=config, accelerator=accelerator)
-
     if pretrained_path:
-        trainer.model = trainer.build_model()
-        checkpoint = torch.load(pretrained_path, map_location="cpu", weights_only=True)
-        if "model_state_dict" in checkpoint:
-            trainer.model.load_state_dict(checkpoint["model_state_dict"])
-        else:
-            trainer.model.load_state_dict(checkpoint)
-        logger.info(f"Loaded pretrained weights from {pretrained_path}")
+        trainer = SFTTrainer.from_pretrained(pretrained_path, config=config, accelerator=accelerator)
+    else:
+        trainer = SFTTrainer(config=config, accelerator=accelerator)
 
     if train_file:
-        train_loader, eval_loader = trainer.create_dataloaders(
-            train_file=train_file,
-            test_file=test_file,
+        trainer.train_loader, trainer.eval_loader = trainer.create_dataloaders(
+            train_file=train_file, test_file=test_file, num_workers=num_workers
         )
-        trainer.train_loader = train_loader
-        trainer.eval_loader = eval_loader
-
     return trainer

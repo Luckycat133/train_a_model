@@ -1,60 +1,123 @@
 """Lingmao Moyun 数据下载器模块。
 
-提供从各种来源下载和处理数据的统一接口。
-支持维基百科、诗词库等中文语料资源的批量下载和解析。
-
-示例：
-    >>> from src.data.downloaders import WikiDownloader, PoetryDownloader
-    >>>
-    >>> # 下载维基百科数据
-    >>> wiki = WikiDownloader(language='zh', max_pages=1000)
-    >>> wiki.download(output_dir='data/wiki')
-    >>>
-    >>> # 下载诗词数据
-    >>> poetry = PoetryDownloader()
-    >>> poetry.download(output_dir='data/poetry')
+提供统一的多源语料拉取接口（MediaWiki、古典诗词与自定义分页源），
+共享 HTTP 重试、校验和核验、输出路径防穿越守卫、断点续传下载与安全归档解包原语。
 """
 
-import json
-import re
-import time
-import hashlib
-from abc import ABC, abstractmethod
-from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Callable
-from urllib.request import urlopen, Request
-from urllib.error import URLError, HTTPError
-import urllib.parse
+from __future__ import annotations
 
+from abc import ABC, abstractmethod
+import base64
+import json
+import os
+from pathlib import Path
+import tarfile
+import time
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
+from urllib.error import HTTPError, URLError
+import urllib.parse
+from urllib.request import Request, urlopen
+import zipfile
+
+from src.data.records import sha256_file
 from src.logger import get_logger
 
 logger = get_logger("LingmaoMoyun.Downloader")
 
+_DEFAULT_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; LingmaoMoyunBot/1.0)",
+    "Accept": "application/json, text/plain, */*",
+}
+
+
+def safe_target_path(base_dir: Union[str, Path], relative_name: Union[str, Path]) -> Path:
+    """Resolve ``relative_name`` inside ``base_dir``, rejecting traversal, absolute paths, and symlink escapes."""
+    raw = str(relative_name)
+    if not raw or "\x00" in raw:
+        raise ValueError("Target filename must be a non-empty relative path")
+    rel = Path(raw)
+    if rel.is_absolute() or ".." in rel.parts or any(sep in part for part in rel.parts for sep in ("/", "\\")):
+        raise ValueError(f"Target path escapes output directory: {relative_name}")
+    root = Path(base_dir).resolve()
+    candidate = root / rel
+    resolved = candidate.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise ValueError(f"Target path escapes output directory: {relative_name}")
+    return candidate
+
+
+def verify_checksum(file_path: Union[str, Path], expected_hash: str, algorithm: str = "sha256") -> bool:
+    """Verify ``file_path`` matches ``expected_hash`` using streaming ``hashlib.file_digest``."""
+    target = Path(file_path)
+    if not target.is_file():
+        return False
+    return sha256_file(target, algorithm=algorithm).lower() == expected_hash.strip().lower()
+
+
+def extract_archive(archive_path: Union[str, Path], extract_dir: Union[str, Path]) -> List[Path]:
+    """Unpack ``.zip`` or ``.tar*`` archives into ``extract_dir`` while blocking ZipSlip/TarSlip traversal."""
+    src = Path(archive_path)
+    dest_root = Path(extract_dir)
+    dest_root.mkdir(parents=True, exist_ok=True)
+    resolved_root = dest_root.resolve()
+    extracted: List[Path] = []
+
+    if zipfile.is_zipfile(src):
+        with zipfile.ZipFile(src, "r") as zf:
+            targets: List[Tuple[zipfile.ZipInfo, Path]] = []
+            for info in zf.infolist():
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == 0o120000:
+                    raise ValueError(f"Archive symlink entry rejected: {info.filename}")
+                target = safe_target_path(resolved_root, info.filename)
+                targets.append((info, target))
+            for info, target in targets:
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src_f, open(target, "wb") as dst_f:
+                        while chunk := src_f.read(65536):
+                            dst_f.write(chunk)
+                    extracted.append(target)
+        return extracted
+
+    if tarfile.is_tarfile(src):
+        with tarfile.open(src, "r:*") as tf:
+            tar_targets: List[Tuple[tarfile.TarInfo, Path]] = []
+            for member in tf.getmembers():
+                if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo():
+                    raise ValueError(f"Unsafe tar member rejected: {member.name}")
+                target = safe_target_path(resolved_root, member.name)
+                tar_targets.append((member, target))
+            for member, target in tar_targets:
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif member.isfile():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    reader = tf.extractfile(member)
+                    if reader is not None:
+                        with reader, open(target, "wb") as dst_f:
+                            while chunk := reader.read(65536):
+                                dst_f.write(chunk)
+                        extracted.append(target)
+        return extracted
+
+    raise ValueError(f"Unsupported archive format: {src}")
+
 
 class BaseDownloader(ABC):
-    """数据下载器抽象基类。
-
-    定义所有下载器必须实现的标准接口，支持批量下载、
-    断点续传、进度追踪和错误处理。
-
-    Args:
-        output_dir: 下载文件保存目录。
-        batch_size: 每批下载的数据量。
-        max_retries: 最大重试次数。
-        timeout: 请求超时时间（秒）。
-    """
+    """数据下载器抽象基类，统一流式落盘、重试请求、断点续传与校验和核验。"""
 
     def __init__(
-        self,
-        output_dir: str = "./collection",
-        batch_size: int = 100,
-        max_retries: int = 3,
-        timeout: int = 30,
+        self, output_dir: str = "./collection", batch_size: int = 100, max_retries: int = 3, timeout: int = 30,
+        backoff_base: float = 1.0
     ):
         self.output_dir = Path(output_dir)
         self.batch_size = batch_size
         self.max_retries = max_retries
         self.timeout = timeout
+        self.backoff_base = backoff_base
         self._stats = {
             "total_downloaded": 0,
             "total_failed": 0,
@@ -63,134 +126,143 @@ class BaseDownloader(ABC):
 
     @abstractmethod
     def fetch_data(self, **kwargs) -> Iterator[Dict[str, Any]]:
-        """获取数据源的迭代器。
-
-        Yields:
-            单条数据记录（字典格式）。
-        """
-        pass
+        """获取数据源的原始记录迭代器。"""
 
     @abstractmethod
     def parse_item(self, raw_item: Any) -> Optional[Dict[str, Any]]:
-        """解析单条原始数据为标准格式。
-
-        Args:
-            raw_item: 原始数据项。
-
-        Returns:
-            解析后的数据字典，解析失败返回None。
-        """
-        pass
+        """将单条原始记录解析为标准字典，无效记录返回 ``None``。"""
 
     def download(
-        self,
-        output_dir: Optional[str] = None,
-        filename: str = "data.jsonl",
-        progress_callback: Optional[Callable[[int, int], None]] = None,
-        **fetch_options: Any,
+        self, output_dir: Optional[str] = None, filename: str = "data.jsonl",
+        progress_callback: Optional[Callable[[int, int], None]] = None, **fetch_options: Any
     ) -> Dict[str, int]:
-        """下载并保存数据。
-
-        Args:
-            output_dir: 输出目录，默认使用初始化时指定的目录。
-            filename: 输出文件名。
-            progress_callback: 进度回调函数，接收(current, total)参数。
-            **fetch_options: 传给 fetch_data 的来源筛选条件与数量上限。
-
-        Returns:
-            包含下载统计信息的字典。
-        """
         output_path = Path(output_dir or self.output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
+        file_path = safe_target_path(output_path, filename)
+        file_path.parent.mkdir(parents=True, exist_ok=True)
 
-        file_path = output_path / filename
         total = 0
         downloaded = 0
-
         logger.info(f"开始下载数据到: {file_path}")
 
-        with open(file_path, "w", encoding="utf-8") as f:
+        with open(file_path, "w", encoding="utf-8") as handle:
             for item in self.fetch_data(**fetch_options):
                 total += 1
                 parsed = self.parse_item(item)
-
                 if parsed is not None:
-                    f.write(json.dumps(parsed, ensure_ascii=False) + "\n")
+                    line = json.dumps(parsed, ensure_ascii=False) + "\n"
+                    handle.write(line)
                     downloaded += 1
                     self._stats["total_downloaded"] += 1
-
+                    self._stats["total_size_bytes"] += len(line.encode("utf-8"))
                     if progress_callback and total % 100 == 0:
                         progress_callback(downloaded, total)
                 else:
                     self._stats["total_failed"] += 1
-
                 if total % 1000 == 0:
                     logger.info(f"已处理 {total} 条数据，成功 {downloaded} 条")
 
         logger.info(f"下载完成：共处理 {total} 条，成功 {downloaded} 条，失败 {total - downloaded} 条")
         return self._stats
 
-    def get_stats(self) -> Dict[str, int]:
-        """获取下载统计信息。
+    def download_file(
+        self, url: str, filename: str, *, output_dir: Optional[str] = None, expected_hash: Optional[str] = None,
+        hash_algorithm: str = "sha256", resume: bool = True, unpack: bool = False,
+        headers: Optional[Dict[str, str]] = None
+    ) -> Path:
+        """Download a binary/archive resource with optional HTTP Range resume, checksum guard, and safe unpack."""
+        out_root = Path(output_dir or self.output_dir)
+        out_root.mkdir(parents=True, exist_ok=True)
+        target = safe_target_path(out_root, filename)
+        target.parent.mkdir(parents=True, exist_ok=True)
 
-        Returns:
-            统计信息字典。
-        """
+        if target.is_file():
+            if expected_hash is None or verify_checksum(target, expected_hash, hash_algorithm):
+                if unpack:
+                    extract_archive(target, target.parent)
+                return target
+            target.unlink()
+
+        part_path = target.with_name(f"{target.name}.part")
+        if not resume and part_path.exists():
+            part_path.unlink()
+
+        completed = False
+        for attempt in range(self.max_retries):
+            offset = part_path.stat().st_size if (resume and part_path.is_file()) else 0
+            req_headers = {**_DEFAULT_HEADERS, **(headers or {})}
+            if offset > 0:
+                req_headers["Range"] = f"bytes={offset}-"
+            try:
+                with urlopen(Request(url, headers=req_headers), timeout=self.timeout) as resp:
+                    status = getattr(resp, "status", None) or resp.getcode() or 200
+                    mode = "ab" if (offset > 0 and status == 206) else "wb"
+                    with open(part_path, mode) as out_f:
+                        while chunk := resp.read(65536):
+                            out_f.write(chunk)
+                        out_f.flush()
+                        os.fsync(out_f.fileno())
+                completed = True
+                break
+            except (URLError, HTTPError) as exc:
+                logger.warning(f"文件下载失败（第{attempt + 1}次尝试）: {url}, 错误: {exc}")
+                if attempt < self.max_retries - 1 and self.backoff_base > 0:
+                    time.sleep(self.backoff_base * (attempt + 1))
+
+        if not completed:
+            self._stats["total_failed"] += 1
+            raise RuntimeError(f"Failed to download {url} after {self.max_retries} attempts")
+
+        if expected_hash is not None and not verify_checksum(part_path, expected_hash, hash_algorithm):
+            part_path.unlink(missing_ok=True)
+            self._stats["total_failed"] += 1
+            raise ValueError(f"Checksum verification failed for {filename}")
+
+        os.replace(part_path, target)
+        size = target.stat().st_size
+        self._stats["total_downloaded"] += 1
+        self._stats["total_size_bytes"] += size
+        if unpack:
+            extract_archive(target, target.parent)
+        return target
+
+    def get_stats(self) -> Dict[str, int]:
         return self._stats.copy()
 
     def _make_request(
-        self,
-        url: str,
-        headers: Optional[Dict[str, str]] = None,
-        params: Optional[Dict[str, Any]] = None,
+        self, url: str, headers: Optional[Dict[str, str]] = None, params: Optional[Dict[str, Any]] = None
     ) -> Optional[bytes]:
-        """发送HTTP请求，支持重试机制。
-
-        Args:
-            url: 请求URL。
-            headers: 请求头。
-            params: URL参数。
-
-        Returns:
-            响应内容（字节），失败返回None。
-        """
         if params:
             url = f"{url}?{urllib.parse.urlencode(params)}"
-
-        default_headers = {
-            "User-Agent": "Mozilla/5.0 (compatible; LingmaoMoyunBot/1.0)",
-            "Accept": "application/json, text/plain, */*",
-        }
-        if headers:
-            default_headers.update(headers)
+        merged_headers = {**_DEFAULT_HEADERS, **(headers or {})}
 
         for attempt in range(self.max_retries):
             try:
-                req = Request(url, headers=default_headers)
-                with urlopen(req, timeout=self.timeout) as response:
+                with urlopen(Request(url, headers=merged_headers), timeout=self.timeout) as response:
                     return response.read()
-            except (URLError, HTTPError) as e:
-                logger.warning(f"请求失败（第{attempt + 1}次尝试）: {url}, 错误: {e}")
-                if attempt < self.max_retries - 1:
-                    time.sleep(1 * (attempt + 1))
+            except (URLError, HTTPError) as exc:
+                logger.warning(f"请求失败（第{attempt + 1}次尝试）: {url}, 错误: {exc}")
+                if attempt < self.max_retries - 1 and self.backoff_base > 0:
+                    time.sleep(self.backoff_base * (attempt + 1))
 
         self._stats["total_failed"] += 1
         return None
 
+    def _request_json(
+        self, url: str, *, headers: Optional[Dict[str, str]] = None, params: Optional[Dict[str, Any]] = None
+    ) -> Optional[Any]:
+        payload = self._make_request(url, headers=headers, params=params)
+        if payload is None:
+            return None
+        try:
+            return json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            logger.error(f"JSON 响应解析失败 ({url}): {exc}")
+            return None
+
 
 class WikiDownloader(BaseDownloader):
-    """维基百科数据下载器。
-
-    从MediaWiki API下载中文或英文维基百科内容。
-    支持按类别、搜索或随机页面下载。
-
-    示例：
-        >>> downloader = WikiDownloader(language='zh')
-        >>> downloader.download_by_category('人工智能', max_pages=500)
-        >>>
-        >>> downloader = WikiDownloader(language='en')
-        >>> downloader.download_random(max_pages=1000)
-    """
+    """MediaWiki 维基百科/维基文库下载器（支持类别、搜索与随机分页抓取）。"""
 
     API_BASE = {
         "zh": "https://zh.wikipedia.org/w/api.php",
@@ -198,203 +270,70 @@ class WikiDownloader(BaseDownloader):
         "wikisource": "https://zh.wikisource.org/w/api.php",
     }
 
-    def __init__(
-        self,
-        language: str = "zh",
-        output_dir: str = "./collection/wiki",
-        **kwargs,
-    ):
+    def __init__(self, language: str = "zh", output_dir: str = "./collection/wiki", **kwargs):
         super().__init__(output_dir=output_dir, **kwargs)
         self.language = language
         self.api_base = self.API_BASE.get(language, self.API_BASE["zh"])
-        self._buffer = []
 
     def fetch_data(self, **kwargs) -> Iterator[Dict[str, Any]]:
-        """获取维基百科数据。
-
-        支持以下模式：
-        - category: 按类别获取页面
-        - search: 搜索关键词获取页面
-        - random: 随机获取页面
-
-        Yields:
-            原始维基百科页面数据。
-        """
         mode = kwargs.get("mode", "random")
         max_pages = kwargs.get("max_pages", 100)
-
         if mode == "category":
-            category = kwargs.get("category", "")
-            yield from self._fetch_by_category(category, max_pages)
+            yield from self._fetch_by_category(kwargs.get("category", ""), max_pages)
         elif mode == "search":
-            query = kwargs.get("query", "")
-            yield from self._fetch_by_search(query, max_pages)
+            yield from self._fetch_by_search(kwargs.get("query", ""), max_pages)
         else:
             yield from self._fetch_random(max_pages)
 
-    def _fetch_by_category(self, category: str, max_pages: int) -> Iterator[Dict[str, Any]]:
-        """按类别获取页面。
-
-        Args:
-            category: 类别名称（不含"Category:"前缀）。
-            max_pages: 最大页面数。
-
-        Yields:
-            页面数据。
-        """
-        params = {
-            "action": "query",
-            "list": "categorymembers",
-            "cmtitle": f"Category:{category}",
-            "cmlimit": "50",
-            "cmtype": "page",
-            "format": "json",
-        }
-
-        continue_token = {}
+    def _iter_wiki_titles(
+        self, list_key: str, extra_params: Dict[str, str], max_pages: int, *, paginate: bool = True
+    ) -> Iterator[Dict[str, Any]]:
+        base_params = {"action": "query", "list": list_key, "format": "json", **extra_params}
+        continue_token: Dict[str, Any] = {}
         fetched = 0
 
         while fetched < max_pages:
-            query_params = {**params, **continue_token}
-            response = self._make_request(self.api_base, params=query_params)
-
-            if response is None:
+            data = self._request_json(self.api_base, params={**base_params, **continue_token})
+            if not isinstance(data, dict):
                 break
-
-            try:
-                data = json.loads(response.decode("utf-8"))
-                members = data.get("query", {}).get("categorymembers", [])
-
-                for member in members:
-                    if fetched >= max_pages:
-                        break
-                    yield from self._fetch_page_content(member["title"])
-                    fetched += 1
-
-                continue_token = data.get("continue", {})
-                if not continue_token:
+            entries = data.get("query", {}).get(list_key, [])
+            if not entries:
+                break
+            for entry in entries:
+                if fetched >= max_pages:
                     break
-
-            except (json.JSONDecodeError, KeyError) as e:
-                logger.error(f"解析类别数据失败: {e}")
+                title = entry.get("title")
+                if title:
+                    yield from self._fetch_page_content(title)
+                    fetched += 1
+            if not paginate:
+                continue
+            continue_token = data.get("continue", {})
+            if not continue_token:
                 break
+
+    def _fetch_by_category(self, category: str, max_pages: int) -> Iterator[Dict[str, Any]]:
+        yield from self._iter_wiki_titles(
+            "categorymembers", {"cmtitle": f"Category:{category}", "cmlimit": "50", "cmtype": "page"}, max_pages
+        )
 
     def _fetch_by_search(self, query: str, max_pages: int) -> Iterator[Dict[str, Any]]:
-        """搜索并获取页面。
-
-        Args:
-            query: 搜索关键词。
-            max_pages: 最大页面数。
-
-        Yields:
-            页面数据。
-        """
-        params = {
-            "action": "query",
-            "list": "search",
-            "srsearch": query,
-            "srlimit": "50",
-            "format": "json",
-        }
-
-        continue_token = {}
-        fetched = 0
-
-        while fetched < max_pages:
-            query_params = {**params, **continue_token}
-            response = self._make_request(self.api_base, params=query_params)
-
-            if response is None:
-                break
-
-            try:
-                data = json.loads(response.decode("utf-8"))
-                results = data.get("query", {}).get("search", [])
-
-                for result in results:
-                    if fetched >= max_pages:
-                        break
-                    yield from self._fetch_page_content(result["title"])
-                    fetched += 1
-
-                continue_token = data.get("continue", {})
-                if not continue_token:
-                    break
-
-            except (json.JSONDecodeError, KeyError) as e:
-                logger.error(f"解析搜索结果失败: {e}")
-                break
+        yield from self._iter_wiki_titles("search", {"srsearch": query, "srlimit": "50"}, max_pages)
 
     def _fetch_random(self, max_pages: int) -> Iterator[Dict[str, Any]]:
-        """随机获取页面。
-
-        Args:
-            max_pages: 最大页面数。
-
-        Yields:
-            页面数据。
-        """
-        params = {
-            "action": "query",
-            "list": "random",
-            "rnnamespace": "0",
-            "rnlimit": "50",
-            "format": "json",
-        }
-
-        fetched = 0
-
-        while fetched < max_pages:
-            response = self._make_request(self.api_base, params=params)
-
-            if response is None:
-                break
-
-            try:
-                data = json.loads(response.decode("utf-8"))
-                results = data.get("query", {}).get("random", [])
-
-                for result in results:
-                    if fetched >= max_pages:
-                        break
-                    yield from self._fetch_page_content(result["title"])
-                    fetched += 1
-
-            except (json.JSONDecodeError, KeyError) as e:
-                logger.error(f"解析随机页面失败: {e}")
-                break
+        yield from self._iter_wiki_titles(
+            "random", {"rnnamespace": "0", "rnlimit": "50"}, max_pages, paginate=False
+        )
 
     def _fetch_page_content(self, title: str) -> Iterator[Dict[str, Any]]:
-        """获取单个页面的详细内容。
-
-        Args:
-            title: 页面标题。
-
-        Yields:
-            页面数据。
-        """
-        params = {
-            "action": "query",
-            "titles": title,
-            "prop": "extracts|info",
-            "explaintext": "1",
-            "exlimit": "1",
-            "format": "json",
-        }
-
-        response = self._make_request(self.api_base, params=params)
-
-        if response is None:
+        data = self._request_json(
+            self.api_base, params={ "action": "query", "titles": title, "prop": "extracts|info", "explaintext": "1",
+            "exlimit": "1", "format": "json", }
+        )
+        if not isinstance(data, dict):
             return
-
-        try:
-            data = json.loads(response.decode("utf-8"))
-            pages = data.get("query", {}).get("pages", {})
-
-            for page_id, page_data in pages.items():
-                if page_id == "-1":
-                    continue
-
+        for page_id, page_data in data.get("query", {}).get("pages", {}).items():
+            if page_id != "-1" and isinstance(page_data, dict):
                 yield {
                     "page_id": page_id,
                     "title": page_data.get("title", ""),
@@ -403,25 +342,12 @@ class WikiDownloader(BaseDownloader):
                     "language": self.language,
                 }
 
-        except (json.JSONDecodeError, KeyError) as e:
-            logger.error(f"解析页面内容失败 {title}: {e}")
-
     def parse_item(self, raw_item: Any) -> Optional[Dict[str, Any]]:
-        """解析维基百科数据。
-
-        Args:
-            raw_item: 原始页面数据。
-
-        Returns:
-            标准化数据字典。
-        """
         if not isinstance(raw_item, dict):
             return None
-
         content = raw_item.get("content", "")
         if len(content) < 100:
             return None
-
         return {
             "text": content,
             "title": raw_item.get("title", ""),
@@ -431,475 +357,200 @@ class WikiDownloader(BaseDownloader):
         }
 
     def download_by_category(
-        self,
-        category: str,
-        output_dir: Optional[str] = None,
-        max_pages: int = 1000,
+        self, category: str, output_dir: Optional[str] = None, max_pages: int = 1000
     ) -> Dict[str, int]:
-        """按类别下载维基百科页面。
-
-        Args:
-            category: 类别名称。
-            output_dir: 输出目录。
-            max_pages: 最大页面数。
-
-        Returns:
-            下载统计信息。
-        """
-        filename = f"wiki_{self.language}_{category}.jsonl"
+        if not category or "/" in category or "\\" in category or ".." in category:
+            raise ValueError(f"Invalid wiki category name: {category!r}")
         return self.download(
-            output_dir=output_dir,
-            filename=filename,
-            mode="category", category=category, max_pages=max_pages,
+            output_dir=output_dir, filename=f"wiki_{self.language}_{category}.jsonl", mode="category",
+            category=category, max_pages=max_pages
         )
 
-    def download_random(
-        self,
-        output_dir: Optional[str] = None,
-        max_pages: int = 1000,
-    ) -> Dict[str, int]:
-        """随机下载维基百科页面。
-
-        Args:
-            output_dir: 输出目录。
-            max_pages: 最大页面数。
-
-        Returns:
-            下载统计信息。
-        """
-        filename = f"wiki_{self.language}_random.jsonl"
+    def download_random(self, output_dir: Optional[str] = None, max_pages: int = 1000) -> Dict[str, int]:
         return self.download(
-            output_dir=output_dir,
-            filename=filename,
-            mode="random", max_pages=max_pages,
+            output_dir=output_dir, filename=f"wiki_{self.language}_random.jsonl", mode="random", max_pages=max_pages
         )
 
 
 class PoetryDownloader(BaseDownloader):
-    """中国古典诗词数据下载器。
-
-    从 chinese-poetry GitHub 仓库下载唐诗、宋词、楚辞等古典诗词。
-    提供完整的诗词内容、作者、朝代等元数据。
-
-    示例：
-        >>> downloader = PoetryDownloader()
-        >>> downloader.download_all(output_dir='data/poetry')
-        >>>
-        >>> # 只下载唐诗
-        >>> downloader.download_tang(max_poems=5000)
-    """
+    """中国古典诗词下载器（复用统一 HTTP 重试，支持按朝代与条数上限截断）。"""
 
     GITHUB_API = "https://api.github.com"
     REPO_OWNER = "chinese-poetry"
     REPO_NAME = "chinese-poetry"
 
     POETRY_FILES = {
-        "tang": [
-            "poet.tang.0.json",
-            "poet.tang.1.json",
-            "poet.tang.2.json",
-            "poet.tang.3.json",
-            "poet.tang.4.json",
-            "poet.tang.5.json",
-        ],
-        "song": [
-            "poet.song.0.json",
-            "poet.song.1.json",
-            "poet.song.2.json",
-            "poet.song.3.json",
-            "poet.song.4.json",
-        ],
+        "tang": [f"poet.tang.{i}.json" for i in range(6)],
+        "song": [f"poet.song.{i}.json" for i in range(5)],
         "chuci": ["chuci.json"],
         "shijing": ["shijing.json"],
         "yuanqu": ["yuanqu.0.json"],
     }
+    _DYNASTY_BY_KEY = (("tang", "唐"), ("song", "宋"), ("chuci", "战国"), ("shijing", "周"), ("yuanqu", "元"))
 
-    def __init__(
-        self,
-        output_dir: str = "./collection/poetry",
-        include_annotations: bool = True,
-        **kwargs,
-    ):
+    def __init__(self, output_dir: str = "./collection/poetry", include_annotations: bool = True, **kwargs):
         super().__init__(output_dir=output_dir, **kwargs)
         self.include_annotations = include_annotations
 
     def fetch_data(self, **kwargs) -> Iterator[Dict[str, Any]]:
-        """获取诗词数据。
-
-        Args:
-            dynasty: 朝代类型（tang/song/chuci等），None表示全部。
-
-        Yields:
-            原始诗词数据。
-        """
-        dynasty = kwargs.get("dynasty", None)
-        max_poems = kwargs.get("max_poems", None)
-
-        files_to_fetch = []
-        if dynasty:
-            files_to_fetch = self.POETRY_FILES.get(dynasty, [])
-        else:
-            for files in self.POETRY_FILES.values():
-                files_to_fetch.extend(files)
+        dynasty = kwargs.get("dynasty")
+        max_poems = kwargs.get("max_poems")
+        files_to_fetch = (
+            list(self.POETRY_FILES.get(dynasty, [])) if dynasty
+            else [name for files in self.POETRY_FILES.values() for name in files]
+        )
 
         fetched_count = 0
-
         for filename in files_to_fetch:
             if max_poems is not None and fetched_count >= max_poems:
                 break
-
-            repo_path = filename
-            content = self._fetch_github_file(repo_path)
-
-            if content:
-                try:
-                    poems = json.loads(content)
-                    for poem in poems:
-                        if max_poems is not None and fetched_count >= max_poems:
-                            break
-                        poem["_source_file"] = filename
-                        yield poem
-                        fetched_count += 1
-                except json.JSONDecodeError as e:
-                    logger.error(f"解析诗词文件失败 {filename}: {e}")
+            content = self._fetch_github_file(filename)
+            if not content:
+                continue
+            try:
+                poems = json.loads(content)
+            except json.JSONDecodeError as exc:
+                logger.error(f"解析诗词文件失败 {filename}: {exc}")
+                continue
+            for poem in poems:
+                if max_poems is not None and fetched_count >= max_poems:
+                    break
+                if isinstance(poem, dict):
+                    yield {**poem, "_source_file": filename}
+                    fetched_count += 1
 
     def _fetch_github_file(self, path: str) -> Optional[str]:
-        """从GitHub获取文件内容。
-
-        Args:
-            path: 文件在仓库中的路径。
-
-        Returns:
-            文件内容（字符串），失败返回None。
-        """
-        import base64
-
         url = f"{self.GITHUB_API}/repos/{self.REPO_OWNER}/{self.REPO_NAME}/contents/{path}"
-
-        for attempt in range(self.max_retries):
+        data = self._request_json(url, headers={"Accept": "application/vnd.github.v3+json"})
+        if isinstance(data, dict) and "content" in data:
             try:
-                req = Request(url, headers={"Accept": "application/vnd.github.v3+json"})
-                with urlopen(req, timeout=self.timeout) as response:
-                    data = json.loads(response.read().decode("utf-8"))
-
-                    if isinstance(data, dict) and "content" in data:
-                        content = base64.b64decode(data["content"]).decode("utf-8")
-                        return content
-
-            except (URLError, HTTPError, json.JSONDecodeError) as e:
-                logger.warning(f"获取文件失败（第{attempt + 1}次）: {path}, 错误: {e}")
-                if attempt < self.max_retries - 1:
-                    time.sleep(1 * (attempt + 1))
-
-        self._stats["total_failed"] += 1
+                return base64.b64decode(data["content"]).decode("utf-8")
+            except (ValueError, UnicodeDecodeError) as exc:
+                logger.error(f"解码 GitHub 文件内容失败 {path}: {exc}")
         return None
 
     def parse_item(self, raw_item: Any) -> Optional[Dict[str, Any]]:
-        """解析诗词数据。
-
-        Args:
-            raw_item: 原始诗词数据。
-
-        Returns:
-            标准化诗词字典。
-        """
         if not isinstance(raw_item, dict):
             return None
-
-        if "paragraphs" not in raw_item:
-            return None
-
-        paragraphs = raw_item.get("paragraphs", [])
+        paragraphs = raw_item.get("paragraphs")
         if not paragraphs:
             return None
-
         text = "\n".join(paragraphs)
         if len(text) < 10:
             return None
 
-        dynasty = self._infer_dynasty(raw_item.get("_source_file", ""))
-
-        result = {
+        source_file = raw_item.get("_source_file", "unknown")
+        result: Dict[str, Any] = {
             "text": text,
             "author": raw_item.get("author", "未知"),
-            "dynasty": dynasty,
-            "source": raw_item.get("_source_file", "unknown"),
+            "dynasty": self._infer_dynasty(source_file),
+            "source": source_file,
         }
-
         if "title" in raw_item:
             result["title"] = raw_item["title"]
-
         if self.include_annotations and "notes" in raw_item:
             result["notes"] = raw_item["notes"]
-
         return result
 
-    def _infer_dynasty(self, source_file: str) -> str:
-        """从文件名推断朝代。
-
-        Args:
-            source_file: 源文件名。
-
-        Returns:
-            朝代名称。
-        """
-        if "tang" in source_file.lower():
-            return "唐"
-        elif "song" in source_file.lower():
-            return "宋"
-        elif "chuci" in source_file.lower():
-            return "战国"
-        elif "shijing" in source_file.lower():
-            return "周"
-        elif "yuanqu" in source_file.lower():
-            return "元"
+    @classmethod
+    def _infer_dynasty(cls, source_file: str) -> str:
+        lowered = source_file.lower()
+        for token, label in cls._DYNASTY_BY_KEY:
+            if token in lowered:
+                return label
         return "未知"
 
-    def download_all(
-        self,
-        output_dir: Optional[str] = None,
-        max_poems: Optional[int] = None,
-    ) -> Dict[str, int]:
-        """下载所有类型的诗词。
+    def download_all(self, output_dir: Optional[str] = None, max_poems: Optional[int] = None) -> Dict[str, int]:
+        return self.download(output_dir=output_dir, filename="poetry_all.jsonl", max_poems=max_poems)
 
-        Args:
-            output_dir: 输出目录。
-            max_poems: 最大诗词数量。
+    def download_tang(self, output_dir: Optional[str] = None, max_poems: Optional[int] = None) -> Dict[str, int]:
+        return self.download(output_dir=output_dir, filename="poetry_tang.jsonl", dynasty="tang", max_poems=max_poems)
 
-        Returns:
-            下载统计信息。
-        """
-        return self.download(
-            output_dir=output_dir,
-            filename="poetry_all.jsonl",
-            max_poems=max_poems,
-        )
-
-    def download_tang(
-        self,
-        output_dir: Optional[str] = None,
-        max_poems: Optional[int] = None,
-    ) -> Dict[str, int]:
-        """下载唐诗。
-
-        Args:
-            output_dir: 输出目录。
-            max_poems: 最大诗词数量。
-
-        Returns:
-            下载统计信息。
-        """
-        return self.download(
-            output_dir=output_dir,
-            filename="poetry_tang.jsonl",
-            dynasty="tang",
-            max_poems=max_poems,
-        )
-
-    def download_song(
-        self,
-        output_dir: Optional[str] = None,
-        max_poems: Optional[int] = None,
-    ) -> Dict[str, int]:
-        """下载宋词。
-
-        Args:
-            output_dir: 输出目录。
-            max_poems: 最大诗词数量。
-
-        Returns:
-            下载统计信息。
-        """
-        return self.download(
-            output_dir=output_dir,
-            filename="poetry_song.jsonl",
-            dynasty="song",
-            max_poems=max_poems,
-        )
+    def download_song(self, output_dir: Optional[str] = None, max_poems: Optional[int] = None) -> Dict[str, int]:
+        return self.download(output_dir=output_dir, filename="poetry_song.jsonl", dynasty="song", max_poems=max_poems)
 
 
 class CustomDownloader(BaseDownloader):
-    """自定义下载器。
-
-    支持从自定义URL或API获取数据。适用于：
-    - 自建API服务
-    - 其他开放数据集
-    - 本地文件批量处理
-
-    示例：
-        >>> def custom_parser(item):
-        ...     return {"text": item["content"], "label": item["tag"]}
-        >>>
-        >>> downloader = CustomDownloader(
-        ...     base_url="https://api.example.com/data",
-        ...     parser=custom_parser
-        ... )
-        >>> downloader.download()
-    """
+    """自定义分页 API / JSON 数据源下载器。"""
 
     def __init__(
-        self,
-        base_url: str,
-        output_dir: str = "./collection/custom",
-        parser: Optional[Callable[[Any], Optional[Dict[str, Any]]]] = None,
-        page_size: int = 100,
-        **kwargs,
+        self, base_url: str, output_dir: str = "./collection/custom",
+        parser: Optional[Callable[[Any], Optional[Dict[str, Any]]]] = None, page_size: int = 100, **kwargs
     ):
         super().__init__(output_dir=output_dir, **kwargs)
         self.base_url = base_url
         self.parser = parser or self._default_parser
         self.page_size = page_size
 
-    def _default_parser(self, item: Any) -> Optional[Dict[str, Any]]:
-        """默认解析器。
-
-        Args:
-            item: 原始数据项。
-
-        Returns:
-            解析后的字典。
-        """
+    @staticmethod
+    def _default_parser(item: Any) -> Optional[Dict[str, Any]]:
         if isinstance(item, dict):
             if "text" in item:
                 return item
-            elif "content" in item:
-                return {"text": item["content"]}
-            elif "body" in item:
-                return {"text": item["body"]}
-
+            for key in ("content", "body"):
+                if key in item:
+                    return {"text": item[key]}
         if isinstance(item, str):
             return {"text": item}
-
         return None
 
     def fetch_data(self, **kwargs) -> Iterator[Dict[str, Any]]:
-        """获取自定义数据。
-
-        支持分页获取数据。
-
-        Yields:
-            原始数据项。
-        """
         page = kwargs.get("page", 1)
         max_pages = kwargs.get("max_pages", 100)
+        if max_pages <= 0:
+            return
+        extra_params = kwargs.get("params", {})
 
         while page <= max_pages:
-            params = {
-                "page": page,
-                "size": self.page_size,
-                **kwargs.get("params", {}),
-            }
-
-            response = self._make_request(self.base_url, params=params)
-
-            if response is None:
+            data = self._request_json(
+                self.base_url, params={"page": page, "size": self.page_size, **extra_params}
+            )
+            if data is None:
                 break
-
-            try:
-                data = json.loads(response.decode("utf-8"))
-
-                items = data if isinstance(data, list) else data.get("data", [])
-                if not items:
-                    break
-
-                for item in items:
-                    yield item
-
-                page += 1
-
-            except (json.JSONDecodeError, KeyError) as e:
-                logger.error(f"解析自定义数据失败: {e}")
+            items = data if isinstance(data, list) else (data.get("data", []) if isinstance(data, dict) else [])
+            if not items:
                 break
+            yield from items
+            page += 1
 
     def parse_item(self, raw_item: Any) -> Optional[Dict[str, Any]]:
-        """解析自定义数据。
-
-        Args:
-            raw_item: 原始数据项。
-
-        Returns:
-            解析后的数据字典。
-        """
         return self.parser(raw_item)
 
 
-def create_downloader(
-    source: str,
-    output_dir: str = "./collection",
-    **kwargs,
-) -> BaseDownloader:
-    """工厂函数：创建下载器实例。
-
-    Args:
-        source: 数据源类型（wiki/zh, wiki/en, poetry, custom）。
-        output_dir: 输出目录。
-        **kwargs: 传递给下载器的其他参数。
-
-    Returns:
-        下载器实例。
-
-    Raises:
-        ValueError: 不支持的数据源类型。
-    """
+def create_downloader(source: str, output_dir: str = "./collection", **kwargs) -> BaseDownloader:
+    """工厂函数：按数据源标识创建下载器实例。"""
     source_lower = source.lower()
-
     if source_lower in ("wiki", "wiki_zh", "wiki:zh"):
         return WikiDownloader(language="zh", output_dir=output_dir, **kwargs)
-    elif source_lower in ("wiki_en", "wiki:en"):
+    if source_lower in ("wiki_en", "wiki:en"):
         return WikiDownloader(language="en", output_dir=output_dir, **kwargs)
-    elif source_lower == "poetry":
+    if source_lower in ("wikisource", "wiki_source", "wiki:wikisource"):
+        return WikiDownloader(language="wikisource", output_dir=output_dir, **kwargs)
+    if source_lower == "poetry":
         return PoetryDownloader(output_dir=output_dir, **kwargs)
-    elif source_lower == "custom":
+    if source_lower == "custom":
         if "base_url" not in kwargs:
             raise ValueError("Custom downloader requires 'base_url' parameter")
         return CustomDownloader(output_dir=output_dir, **kwargs)
-    else:
-        raise ValueError(f"Unsupported source type: {source}")
+    raise ValueError(f"Unsupported source type: {source}")
 
 
 if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="Lingmao Moyun 数据下载工具")
-    parser.add_argument(
-        "--source",
-        type=str,
-        default="poetry",
-        choices=["wiki_zh", "wiki_en", "poetry", "custom"],
-        help="数据源类型",
-    )
-    parser.add_argument(
-        "--output",
-        type=str,
-        default="./collection",
-        help="输出目录",
-    )
-    parser.add_argument(
-        "--max-pages",
-        type=int,
-        default=1000,
-        help="最大下载页面数",
-    )
-    parser.add_argument(
-        "--category",
-        type=str,
-        help="维基百科类别（仅wiki源）",
-    )
-
+    parser.add_argument("--source", type=str, default="poetry", choices=["wiki_zh", "wiki_en", "poetry", "custom"])
+    parser.add_argument("--output", type=str, default="./collection", help="输出目录")
+    parser.add_argument("--max-pages", type=int, default=1000, help="最大下载页面数")
+    parser.add_argument("--category", type=str, help="维基百科类别（仅wiki源）")
     args = parser.parse_args()
 
     downloader = create_downloader(args.source, output_dir=args.output)
-
     if args.source.startswith("wiki"):
         if args.category:
-            downloader.download_by_category(
-                args.category,
-                max_pages=args.max_pages,
-            )
+            downloader.download_by_category(args.category, max_pages=args.max_pages)
         else:
             downloader.download_random(max_pages=args.max_pages)
     else:
         downloader.download(max_pages=args.max_pages)
-
-    stats = downloader.get_stats()
-    print(f"下载完成: {json.dumps(stats, indent=2, ensure_ascii=False)}")
+    print(f"下载完成: {json.dumps(downloader.get_stats(), indent=2, ensure_ascii=False)}")

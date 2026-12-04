@@ -1,19 +1,18 @@
 # 灵猫墨韵：交付状态与路线图
 
+## 当前维护入口 — 2026-12-05
 
-## 当前维护入口 — 2026-12-04
-
-当前重构分支定位仍为 **Experimental — Preparing for Archive**。分支在 `2026-11-15` 审查后已完成一系列有界 CPU 工程闭环与职责解耦；下方 `2026-11-15` 矩阵及 `R0–R3` 条目作为历史审查快照保留，不再表示这些基础接口尚未实现。当前工程证据与分层边界统一见 [实验报告](EXPERIMENT_REPORT.md#current-engineering-evidence--2026-11-29)，执行门禁见 [VALIDATION](docs/development/VALIDATION.md)。
+当前重构分支定位仍为 **Experimental — Preparing for Archive**。分支在 `2026-11-15` 审查后已完成两轮有界 CPU 工程收敛与职责解耦；下方 `2026-11-15` 矩阵及 `R0–R3` 条目作为历史审查快照保留，不再表示这些基础接口尚未实现。当前工程证据与分层边界统一见 [实验报告](EXPERIMENT_REPORT.md#current-engineering-evidence--2026-11-29)，执行门禁见 [VALIDATION](docs/development/VALIDATION.md)。
 
 - **已落地的有界 CPU 工程能力（仅限单进程 CPU 合成数据门禁）**：
-  - Tokenizer 整数 ID 契约、数据准备 URL 后文本保留与邮箱后缀边界（`1fd15c18`）、best-fit 打包实际已用槽边界（`c5648280`）及格式化器输出同源别名保护。
-  - 模型架构配置（`ModelArchitectureConfig`）与训练运行预设（`TrainingConfig` / `TrainingPreset`）已解耦；`src/trainer.py` 与 `src/training/` 共享设备解析、优化器参数分组、原子 checkpoint 保存与 logits 解包工具。
+  - Tokenizer 整数 ID 契约、数据准备与清洗 URL 后正文及标点保留（`1fd15c18`）、best-fit 打包实际已用槽边界（`c5648280`）、格式化/清洗同源软硬链覆写保护（`samestat`）、以及多源下载器重试/校验和/断点续传与防路径穿越归档解包（`src/data/downloaders.py`）。
+  - 模型架构规格（`ModelArchitectureConfig`，显式 `ValueError` 校验兼容 `python -O`）与训练运行预设（`TrainingConfig` / `TrainingPreset`）已解耦；`src/trainer.py` 与 `src/training/`（`base_trainer.py`、`pretrain.py`、`sft_trainer.py`、`rl_trainer.py`）通过 `src/training/runtime.py` 共享设备解析、AdamW 分组与安全 fused 回退、梯度裁剪与 GradScaler 步进、恢复指纹、MLA 预训练权重解析、因果语言模型损失/数据构建及指标记录。
   - `MultiHeadLatentAttention`（MLA）已在 `src/model.py` 实现联合低秩潜空间 KV 缓存与解耦共享 RoPE 键，并通过 CPU FP32 全序列与 prefill/decode 分段等价性及缓存字节压缩回归（`tests/test_mla_cpu.py`）。
   - 单进程 CPU 完成 epoch 精确续训恢复（`tests/test_cpu_training.py`）与基于真实预训练 checkpoint 重载的实验性 CPU SFT 微调及精确推理权重往返（`tests/test_sft_cpu_smoke.py`、`benchmarks/micro_mla_sft.py`）已通过离线回归。
 - **尚未验证 / 仍保持开放的独立边界（严禁由 CPU 合成门禁外推）**：
-  - 公开 `src.run` 路径与 `src/training/` 原型路径仍分属两套训练入口，不能合并宣称为已验收的统一训练平台。
-  - CI 包含 `baseline`、`tokenizer-id`、`cpu-training` 三项；分支 `1fd15c1` 的 [CI 46256505396](https://github.com/Luckycat133/train_a_model/actions/runs/46256505396) 为该历史提交的运行记录，不替代新提交的检查。
-  - 真实授权语料预训练与作品级去重切分、SentencePiece BPE/Unigram 训练验收、CUDA/MPS/多卡分布式执行、`torch.compile` Inductor 实际加速收益、RL（DPO/GRPO）训练闭环、held-out 语言模型质量指标（G6）以及历史大体积权重清理仍未验收。
+  - 公开 `src.run` 入口与 `src/training/` 实验性训练器虽已共享底层 `runtime` 原语，但各自承担 CLI 与原型验证职责，不能包装为已验收的多卡生产训练平台。
+  - CI 包含 `baseline`、`tokenizer-id`、`cpu-training` 三项；分支 `1fd15c1` 的 [CI 46256505396](https://github.com/Luckycat133/train_a_model/actions/runs/46256505396) 与 `6f72b3a` 的 [CI 47383504485](https://github.com/Luckycat133/train_a_model/actions/runs/47383504485) 为对应历史提交的运行记录，不替代新提交的检查。
+  - 真实授权语料预训练与作品级去重切分、SentencePiece BPE/Unigram 训练验收、CUDA/MPS/多卡分布式执行、`torch.compile` Inductor 实际加速收益、真实偏好语料 RL（DPO/GRPO）闭环质量验收、held-out 语言模型质量指标（G6）以及历史大体积权重清理仍未验收。
 
 ## 历史计划 — 2026-11-15
 
@@ -34,7 +33,7 @@
 | 主预训练入口 | `src.trainer.train_model`、`LMDataset`、`SimpleTransformer` | 阻断：AMP/scaler、监控与保存路径问题；quick 未获真训练验收 |
 | modern/legacy 注意力 | RoPE、SwiGLU、RMSNorm、GQA/SWA 分支存在 | 阻断：SDPA 轴、mask、cache 位置/头数；legacy 无显式因果 mask |
 | MLA | 配置常量、调试脚本与测试引用存在 | 当时未交付（后续已在当前分支 `src/model.py` 补齐 CPU FP32 实现与潜空间缓存回归） |
-| 新 pretrain/SFT trainer | `src/training/` 类与数据原型存在 | 当时阻断（后续已在当前分支补齐单进程 CPU SFT 与 Accelerate 完成 epoch 回归） |
+| 新 pretrain/SFT trainer | `src/training/` 类与数据原型存在 | 当时阻断（后续已在当前分支补齐单进程 CPU 预训练/SFT 与 Accelerate 完成 epoch 回归） |
 | 保存与恢复 | 两套 checkpoint helper 存在 | 当时阻断（后续已在当前分支补齐单进程 CPU 完成 epoch 指纹/清单校验恢复） |
 | MoE / gradient checkpointing | 实验分支存在 | 当时存在维度/API 契约缺陷（后续已补齐 CPU FP32 数值与重计算回归，仍无 GPU 性能证明） |
 | GPU / MPS / Accelerate / compile | 相关分支、示例与 benchmark 存在 | 未验收；无目标 GPU/多卡硬件、混合精度或编译加速实测证明 |

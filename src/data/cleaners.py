@@ -1,15 +1,15 @@
 """Lingmao Moyun 数据清洗模块。
 
-提供文本清洗（保留 URL 后相邻非 URL/中文正文）、哈希/编辑距离去重、多维质量过滤及组合清洗流水线。
+提供文本清洗（保留 URL 后相邻非 URL/中文正文与标点）、哈希/编辑距离去重、多维质量过滤及组合清洗流水线。
 """
 
 from __future__ import annotations
 
 from collections import Counter
 import hashlib
-import json
 import re
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Union
+from pathlib import Path
 
 try:
     from zhon import characters, pinyin  # noqa: F401
@@ -18,32 +18,19 @@ try:
 except ImportError:  # pragma: no cover
     HAS_ZHON = False
 
-from src.data.records import EMAIL_REGEX, WEB_URL_REGEX, write_jsonl
+from src.data.records import EMAIL_REGEX, WEB_URL_REGEX, ensure_distinct_paths, iter_jsonl, write_jsonl
 from src.logger import get_logger
 
 logger = get_logger("LingmaoMoyun.Cleaner")
 
 _EMOJI_RANGES = (
-    (0x1F600, 0x1F64F),
-    (0x1F300, 0x1F5FF),
-    (0x1F680, 0x1F6FF),
-    (0x1F1E0, 0x1F1FF),
-    (0x02702, 0x027B0),
-    (0x024C2, 0x024FF),
-    (0x1F900, 0x1F9FF),
-    (0x1FA00, 0x1FA6F),
-    (0x1FA70, 0x1FAFF),
-    (0x02600, 0x026FF),
+    (0x1F600, 0x1F64F), (0x1F300, 0x1F5FF), (0x1F680, 0x1F6FF), (0x1F1E0, 0x1F1FF), (0x02702, 0x027B0),
+    (0x024C2, 0x024FF), (0x1F900, 0x1F9FF), (0x1FA00, 0x1FA6F), (0x1FA70, 0x1FAFF), (0x02600, 0x026FF)
 )
 
 _CJK_RANGES = (
-    (0x4E00, 0x9FFF),
-    (0x3400, 0x4DBF),
-    (0x20000, 0x2A6DF),
-    (0x2A700, 0x2B73F),
-    (0x2B740, 0x2B81F),
-    (0x2B820, 0x2CEAF),
-    (0x2F800, 0x2FA1F),
+    (0x4E00, 0x9FFF), (0x3400, 0x4DBF), (0x20000, 0x2A6DF), (0x2A700, 0x2B73F), (0x2B740, 0x2B81F),
+    (0x2B820, 0x2CEAF), (0x2F800, 0x2FA1F)
 )
 
 _SIMP_TO_TRAD_PAIRS: Dict[str, str] = {
@@ -69,17 +56,10 @@ class TextCleaner:
     """单条与批量文本清洗器。"""
 
     def __init__(
-        self,
-        remove_special_chars: bool = True,
-        remove_emoji: bool = True,
-        remove_urls: bool = True,
-        remove_emails: bool = True,
-        remove_html: bool = True,
-        normalize_whitespace: bool = True,
-        normalize_punctuation: bool = True,
-        convert_to_simple: bool = False,
-        convert_to_traditional: bool = False,
-        custom_replacements: Optional[Dict[str, str]] = None,
+        self, remove_special_chars: bool = True, remove_emoji: bool = True, remove_urls: bool = True,
+        remove_emails: bool = True, remove_html: bool = True, normalize_whitespace: bool = True,
+        normalize_punctuation: bool = True, convert_to_simple: bool = False,
+        convert_to_traditional: bool = False, custom_replacements: Optional[Dict[str, str]] = None
     ):
         self.remove_special_chars = remove_special_chars
         self.remove_emoji = remove_emoji
@@ -98,7 +78,9 @@ class TextCleaner:
         self.emoji_pattern = re.compile(f"[{emoji_chars}]+", flags=re.UNICODE)
         self.url_pattern = re.compile(WEB_URL_REGEX, flags=re.IGNORECASE)
         self.email_pattern = re.compile(EMAIL_REGEX)
-        self.html_pattern = re.compile(r"<[^>]+>|[<>&]")
+        # Match actual HTML/XML tags only so bare '<'/'>' before text (e.g. 'https://example.com<NOTE')
+        # does not merge adjacent text into the preceding URL before URL removal runs.
+        self.html_pattern = re.compile(r"</?[A-Za-z!][^>]*>")
         self.whitespace_pattern = re.compile(r"\s+")
         self.control_chars_pattern = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]")
         self.simp_to_trad_map = self._load_simp_trad_map()
@@ -152,12 +134,7 @@ class TextCleaner:
 
     def _remove_special_chars(self, text: str) -> str:
         return "".join(
-            ch
-            for ch in text
-            if ch.isalnum()
-            or ch.isspace()
-            or ord(ch) < 128
-            or self._is_chinese_char(ch)
+            ch for ch in text if ch.isalnum() or ch.isspace() or ord(ch) < 128 or self._is_chinese_char(ch)
             or self._is_chinese_punctuation(ch)
         )
 
@@ -208,10 +185,7 @@ class DataCleaner:
     }
 
     def __init__(
-        self,
-        hash_algorithm: str = "md5",
-        similarity_threshold: float = 0.85,
-        enable_similarity: bool = False,
+        self, hash_algorithm: str = "md5", similarity_threshold: float = 0.85, enable_similarity: bool = False
     ):
         self.hash_algorithm = hash_algorithm
         self.similarity_threshold = similarity_threshold
@@ -224,12 +198,11 @@ class DataCleaner:
         }
 
     def deduplicate(
-        self,
-        data: List[Dict[str, Any]],
-        key: str = "text",
-        strategy: str = "hash",
-        output_path: Optional[str] = None,
+        self, data: List[Dict[str, Any]], key: str = "text", strategy: str = "hash",
+        output_path: Optional[str] = None, *, source_path: Optional[Union[str, Path]] = None
     ) -> List[Dict[str, Any]]:
+        if output_path and source_path is not None:
+            ensure_distinct_paths(source_path, output_path)
         self._stats = {
             "total_input": len(data),
             "total_output": 0,
@@ -244,11 +217,10 @@ class DataCleaner:
 
         self._stats["total_output"] = len(data)
         if output_path:
-            self._save_results(data, output_path)
+            self._save_results(data, output_path, source_path=source_path)
 
         logger.info(
-            f"去重完成：输入 {self._stats['total_input']} 条，"
-            f"输出 {self._stats['total_output']} 条，"
+            f"去重完成：输入 {self._stats['total_input']} 条，" f"输出 {self._stats['total_output']} 条，"
             f"去除重复 {self._stats['total_input'] - self._stats['total_output']} 条"
         )
         return data
@@ -314,8 +286,10 @@ class DataCleaner:
         return 1.0 - (prev[len2] / max(len1, len2))
 
     @staticmethod
-    def _save_results(data: List[Dict[str, Any]], output_path: str) -> None:
-        write_jsonl(output_path, data)
+    def _save_results(
+        data: List[Dict[str, Any]], output_path: str, *, source_path: Optional[Union[str, Path]] = None
+    ) -> None:
+        write_jsonl(output_path, data, source_path=source_path)
         logger.info(f"去重结果已保存到: {output_path}")
 
     def get_stats(self) -> Dict[str, int]:
@@ -330,13 +304,8 @@ class QualityFilter:
     _INCOMPLETE_TAILS = ("...", "……", "，")
 
     def __init__(
-        self,
-        min_length: int = 5,
-        max_length: int = 10000,
-        min_chinese_ratio: float = 0.0,
-        max_repeat_ratio: float = 0.5,
-        remove_noise: bool = True,
-        remove_incomplete: bool = True,
+        self, min_length: int = 5, max_length: int = 10000, min_chinese_ratio: float = 0.0,
+        max_repeat_ratio: float = 0.5, remove_noise: bool = True, remove_incomplete: bool = True
     ):
         self.min_length = min_length
         self.max_length = max_length
@@ -386,8 +355,7 @@ class QualityFilter:
 
         self._stats["total_output"] = len(result)
         logger.info(
-            f"质量过滤完成：输入 {self._stats['total_input']} 条，"
-            f"输出 {self._stats['total_output']} 条，"
+            f"质量过滤完成：输入 {self._stats['total_input']} 条，" f"输出 {self._stats['total_output']} 条，"
             f"过滤 {self._stats['total_input'] - self._stats['total_output']} 条"
         )
         return result
@@ -437,11 +405,8 @@ class CleaningPipeline:
     """组合文本清洗、哈希去重与质量过滤的数据清洗流水线。"""
 
     def __init__(
-        self,
-        cleaner: Optional[TextCleaner] = None,
-        deduper: Optional[DataCleaner] = None,
-        filter: Optional[QualityFilter] = None,
-        text_key: str = "text",
+        self, cleaner: Optional[TextCleaner] = None, deduper: Optional[DataCleaner] = None,
+        filter: Optional[QualityFilter] = None, text_key: str = "text"
     ):
         self.cleaner = cleaner or TextCleaner()
         self.deduper = deduper or DataCleaner()
@@ -450,10 +415,11 @@ class CleaningPipeline:
         self._stats: Dict[str, Any] = {}
 
     def process(
-        self,
-        data: List[Dict[str, Any]],
-        output_path: Optional[str] = None,
+        self, data: List[Dict[str, Any]], output_path: Optional[str] = None, *,
+        source_path: Optional[Union[str, Path]] = None
     ) -> List[Dict[str, Any]]:
+        if output_path and source_path is not None:
+            ensure_distinct_paths(source_path, output_path)
         logger.info(f"开始清洗流程，输入数据 {len(data)} 条")
         cleaned = [
             {**item, self.text_key: self.cleaner.clean_text(item[self.text_key])}
@@ -461,7 +427,8 @@ class CleaningPipeline:
             else dict(item)
             for item in data
         ]
-        deduped = self.deduper.deduplicate(cleaned, key=self.text_key, strategy="hash")
+        strategy = "both" if self.deduper.enable_similarity else "hash"
+        deduped = self.deduper.deduplicate(cleaned, key=self.text_key, strategy=strategy)
         filtered = self.quality_filter.filter(deduped, text_key=self.text_key)
 
         deduper_stats = self.deduper.get_stats()
@@ -475,20 +442,21 @@ class CleaningPipeline:
         }
 
         if output_path:
-            self._save_results(filtered, output_path)
+            self._save_results(filtered, output_path, source_path=source_path)
 
         retention = (
             self._stats["output"] / self._stats["input"] * 100 if self._stats["input"] > 0 else 0.0
         )
         logger.info(
-            f"清洗流程完成：输入 {self._stats['input']} 条，"
-            f"输出 {self._stats['output']} 条，保留率 {retention:.2f}%"
+            f"清洗流程完成：输入 {self._stats['input']} 条，" f"输出 {self._stats['output']} 条，保留率 {retention:.2f}%"
         )
         return filtered
 
     @staticmethod
-    def _save_results(data: List[Dict[str, Any]], output_path: str) -> None:
-        write_jsonl(output_path, data)
+    def _save_results(
+        data: List[Dict[str, Any]], output_path: str, *, source_path: Optional[Union[str, Path]] = None
+    ) -> None:
+        write_jsonl(output_path, data, source_path=source_path)
         logger.info(f"清洗结果已保存到: {output_path}")
 
     def get_stats(self) -> Dict[str, Any]:
@@ -507,13 +475,11 @@ if __name__ == "__main__":
     parser.add_argument("--enable-similarity", action="store_true", help="启用相似度去重")
     args = parser.parse_args()
 
-    with open(args.input, "r", encoding="utf-8") as handle:
-        raw_data = [json.loads(line) for line in handle if line.strip()]
-
+    ensure_distinct_paths(args.input, args.output)
+    raw_data = list(iter_jsonl(args.input))
     pipeline = CleaningPipeline(
-        cleaner=TextCleaner(),
-        deduper=DataCleaner(enable_similarity=args.enable_similarity),
-        filter=QualityFilter(min_length=args.min_length, max_length=args.max_length),
+        cleaner=TextCleaner(), deduper=DataCleaner(enable_similarity=args.enable_similarity),
+        filter=QualityFilter(min_length=args.min_length, max_length=args.max_length)
     )
-    result = pipeline.process(raw_data, output_path=args.output)
+    result = pipeline.process(raw_data, output_path=args.output, source_path=args.input)
     print(f"清洗完成：{len(result)} / {len(raw_data)} 条数据")
