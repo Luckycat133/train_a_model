@@ -24,15 +24,15 @@ from src.config import (
     DEFAULT_NUM_LAYERS,
     DEFAULT_TOKENIZER_PATH,
     DEFAULT_WEIGHT_DECAY,
-    MODEL_SAVE_DIR,
-    USE_CHECKPOINT,
-    USE_COMPILE,
-    USE_WEIGHT_TYING,
-    USE_SLIDING_WINDOW,
-    SWA_WINDOW_SIZE,
-    VERSION,
     MLA_LATENT_DIM,
     MLA_NUM_LATENT_HEADS,
+    MODEL_SAVE_DIR,
+    QUICK_SMOKE_PRESET,
+    SWA_WINDOW_SIZE,
+    USE_CHECKPOINT,
+    USE_COMPILE,
+    USE_SLIDING_WINDOW,
+    USE_WEIGHT_TYING,
 )
 from src.logger import get_logger
 
@@ -61,33 +61,10 @@ def _clean_before_run(model_save_dir: str, clean_plots: bool = True) -> None:
 
 
 def _apply_quick_preset(args: argparse.Namespace) -> None:
-    """Apply a deterministic, CPU-friendly smoke-training configuration."""
+    """Apply the deterministic CPU-friendly smoke preset when ``--quick`` is set."""
     if not args.quick:
         return
-
-    if args.train_file == "dataset/train_data_train.jsonl":
-        args.train_file = "examples/quick_train.jsonl"
-    if args.model_save_dir == MODEL_SAVE_DIR:
-        args.model_save_dir = "quick_runs"
-
-    args.context_length = 32
-    args.d_model = 32
-    args.nhead = 4
-    args.num_layers = 1
-    args.dim_feedforward = 64
-    args.num_workers = 0
-    if args.seed is None:
-        args.seed = 42
-    args.batch_size = 1
-    args.epochs = 1
-    args.accumulation_steps = 1
-    args.checkpoint_every = 1
-    args.use_amp = False
-    args.use_checkpoint = False
-    args.use_compile = False
-    args.auto_resume = False
-    args.night_mode = False
-    args.window_size = 32
+    QUICK_SMOKE_PRESET.apply_to_namespace(args, default_save_dir=MODEL_SAVE_DIR)
 
 
 def main() -> None:
@@ -143,10 +120,8 @@ def main() -> None:
     # Stable convenience aliases documented in README
     parser.add_argument("--quick", action="store_true",
                         help="Run a one-epoch CPU-friendly smoke experiment")
-    parser.add_argument("--train", dest="train_file",
-                        help="Alias for --train_file")
-    parser.add_argument("--save_dir", dest="model_save_dir",
-                        help="Alias for --model_save_dir")
+    parser.add_argument("--train", dest="train_file", help="Alias for --train_file")
+    parser.add_argument("--save_dir", dest="model_save_dir", help="Alias for --model_save_dir")
     parser.add_argument("--resume", action="store_true",
                         help="Resume automatically from the newest checkpoint")
 
@@ -157,8 +132,7 @@ def main() -> None:
                         help="Delete old logs/plots before starting")
 
     # Config file - parse first to get config path
-    parser.add_argument("--config", type=str, default=None,
-                        help="Path to YAML config file")
+    parser.add_argument("--config", type=str, default=None, help="Path to YAML config file")
 
     config_probe, _ = parser.parse_known_args()
     if config_probe.config:
@@ -170,27 +144,15 @@ def main() -> None:
             parser.error("Unknown config keys: " + ", ".join(unknown_keys))
         parser.set_defaults(**config_overrides)
 
-    # Parse the complete CLI after applying YAML defaults. Explicit CLI flags win.
     args = parser.parse_args()
     _apply_quick_preset(args)
     if args.resume:
         args.auto_resume = True
 
-    # Import the training stack only when a training run actually starts.
-    # This keeps --help and CLI contract tests lightweight.
-    import torch
     from src.trainer import train_model
+    from src.training.runtime import resolve_device
 
-    if args.no_cuda:
-        device = torch.device("cpu")
-    else:
-        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            device = torch.device("mps")
-        elif torch.cuda.is_available():
-            device = torch.device("cuda")
-        else:
-            device = torch.device("cpu")
-
+    device = resolve_device(no_cuda=args.no_cuda)
     if args.clean_before_run:
         _clean_before_run(args.model_save_dir)
 

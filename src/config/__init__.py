@@ -23,6 +23,17 @@ USE_GRADIENT_CHECKPOINTING = False
 GRADIENT_CHECKPOINTING_RATIO = 1.0
 
 try:
+    from src.model_config import (
+        ModelArchitectureConfig,
+        QUICK_SMOKE_ARCHITECTURE,
+        QUICK_SMOKE_PRESET,
+        TrainingPreset,
+    )
+except ImportError:
+    ModelArchitectureConfig = TrainingPreset = None
+    QUICK_SMOKE_ARCHITECTURE = QUICK_SMOKE_PRESET = None
+
+try:
     from src.config.schema import (
         ExperimentConfig,
         PretrainConfig,
@@ -54,6 +65,10 @@ except ImportError:
     load_and_validate_config = create_config_template = None
 
 __all__ = [
+    "ModelArchitectureConfig",
+    "TrainingPreset",
+    "QUICK_SMOKE_ARCHITECTURE",
+    "QUICK_SMOKE_PRESET",
     "ExperimentConfig",
     "PretrainConfig",
     "SFTConfig",
