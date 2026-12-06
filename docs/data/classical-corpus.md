@@ -66,6 +66,7 @@ python scripts/pretrain_classical.py train --packed ./sealed_corpus/packed --out
 ## 许可、清洗启发式与 LSH 漏检边界
 
 - 来源为 [chinese-poetry](https://github.com/chinese-poetry/chinese-poetry)、[NiuTrans Classical-Modern](https://github.com/NiuTrans/Classical-Modern) 和 [Kanripo](https://github.com/kanripo) 中已固定版本的文本；逐来源许可、revision、原文与变换记录保留在数据库和快照清单中。
+- 摄入安全：`ingest_tree` 新增上游 Git 固定树文件归属检查，未跟踪/忽略但匹配语料模式的文件不得冒用 `repo@revision` 身份；真实 fixture 回归通过（合成 Git 提交后新增未跟踪古文文件，摄入拒绝并整体回滚）。实际封存 v2 的 25 来源 24154 个不同原文件路径全部核对在其固定上游树中，无需更换数据/重启训练。
 - 清洗为启发式规则，不能保证所有译文、版本校注或录入错误均已识别。来源许可与清洗记录须随语料保留。
 - 近重复流程参考 [DataTrove MinHash](https://github.com/huggingface/datatrove/blob/main/src/datatrove/pipeline/dedup/minhash.py)（字符 n-gram，候选经精确 Jaccard ≥0.85 确认）；LSH 可能漏检，不能证明没有任何近重复泄漏。保守隔离会排除含有效正文的整条长文，约 40% 原始字符未进入训练快照，原文仍可复审。
 - 封存的首版数据使用 `classical-clean-v1`；`classical-clean-v2` 补充 HTML 注释隔离及 HTML 变换哈希记录，不修改封存的 v1 数据；快照拒绝混合清洗版本。

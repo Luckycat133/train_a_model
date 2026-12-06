@@ -138,8 +138,13 @@ def ingest_tree(store,kind,root,status='review',paragraphs=False):
     existing={x['source_id']:x for x in store.list_sources()}
     if sid not in existing:store.add_source(sid,url='https://github.com/'+repo,revision=rev,license_name=license_name,status=status,metadata={'kind':kind,'license_evidence':'https://github.com/kanripo' if kind=='kanripo' else 'LICENSE at pinned repository revision'})
     elif existing[sid]['status']!=status:raise ValueError('source approval change requires explicit set_source_status')
+    tracked = set(subprocess.check_output(
+        ['git','ls-tree','-r','--name-only','-z','HEAD'],cwd=root
+    ).decode('utf-8').rstrip('\0').split('\0'))
     count=0
     for r in reader(root):
+        if r['metadata']['path'] not in tracked:
+            raise ValueError('source file is not tracked at the pinned revision: '+r['metadata']['path'])
         if paragraphs:
             count += _ingest_paragraphs(store,sid,r)
             continue

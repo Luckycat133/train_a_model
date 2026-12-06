@@ -46,3 +46,24 @@ def test_paragraph_quarantine_preserves_parent_and_book_identity(tmp_path):
             start,end=row['metadata']['prepared_offsets']
             assert row['original_text']==body[start:end]
         assert any('unresolved_gaiji' in r['flags'] for r in rows)
+
+
+def test_untracked_text_cannot_be_attributed_to_a_pinned_git_revision(tmp_path):
+    import subprocess
+    import pytest
+    from src.corpus.sources import ingest_tree
+    from src.corpus.store import CorpusStore
+    root=tmp_path/'KR2a0001';root.mkdir()
+    def git(*args):
+        return subprocess.run(['git',*args],cwd=root,check=True,capture_output=True)
+    git('init')
+    (root/'KR2a0001_001.txt').write_text('#+TITLE: 史記\n天地玄黃',encoding='utf-8')
+    git('add','KR2a0001_001.txt')
+    git('-c','user.name=Corpus Test','-c','user.email=corpus@example.invalid','commit','-m','fixture')
+    (root/'KR2a0001_002.txt').write_text('#+TITLE: 史記\n冒名新文',encoding='utf-8')
+    db=tmp_path/'data.sqlite3'
+    with pytest.raises(ValueError,match='not tracked'):
+        with CorpusStore(db) as store:
+            ingest_tree(store,'kanripo',root,'approved',paragraphs=True)
+    with CorpusStore(db) as store:
+        assert store.stats()['total_documents']==0
