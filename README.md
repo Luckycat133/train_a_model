@@ -39,7 +39,7 @@ python -m src.run --help
 
 0.9.7 修复 best-fit 数据打包的槽索引和分隔符空间计算，避免满长度文档覆盖先前文档；验证命令：`python -m pytest -q tests/test_packed_dataset_boundaries.py`。
 
-0.10.0 新增用户授权的有界古典语料研究管线（非主 CLI 替换）：目录候选 10148 条并非全部下载；8 个固定来源版本，369917 条原始记录 / 117513562 字符，8131 条隔离（译文 / PUA / 可疑密集校注），361786 条准入，合并后保留 356869 条 / 70949151 字符，原文 SQLite 保留；pack uint16 字符词表 15914，训练 69294909 tokens。真实 CPU 恢复 5 项测试通过；新 GPU 试训与全量训练尚未执行，corpus_audit / cpu_resume / gpu_resume / gpu_pilot 四门禁未全通过，不宣称 GPU 或语言质量通过。不把 loss 下降等同可用语言能力；不提交权重和数据。详见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/data/classical-corpus.md](docs/data/classical-corpus.md)。
+0.10.0 新增用户授权的有界古典语料研究管线（非主 CLI 替换，v2 置顶，v1 历史保留，不提交权重和数据）：v2 语料 25 个固定来源版本，370694 条完整源文记录 / 131033789 原始字符，84757 派生段落，数据库 455451 行（含 1170 provenance_only 父记录），准入 410403 行，v2 快照 400465 条 / 75322172 字符，字符词表 16539，train 74707868 tokens；v1 语料 8 个固定来源版本，369917 条原始记录 / 117513562 字符，合并后保留 356869 条 / 70949151 字符，pack uint16 字符词表 15914，训练 69294909 tokens。四门禁 corpus_audit/cpu_resume/gpu_resume/gpu_pilot 按数据身份及收据通过；GPU 同 source tiny 无重算 FP16 精确恢复状态一致；全量训练从 300 步 checkpoint 继续 RUNNING，目标 9120 updates/74707867 targets，未完成；不宣称 GPU 或语言质量通过，不把 loss 下降等同可用语言能力。详见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/data/classical-corpus.md](docs/data/classical-corpus.md)。
 
 ## 数据格式化
 
@@ -80,29 +80,31 @@ MLA 是现代模式的可选开关，默认架构及已有非 MLA 断点不变�
 
 ## 有界古典语料研究管线（0.10.0）
 
-本管线为用户授权的有界研究管线，非主 CLI 替换，不启动主训练入口，不提交权重和数据。
+本管线为用户授权的有界研究管线，非主 CLI 替换，不启动主训练入口，不提交权重和数据。v2 事实置顶，v1 历史事实保留，详见 [docs/data/classical-corpus.md](docs/data/classical-corpus.md)。
 
-语料目录（引用仅，语料本身不入库）：目录候选 10148 条并非全部下载；8 个固定来源版本，369917 条原始记录 / 117513562 字符；8131 条隔离（译文 / PUA / 可疑密集校注），361786 条准入，经精确 + MinHash 合并后保留 356869 条 / 70949151 字符，原文 SQLite 保留；繁简仅用于指纹，按作品 + 重复簇隔离分割，单轮无放回 tail 覆盖。新训练 pack uint16 字符词表 15914，训练 69294909 tokens。详见 [docs/data/classical-corpus.md](docs/data/classical-corpus.md)。
+v2 语料（当前交付）：25 个固定来源版本，370694 条完整源文记录 / 131033789 原始字符，84757 派生段落；数据库 455451 行（含 1170 provenance_only 父记录），准入 410403 行，quarantine 45048 行含 1170 父记录，不可等同全部是脏数据；catalogue 候选 10148 条并非全文全获取。v2 快照 400465 条 / 75322172 字符（train 392950 / 74314918，validation 4106 / 723264，test 3409 / 283990），字符词表 16539，train 74707868 tokens；原文 + 父子段落位置溯源，Kanripo `--paragraphs` 仅隔离坏段并保持 book work_id，清洗版本族 与同 source 策略一致。
 
-命令边界（`src/corpus/__main__.py` 明确：此 CLI 永不启动训练，`--db` 必填）：
+v1 语料（历史保留）：8 个固定来源版本，369917 条原始记录 / 117513562 字符；合并后保留 356869 条 / 70949151 字符；pack uint16 字符词表 15914，训练 69294909 tokens。
+
+命令边界（`src/corpus/__main__.py` 明确：此 CLI 永不启动训练，`--db` 必填，`--out` 为目录而非 `snapshot.json`）：
 
 ```bash
 python -m src.corpus --db corpus.db ingest --kind poetry --root ./corpus_root --status review
 python -m src.corpus --db corpus.db catalogue --root ./corpus_root
 python -m src.corpus --db corpus.db search "查询关键词" --limit 10
-python -m src.corpus --db corpus.db snapshot --out snapshot.json
+python -m src.corpus --db corpus.db snapshot --out ./sealed_corpus
 python -m src.corpus --db corpus.db stats
 ```
 
-预训练打包与训练（`scripts/pretrain_classical.py`，单 epoch，T4 native FP16）：
+预训练打包与训练（`scripts/pretrain_classical.py`，单 epoch，T4 native FP16；CPU 示例使用 `--tiny`）：
 
 ```bash
 python scripts/pretrain_classical.py pack --corpus ./sealed_corpus
-python scripts/pretrain_classical.py train --packed ./sealed_corpus/packed --out ./run_out --device cpu --max-updates 300
+python scripts/pretrain_classical.py train --packed ./sealed_corpus/packed --out ./run_out --device cpu --tiny --max-updates 300
 python scripts/pretrain_classical.py train --packed ./sealed_corpus/packed --out ./run_out --resume ./run_out/checkpoint_step_....pt
 ```
 
-门禁与质量边界：`pack` 要求密封快照 `classical-training-snapshot-v1` 且分割文件 SHA-256 与清单匹配；`--full-corpus` 要求 corpus_audit / cpu_resume / gpu_resume / gpu_pilot 四门禁全部通过。当前真实 CPU 恢复 5 项测试通过；新 GPU 试训与全量训练尚未执行，四门禁未全通过，不宣称 GPU 或语言质量通过，不把 loss 下降等同可用语言能力。
+门禁与质量边界：`pack` 要求密封快照 `classical-training-snapshot-v1` 且分割文件 SHA-256 与清单匹配；`--full-corpus` 要求四门禁全部通过。新增 `--checkpoint-ratio` 默认 1，允许 0..1，与配置及恢复指纹绑定，GPU 测试尚未完成，不宣称提速（本次 free T4 显存充足显式 0）。四门禁已按数据身份及收据通过；pilot 300 updates/2457600 tokens，226.36 sec，验证 65536 targets NLL 9.839299→5.810269，生成仍重复/语义欠连贯，工程门禁通过不等于语言质量通过。全量从 300 步 checkpoint 继续，目前 RUNNING，未完成；不提交权重和数据。
 
 ## 许可证
 

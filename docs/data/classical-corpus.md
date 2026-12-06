@@ -2,24 +2,31 @@
 
 ## 定位
 
-本管线为用户授权的有界古典语料研究管线，属 0.10.0 新增，**非主训练 CLI 替换**。它不启动 `src.run` 主训练入口，不提交模型权重和语料数据，不把 loss 下降等同可用语言能力。保留已有归档历史定位，归档验收条件不变。
+本管线为用户授权的有界古典语料研究管线，属 0.10.0 新增，**非主训练 CLI 替换**。它不启动 `src.run` 主训练入口，不提交模型权重和语料数据，不把 loss 下降等同可用语言能力。保留已有归档历史定位，归档验收条件不变。v2 事实置顶，v1 历史事实保留。
 
-## 语料事实（2026-12-06）
+## v2 语料事实（2026-12-06，当前交付）
 
-- 目录候选 10148 条，并非全部下载。
-- 8 个固定来源版本：369917 条原始记录 / 117513562 字符。
-- 隔离 8131 条（译文 / PUA / 可疑密集校注）；361786 条准入。
-- 经精确去重 + MinHash 近似去重合并后，保留 356869 条 / 70949151 字符。
-- 原文 SQLite 保留；繁简中文仅用于指纹，不作为训练正文转换依据。
+- 25 个固定来源版本；370694 条完整源文记录 / 131033789 原始字符，84757 派生段落。
+- 数据库共 455451 行（含 1170 条 provenance_only 父记录），准入 410403 行；quarantine 45048 行含 1170 父记录，**不可等同全部是脏数据**。
+- catalogue 候选 10148 条，并非全文全获取。
+- v2 快照 400465 条 / 75322172 字符（train 392950 / 74314918 chars，validation 4106 / 723264，test 3409 / 283990）。
+- 字符词表 16539；train 74707868 tokens。
+- 原文 + 父子段落位置溯源；Kanripo `--paragraphs` 仅隔离坏段，book `work_id` 保持；清洗版本族 必须一致，同 source 策略一致。
+
+## v1 语料事实（历史保留）
+
+- 8 个固定来源版本；369917 条原始记录 / 117513562 字符；8131 条隔离（译文 / PUA / 可疑密集校注），361786 条准入。
+- 经精确去重 + MinHash 近似去重合并后，保留 356869 条 / 70949151 字符；原文 SQLite 保留；繁简中文仅用于指纹，不作为训练正文转换依据。
 - 按作品 + 重复簇隔离划分 train/validation/test；单轮无放回 tail 覆盖。
-- 新训练 pack：uint16 字符词表 15914；训练 69294909 tokens。
+- pack uint16 字符词表 15914；训练 69294909 tokens。
 
 ## 命令与边界
 
-语料目录/封口操作（`src/corpus/__main__.py`：此 CLI 永不启动训练，`--db` 必填）：
+语料目录/封口操作（`src/corpus/__main__.py`：此 CLI 永不启动训练，`--db` 必填，`--out` 为目录而非 `snapshot.json`）：
 
 ```bash
 python -m src.corpus --db corpus.db ingest --kind poetry --root ./corpus_root --status review
+python -m src.corpus --db corpus.db ingest --kind kanripo --root ./KR2a0001 --status review --paragraphs
 python -m src.corpus --db corpus.db catalogue --root ./corpus_root
 python -m src.corpus --db corpus.db search "查询关键词" --limit 10
 python -m src.corpus --db corpus.db snapshot --out ./sealed_corpus
@@ -36,28 +43,40 @@ python scripts/pretrain_classical.py pack --corpus ./sealed_corpus
 python scripts/pretrain_classical.py train --packed ./sealed_corpus/packed --out ./run_out --device cpu --tiny --max-updates 300
 
 # 从检查点续训（需 fingerprint 与源/配置/数据/运行时一致；--full-corpus 要求四门禁全部为 True）
-python scripts/pretrain_classical.py train --packed ./sealed_corpus/packed --out ./run_out --resume ./run_out/checkpoint_step_....pt
+python scripts/pretrain_classical.py train --packed ./sealed_corpus/packed --out ./run_out --device cpu --tiny --resume ./run_out/checkpoint_step_....pt
 ```
+
+- 新增 `--checkpoint-ratio`，默认 1，允许 0..1，与配置及恢复指纹绑定；本轮 T4 已实测不同重算比例；数值和速度证据见下文。
 
 ## 质量门禁与已知边界
 
 - `pack` 要求快照字段 `snapshot == 'classical-training-snapshot-v1'`，并校验 `train/validation/test` SHA-256；不匹配则拒绝打包。
 - `--full-corpus` 要求 `training_approval.json` 中 corpus_audit / cpu_resume / gpu_resume / gpu_pilot 四门禁全部为 True。
-- 当前：真实 CPU 恢复 5 项测试通过；新 GPU 试训与全量训练尚未执行，四门禁未全通过；不宣称 GPU 性能或语言模型质量通过。
+- 四门禁 corpus_audit / cpu_resume / gpu_resume / gpu_pilot 已按数据身份 `70da51b10bfd8e69f5dce3a1c6f9af325fe87b1c074f1cd0b411ff9f9bfcbbf4` 及最终收据通过；GPU 同 source tiny 无重算 FP16，2+2 vs 4 精确恢复，所有状态一致。
+- 源码固定 `2a5d9b66def189b17970223ef8ae0517940fb307`；GitHub Actions 47614296120 三 job 成功；本地 576 项通过、1 项 CUDA-only 跳过（GitHub Actions 47613008419 对历史提交 6eebec4 三 job 成功）。
 - 不提交 `.pt`/`.pth`/`.ckpt` 权重，不提交语料；历史权重清理须在另行授权、备份与协调后完成。
 
-## 相关文档
+## 当前实验状态（2026-12-06）
 
-安装额外语料依赖：`python -m pip install -r requirements-corpus.txt`。
+- v2 模型 125983899 参数；context 256，batch 32，accum 1，本次显存充足显式 `--checkpoint-ratio 0`（代码默认仍 1）。基准 compute 14752 tokens/s，GPU peak 7.472 GiB；对比 v2 ratio 0.5 compute 12629 tokens/s，跨数据基准不宣称严格提速。
+- pilot：300 updates / 2457600 tokens，226.36 sec（含最终 save/eval/generation）；验证 65536 targets，NLL 9.839299 → 5.810269；生成仍重复、语义欠连贯，工程门禁通过不等于语言质量通过。
+- 全量实验：从 300 步 checkpoint 继续完整一遍训练，目标 9120 updates / 74707867 targets，free T4，loop 预算 7200 sec，仍在运行，尚未完成；结果待验收，保持实验状态。
+- 不提交 `.pt`/`.pth`/`.ckpt` 权重，不提交语料；历史权重清理须在另行授权、备份与协调后完成。
+
+## 许可、清洗启发式与 LSH 漏检边界
+
+- 来源为 [chinese-poetry](https://github.com/chinese-poetry/chinese-poetry)、[NiuTrans Classical-Modern](https://github.com/NiuTrans/Classical-Modern) 和 [Kanripo](https://github.com/kanripo) 中已固定版本的文本；逐来源许可、revision、原文与变换记录保留在数据库和快照清单中。
+- 清洗为启发式规则，不能保证所有译文、版本校注或录入错误均已识别。来源许可与清洗记录须随语料保留。
+- 近重复流程参考 [DataTrove MinHash](https://github.com/huggingface/datatrove/blob/main/src/datatrove/pipeline/dedup/minhash.py)（字符 n-gram，候选经精确 Jaccard ≥0.85 确认）；LSH 可能漏检，不能证明没有任何近重复泄漏。保守隔离会排除含有效正文的整条长文，约 40% 原始字符未进入训练快照，原文仍可复审。
+- 封存的首版数据使用 `classical-clean-v1`；`classical-clean-v2` 补充 HTML 注释隔离及 HTML 变换哈希记录，不修改封存的 v1 数据；快照拒绝混合清洗版本。
+
+安装语料依赖：`python -m pip install -r requirements-corpus.txt`。
+
 核查封存快照：`python scripts/audit_classical_snapshot.py --db corpus.db --snapshot ./sealed_corpus --out ./audit.json`。
 
-来源为 [chinese-poetry](https://github.com/chinese-poetry/chinese-poetry)、[NiuTrans](https://github.com/NiuTrans/Classical-Modern) 和 [Kanripo](https://github.com/kanripo) 中已固定版本的文本。逐来源许可、revision、原文与变换记录保留在数据库和快照清单中。
+AMP 溢出会降低缩放并重试同一窗口、恢复 dropout RNG；成功后才计入 token 与学习率更新。预算结束写 `state=paused`，只有整遍覆盖完成才为 `complete`。输入校验与全量门禁在 `python -O` 下仍生效。全量许可须绑定 packed 数据身份，并关联数据核查、CPU/GPU 恢复与正式试训收据。
 
-近重复流程参考 [DataTrove MinHash](https://github.com/huggingface/datatrove/blob/main/src/datatrove/pipeline/dedup/minhash.py)，使用字符 n-gram，候选经精确 Jaccard ≥0.85 确认。LSH 可能漏检，不能证明没有任何近重复泄漏。本轮保守隔离会排除含有效正文的整条长文，约 40% 原始字符未进入训练快照，原文仍可复审。
-
-封存的首版数据使用 `classical-clean-v1`。代码中的 `classical-clean-v2` 补充 HTML 注释隔离及 HTML 变换哈希记录；已核查首版获准记录没有 HTML 注释、script/style 标签，不修改封存数据。后续 v2 摄入应使用新数据库；快照拒绝混合清洗版本。
-
-AMP 溢出会降低缩放并重试同一窗口，恢复 dropout RNG；成功后才计入 token 和学习率更新。预算到期写 `state=paused` 及停止原因；只有整遍覆盖完成才为 `complete`。输入校验与全量门禁在 `python -O` 下仍生效。全量许可还须绑定 packed 数据身份。
+## 相关文档
 
 - [CHANGELOG.md](../../CHANGELOG.md) — 0.10.0 变更记录
 - [EXPERIMENT_REPORT.md](../../EXPERIMENT_REPORT.md) — 工程证据与收尾状态
