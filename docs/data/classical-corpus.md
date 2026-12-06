@@ -53,20 +53,21 @@ python scripts/pretrain_classical.py train --packed ./sealed_corpus/packed --out
 - `pack` 要求快照字段 `snapshot == 'classical-training-snapshot-v1'`，并校验 `train/validation/test` SHA-256；不匹配则拒绝打包。
 - `--full-corpus` 要求 `training_approval.json` 中 corpus_audit / cpu_resume / gpu_resume / gpu_pilot 四门禁全部为 True。
 - 四门禁 corpus_audit / cpu_resume / gpu_resume / gpu_pilot 已按数据身份 `70da51b10bfd8e69f5dce3a1c6f9af325fe87b1c074f1cd0b411ff9f9bfcbbf4` 及最终收据通过；GPU 同 source tiny 无重算 FP16，2+2 vs 4 精确恢复，所有状态一致。
-- 源码固定 `2a5d9b66def189b17970223ef8ae0517940fb307`；GitHub Actions 47614296120 三 job 成功；本地 576 项通过、1 项 CUDA-only 跳过（GitHub Actions 47613008419 对历史提交 6eebec4 三 job 成功）。
+- 源码固定 `2a5d9b66def189b17970223ef8ae0517940fb307`；GitHub Actions 47614296120 三 job 成功；摄入防护版本 `ef46597` 本地回归 577 项通过、1 项 CUDA-only 跳过；Actions 47619192860 三个 job 通过。这是独立的软件侧回归，训练仍固定上述源码（GitHub Actions 47613008419 对历史提交 6eebec4 三 job 成功）。
 - 不提交 `.pt`/`.pth`/`.ckpt` 权重，不提交语料；历史权重清理须在另行授权、备份与协调后完成。
 
 ## 当前实验状态（2026-12-06）
 
 - v2 模型 125983899 参数；context 256，batch 32，accum 1，本次显存充足显式 `--checkpoint-ratio 0`（代码默认仍 1）。基准 compute 14752 tokens/s，GPU peak 7.472 GiB；对比 v2 ratio 0.5 compute 12629 tokens/s，跨数据基准不宣称严格提速。
 - pilot：300 updates / 2457600 tokens，226.36 sec（含最终 save/eval/generation）；验证 65536 targets，NLL 9.839299 → 5.810269；生成仍重复、语义欠连贯，工程门禁通过不等于语言质量通过。
-- 全量实验：从 300 步 checkpoint 继续完整一遍训练，目标 9120 updates / 74707867 targets，free T4，loop 预算 7200 sec，仍在运行，尚未完成；结果待验收，保持实验状态。
+- 全量实验：Colab 免费 GPU 配额耗尽，最后观察到 4225/9120 步、34611099/74707867 tokens；全量未完成，未做最终完整验证集/测试集评估。第 4000 步固定 65536 目标验证 NLL 为 4.253155；4000 步检查点下载失败，可可靠恢复至第 1000 步（8192000 tokens），完整检查点和推理权重另存实验产物。
 - 不提交 `.pt`/`.pth`/`.ckpt` 权重，不提交语料；历史权重清理须在另行授权、备份与协调后完成。
 
 ## 许可、清洗启发式与 LSH 漏检边界
 
 - 来源为 [chinese-poetry](https://github.com/chinese-poetry/chinese-poetry)、[NiuTrans Classical-Modern](https://github.com/NiuTrans/Classical-Modern) 和 [Kanripo](https://github.com/kanripo) 中已固定版本的文本；逐来源许可、revision、原文与变换记录保留在数据库和快照清单中。
 - 摄入安全：`ingest_tree` 新增上游 Git 固定树文件归属检查，未跟踪/忽略但匹配语料模式的文件不得冒用 `repo@revision` 身份；真实 fixture 回归通过（合成 Git 提交后新增未跟踪古文文件，摄入拒绝并整体回滚）。实际封存 v2 的 25 来源 24154 个不同原文件路径全部核对在其固定上游树中，无需更换数据/重启训练。
+- 增补待审数据库：26 个来源全部为 review；805 条完整原文件 / 7537226 原始字符、29701 派生段落，共 30506 行。已独立备份，未进入封存 v2，后续仍需语言质量复核与跨库去重。
 - 清洗为启发式规则，不能保证所有译文、版本校注或录入错误均已识别。来源许可与清洗记录须随语料保留。
 - 近重复流程参考 [DataTrove MinHash](https://github.com/huggingface/datatrove/blob/main/src/datatrove/pipeline/dedup/minhash.py)（字符 n-gram，候选经精确 Jaccard ≥0.85 确认）；LSH 可能漏检，不能证明没有任何近重复泄漏。保守隔离会排除含有效正文的整条长文，约 40% 原始字符未进入训练快照，原文仍可复审。
 - 封存的首版数据使用 `classical-clean-v1`；`classical-clean-v2` 补充 HTML 注释隔离及 HTML 变换哈希记录，不修改封存的 v1 数据；快照拒绝混合清洗版本。

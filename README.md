@@ -39,7 +39,7 @@ python -m src.run --help
 
 0.9.7 修复 best-fit 数据打包的槽索引和分隔符空间计算，避免满长度文档覆盖先前文档；验证命令：`python -m pytest -q tests/test_packed_dataset_boundaries.py`。
 
-0.10.0 新增用户授权的有界古典语料研究管线（非主 CLI 替换，v2 置顶，v1 历史保留，不提交权重和数据）：v2 语料 25 个固定来源版本，370694 条完整源文记录 / 131033789 原始字符，84757 派生段落，数据库 455451 行（含 1170 provenance_only 父记录），准入 410403 行，v2 快照 400465 条 / 75322172 字符，字符词表 16539，train 74707868 tokens；v1 语料 8 个固定来源版本，369917 条原始记录 / 117513562 字符，合并后保留 356869 条 / 70949151 字符，pack uint16 字符词表 15914，训练 69294909 tokens。四门禁 corpus_audit/cpu_resume/gpu_resume/gpu_pilot 按数据身份及收据通过；GPU 同 source tiny 无重算 FP16 精确恢复状态一致；全量训练从 300 步 checkpoint 继续 RUNNING，目标 9120 updates/74707867 targets，未完成；不宣称 GPU 或语言质量通过，不把 loss 下降等同可用语言能力。详见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/data/classical-corpus.md](docs/data/classical-corpus.md)。
+0.10.0 新增用户授权的有界古典语料研究管线（非主 CLI 替换，v2 置顶，v1 历史保留，不提交权重和数据）：v2 语料 25 个固定来源版本，370694 条完整源文记录 / 131033789 原始字符，84757 派生段落，数据库 455451 行（含 1170 provenance_only 父记录），准入 410403 行，v2 快照 400465 条 / 75322172 字符，字符词表 16539，train 74707868 tokens；v1 语料 8 个固定来源版本，369917 条原始记录 / 117513562 字符，合并后保留 356869 条 / 70949151 字符，pack uint16 字符词表 15914，训练 69294909 tokens。四门禁 corpus_audit/cpu_resume/gpu_resume/gpu_pilot 按数据身份及收据通过；GPU 同 source tiny 无重算 FP16 精确恢复状态一致；全量训练从 300 步 checkpoint 继续 RUNNING，目标 9120 updates/74707867 targets，未完成；工程门禁通过，语言质量尚未通过。详见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/data/classical-corpus.md](docs/data/classical-corpus.md)。
 
 ## 数据格式化
 
@@ -104,7 +104,7 @@ python scripts/pretrain_classical.py train --packed ./sealed_corpus/packed --out
 python scripts/pretrain_classical.py train --packed ./sealed_corpus/packed --out ./run_out --resume ./run_out/checkpoint_step_....pt
 ```
 
-门禁与质量边界：`pack` 要求密封快照 `classical-training-snapshot-v1` 且分割文件 SHA-256 与清单匹配；`--full-corpus` 要求四门禁全部通过。新增 `--checkpoint-ratio` 默认 1，允许 0..1，与配置及恢复指纹绑定，GPU 测试尚未完成，不宣称提速（本次 free T4 显存充足显式 0）。四门禁已按数据身份及收据通过；pilot 300 updates/2457600 tokens，226.36 sec，验证 65536 targets NLL 9.839299→5.810269，生成仍重复/语义欠连贯，工程门禁通过不等于语言质量通过。全量从 300 步 checkpoint 继续，目前 RUNNING，未完成；不提交权重和数据。
+门禁与质量边界：`pack` 要求密封快照 `classical-training-snapshot-v1` 且分割文件 SHA-256 与清单匹配；`--full-corpus` 要求四门禁全部通过。新增 `--checkpoint-ratio` 默认 1，允许 0..1，与配置及恢复指纹绑定；本次 free T4 已通过 GPU 恢复验证并实测不同重算比例，显存充足时显式设为 0。四门禁已按数据身份及收据通过；pilot 300 updates/2457600 tokens，226.36 sec，验证 65536 targets NLL 9.839299→5.810269，生成仍重复/语义欠连贯，工程门禁通过不等于语言质量通过。全量从 300 步 checkpoint 继续，免费 Colab GPU 配额中断，实际最后观察 updates=4225/9120、tokens 34611099/74707867，未完成全量，未做最终全量验证集/测试集评估；最近固定 65536 targets 验证 4000 步 NLL 4.253155410289764；实际可靠本地恢复检查点只有 1000 步（8192000 tokens），4000 步下载 74% 失败，不能宣称恢复到 4000。Colab 提示 Cannot connect to GPU backend/usage limits，Manage sessions 无活动，不购买、不切账号、无定时任务；不推测恢复时间，不称全部古文，结果待验收，保持实验状态；不提交权重和数据。
 
 ## 许可证
 

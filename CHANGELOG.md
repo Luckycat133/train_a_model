@@ -12,14 +12,14 @@
 - 有界古典语料研究管线 v2（非主 CLI 替换，不提交权重和数据）：25 个固定来源版本；370694 条完整源文记录 / 131033789 原始字符，84757 派生段落；数据库共 455451 行（含 1170 条 provenance_only 父记录），准入 410403 行，quarantine 45048 行含 1170 父记录，不可等同全部是脏数据；catalogue 候选 10148 条并非全文全获取。
 - v2 快照 400465 条 / 75322172 字符（train 392950 / 74314918 chars，validation 4106 / 723264，test 3409 / 283990），字符词表 16539，train 74707868 tokens；原文 + 父子段落位置溯源，Kanripo `--paragraphs` 仅隔离坏段并保持 book work_id，清洗版本族 与同 source 策略必须一致。
 - 命令边界：`src/corpus` CLI `--out` 为目录而非 `snapshot.json`；CPU 示例使用 `--tiny`；新增 `--checkpoint-ratio` 默认 1，允许 0..1，与配置及恢复指纹绑定，本轮 T4 已实测不同重算比例；数值和速度证据见下文。本次 free T4 显存充足显式 `--checkpoint-ratio 0`；对比 v2 ratio 0.5 compute 12629 tokens/s，跨数据基准不宣称严格提速。
-- 质量状态：源码固定 `2a5d9b66def189b17970223ef8ae0517940fb307`；GitHub Actions 47614296120 三 job 成功；后续摄入防护更新的本地检查为 577 项通过、1 项 CUDA-only 跳过。GPU 同 source tiny 无重算 FP16，2+2 vs 4 精确恢复，所有状态一致（见最终收据）。四门禁 corpus_audit/cpu_resume/gpu_resume/gpu_pilot 按数据身份 `70da51b10bfd8e69f5dce3a1c6f9af325fe87b1c074f1cd0b411ff9f9bfcbbf4` 及收据通过。v2 模型 125983899 参数，context256 batch32 accum1 checkpoint-ratio0；基准 compute14752 tokens/s，GPU peak 7.472 GiB。pilot 300 updates / 2457600 tokens，226.36 sec（含最终 save/eval/generation），验证 65536 targets NLL 9.839299 → 5.810269，生成仍重复/语义欠连贯，工程门禁通过不等于语言质量通过。
+- 质量状态：源码固定 `2a5d9b66def189b17970223ef8ae0517940fb307`；GitHub Actions 47614296120 三 job 成功；摄入防护版本 `ef46597` 本地回归 577 项通过、1 项 CUDA-only 跳过；Actions 47619192860 三个 job 通过。这是独立的软件侧回归，训练仍固定上述源码。GPU 同 source tiny 无重算 FP16，2+2 vs 4 精确恢复，所有状态一致（见最终收据）。四门禁 corpus_audit/cpu_resume/gpu_resume/gpu_pilot 按数据身份 `70da51b10bfd8e69f5dce3a1c6f9af325fe87b1c074f1cd0b411ff9f9bfcbbf4` 及收据通过。v2 模型 125983899 参数，context256 batch32 accum1 checkpoint-ratio0；基准 compute14752 tokens/s，GPU peak 7.472 GiB。pilot 300 updates / 2457600 tokens，226.36 sec（含最终 save/eval/generation），验证 65536 targets NLL 9.839299 → 5.810269，生成仍重复/语义欠连贯，工程门禁通过不等于语言质量通过。
 - 摄入安全：`ingest_tree` 新增上游 Git 固定树文件归属检查，未跟踪/忽略但匹配语料模式的文件不得冒用 `repo@revision` 身份；真实 fixture 回归通过（合成 Git 提交后新增未跟踪古文文件，摄入拒绝并整体回滚）。实际封存 v2 的 25 来源 24154 个不同原文件路径全部核对在其固定上游树中，无需更换数据/重启训练。本改动只加强后续摄入，不改已验收训练版本/CI 历史。
-- 全量实验：从 300 步 checkpoint 继续完整一遍训练，目标 9120 updates / 74707867 targets，free T4，loop 预算 7200 sec，仍在运行，尚未完成；结果待验收，保持实验状态。
+- 全量实验：免费 Colab GPU 配额中断。实际最后观察 updates=4225/9120、tokens 34611099/74707867，未完成全量，未做最终全量验证集/测试集评估；最近固定 65536 targets 验证 4000 步 NLL 4.253155410289764；实际可靠本地恢复检查点只有 1000 步（8192000 tokens），4000 步下载 74% 失败，不能宣称恢复到 4000。Colab 提示 Cannot connect to GPU backend/usage limits，Manage sessions 无活动，不购买、不切账号、无定时任务；不推测恢复时间，结果待验收，保持实验状态。
 - GitHub Actions 47613008419 对 6eebec4 三 job 成功（历史）。语料与权重由实验产物单独保存。
 
 ### v1 历史事实（保留）
 - 有界古典语料研究管线 v1：目录候选 10148 条并非全部下载；8 个固定来源版本，369917 条原始记录 / 117513562 字符；8131 条隔离（译文 / PUA / 可疑密集校注），361786 条准入，经精确 + MinHash 合并后保留 356869 条 / 70949151 字符，原文 SQLite 保留；繁简仅用于指纹，按作品 + 重复簇隔离分割，单轮无放回 tail 覆盖；pack uint16 字符词表 15914，训练 69294909 tokens；`scripts/pretrain_classical.py pack` 要求已密封的 classical-training-snapshot-v1 快照，`train` 仅支持单 epoch，source/config/data/runtime 完整检查点恢复，T4 native FP16。
-- 真实 CPU 恢复 5 项测试通过；新 GPU 试训与全量训练尚未执行，corpus_audit / cpu_resume / gpu_resume / gpu_pilot 四门禁未全通过，不宣称 GPU 或语言质量通过，不把 loss 下降等同可用语言能力。
+- 真实 CPU 恢复 5 项测试通过；新 GPU 试训与全量训练尚未执行，corpus_audit / cpu_resume / gpu_resume / gpu_pilot 四门禁未全通过，工程门禁通过，语言质量尚未通过。
 - 修正 AMP 跳步漏训窗口、事务提前提交与预算结束状态混淆；HTML 清洗 v2 增加注释隔离及变换哈希，不改写封存的 v1 数据。
 - 默认配置更新为 0.10.0，修正此前 0.9.7 发布记录与默认值 0.9.6 的漂移。
 
