@@ -8,6 +8,8 @@ Tests cover:
 - Trainer factory functions
 """
 
+import dataclasses
+import inspect
 from pathlib import Path
 
 import pytest
@@ -45,13 +47,45 @@ class TestModuleStructure:
         assert "GRPOTrainer" in content
 
     def test_base_trainer_has_required_classes(self):
-        """Test that base_trainer.py has required classes."""
+        """Test that base_trainer.py keeps BaseTrainer as an abstract class."""
         content = (TRAINING_SOURCE / "base_trainer.py").read_text()
-        assert "class TrainingConfig" in content
-        assert "class TrainingStats" in content
-        assert "class CheckpointManager" in content
         assert "class BaseTrainer" in content
         assert "abstractmethod" in content
+
+    def test_extracted_config_and_checkpoint_classes_are_public(self):
+        """Test TrainingConfig/TrainingStats/CheckpointManager were extracted to checkpoint_manager and remain importable public classes with real fields and methods."""
+        from src.training.base_trainer import BaseTrainer
+        from src.training.checkpoint_manager import CheckpointManager, TrainingConfig, TrainingStats
+
+        assert inspect.isclass(BaseTrainer) and inspect.isabstract(BaseTrainer)
+        for cls in (TrainingConfig, TrainingStats, CheckpointManager):
+            assert inspect.isclass(cls)
+
+        assert dataclasses.is_dataclass(TrainingConfig)
+        assert dataclasses.is_dataclass(TrainingStats)
+        field_names = {field.name for field in dataclasses.fields(TrainingConfig)}
+        required_fields = [
+            "context_length",
+            "batch_size",
+            "learning_rate",
+            "epochs",
+            "accumulation_steps",
+            "max_grad_norm",
+            "checkpoint_every",
+            "model_save_dir",
+            "use_amp",
+        ]
+        for attr in required_fields:
+            assert attr in field_names, f"Missing field: {attr}"
+        assert callable(TrainingConfig.from_dict)
+        config_from_dict = TrainingConfig.from_dict({"batch_size": 4, "epochs": 3, "use_amp": False})
+        assert config_from_dict.batch_size == 4
+        assert config_from_dict.epochs == 3
+        assert config_from_dict.use_amp is False
+
+        for method in ("save", "load", "find_latest"):
+            method_attr = getattr(CheckpointManager, method)
+            assert inspect.isfunction(method_attr) and callable(method_attr), f"Missing method: {method}"
 
     def test_pretrain_has_causal_lm_trainer(self):
         """Test that pretrain.py has CausalLanguageModelTrainer."""
@@ -104,19 +138,23 @@ class TestBaseTrainerInterface:
             assert method in content, f"Missing method: {method}"
 
     def test_checkpoint_manager_methods(self):
-        """Test CheckpointManager has required methods."""
-        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
-        assert "def save" in content
-        assert "def load" in content
-        assert "def find_latest" in content
+        """Test CheckpointManager has required save/load/find_latest methods on the extracted class."""
+        from src.training.checkpoint_manager import CheckpointManager
+
+        for method in ("save", "load", "find_latest"):
+            assert hasattr(CheckpointManager, method), f"Missing method: {method}"
+            assert callable(getattr(CheckpointManager, method)), f"Method not callable: {method}"
 
 
 class TestTrainingConfig:
     """Test TrainingConfig dataclass."""
 
     def test_config_has_training_attributes(self):
-        """Test TrainingConfig has required training attributes."""
-        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
+        """Test TrainingConfig has required training attributes as real dataclass fields."""
+        from src.training.checkpoint_manager import TrainingConfig
+
+        assert dataclasses.is_dataclass(TrainingConfig)
+        field_names = {field.name for field in dataclasses.fields(TrainingConfig)}
         required_attrs = [
             "context_length",
             "batch_size",
@@ -129,12 +167,16 @@ class TestTrainingConfig:
             "use_amp",
         ]
         for attr in required_attrs:
-            assert attr in content, f"Missing attribute: {attr}"
+            assert attr in field_names, f"Missing attribute: {attr}"
 
     def test_config_from_dict_method(self):
-        """Test TrainingConfig has from_dict method."""
-        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
-        assert "def from_dict" in content
+        """Test TrainingConfig.from_dict is a working classmethod on the real class."""
+        from src.training.checkpoint_manager import TrainingConfig
+
+        assert callable(TrainingConfig.from_dict)
+        config_from_dict = TrainingConfig.from_dict({"learning_rate": 1e-3, "use_amp": False})
+        assert config_from_dict.learning_rate == 1e-3
+        assert config_from_dict.use_amp is False
 
 
 class TestCausalLanguageModelTrainer:

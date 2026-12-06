@@ -38,6 +38,16 @@ The lightweight job was also reproduced in a clean environment containing only `
 
 Formatter alias checks happen before output truncation and preserve ordinary output-open semantics. They do not implement atomic publication or guard against concurrent path replacement; a later conversion error can still leave partial unrelated output.
 
+### Current engineering evidence — 2026-12-06 (0.10.0)
+
+The bounded classical-Chinese corpus research pipeline was added at 0.10.0. It is not a replacement of the main training CLI: it does not start `src.run` training, commits no weights or data, and does not equate loss decrease with usable language ability.
+
+- Corpus facts: 10148 directory candidates, not all downloaded; 8 fixed source versions, 369917 original records / 117513562 characters; 8131 records isolated (translations / PUA / suspicious dense annotation), 361786 admitted; after exact + MinHash dedup, 356869 records / 70949151 characters retained; original SQLite retained. Traditional/simplified Chinese is used only for fingerprinting; splits are isolated by work + duplicate cluster; single-pass without-replacement tail coverage. Training pack: uint16 character vocabulary of 15914; training 69294909 tokens.
+- Commands: `src/corpus/__main__.py` (`ingest/catalogue/search/snapshot/stats`, required `--db`) never starts training; `scripts/pretrain_classical.py pack` requires a sealed `classical-training-snapshot-v1` snapshot with split SHA-256 matching the manifest; `train` supports exactly one epoch, `--resume` restores source/config/data/runtime checkpoints, and T4 runs native FP16.
+- Gates: real CPU resume — 5 tests pass. New GPU trial training and full-pass training have not been executed; the corpus_audit / cpu_resume / gpu_resume / gpu_pilot gates have not all passed. GPU capability and language quality are not claimed.
+
+Existing archive-history positioning is preserved; archive exit criteria are unchanged.
+
 ### Trainer accumulation and resume boundaries
 
 The optional trainer's Accelerate path now uses real `prepare`/`accumulate`, optimizer `step`/`zero_grad` and synchronized scheduler updates. Default accumulation weights each microbatch equally. Callers can supply a positive finite `loss_weight`; the existing SFT `num_tokens` metric is also honored as an explicit denominator. The trainer does not infer arbitrary RL/sample weighting. `current_step` remains a microbatch counter; `optimizer_updates` records parameter-update count separately.

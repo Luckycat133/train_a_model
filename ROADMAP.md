@@ -1,6 +1,6 @@
 # 灵猫墨韵：交付状态与路线图
 
-## 当前维护入口 — 2026-12-05
+## 当前维护入口 — 2026-12-06
 
 当前重构分支定位仍为 **Experimental — Preparing for Archive**。分支在 `2026-11-15` 审查后已完成两轮有界 CPU 工程收敛与职责解耦；下方 `2026-11-15` 矩阵及 `R0–R3` 条目作为历史审查快照保留，不再表示这些基础接口尚未实现。当前工程证据与分层边界统一见 [实验报告](EXPERIMENT_REPORT.md#current-engineering-evidence--2026-11-29)，执行门禁见 [VALIDATION](docs/development/VALIDATION.md)。
 
@@ -13,6 +13,13 @@
   - 公开 `src.run` 入口与 `src/training/` 实验性训练器虽已共享底层 `runtime` 原语，但各自承担 CLI 与原型验证职责，不能包装为已验收的多卡生产训练平台。
   - CI 包含 `baseline`、`tokenizer-id`、`cpu-training` 三项；分支 `1fd15c1` 的 [CI 46256505396](https://github.com/Luckycat133/train_a_model/actions/runs/46256505396) 与 `6f72b3a` 的 [CI 47383504485](https://github.com/Luckycat133/train_a_model/actions/runs/47383504485) 为对应历史提交的运行记录，不替代新提交的检查。
   - 真实授权语料预训练与作品级去重切分、SentencePiece BPE/Unigram 训练验收、CUDA/MPS/多卡分布式执行、`torch.compile` Inductor 实际加速收益、真实偏好语料 RL（DPO/GRPO）闭环质量验收、held-out 语言模型质量指标（G6）以及历史大体积权重清理仍未验收。
+
+### 2026-12-06 — 0.10.0 有界古典语料研究管线（归档前收尾）
+
+新增用户授权的有界古典语料研究管线，非主 CLI 替换，不提交权重和数据；保留已有归档历史定位，归档验收条件不变：
+
+- 语料：目录候选 10148 条并非全部下载；8 个固定来源版本，369917 条原始记录 / 117513562 字符；8131 条隔离（译文 / PUA / 可疑密集校注），361786 条准入，经精确 + MinHash 合并后保留 356869 条 / 70949151 字符，原文 SQLite 保留；繁简仅用于指纹，按作品 + 重复簇隔离分割，单轮无放回 tail 覆盖；pack uint16 字符词表 15914，训练 69294909 tokens。
+- 门禁：真实 CPU 恢复 5 项测试通过；新 GPU 试训与全量训练尚未执行，corpus_audit / cpu_resume / gpu_resume / gpu_pilot 四门禁未全通过，不宣称 GPU 或语言质量通过，不把 loss 下降等同可用语言能力。
 
 ## 历史计划 — 2026-11-15
 

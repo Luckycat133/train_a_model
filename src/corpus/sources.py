@@ -1,0 +1,118 @@
+"""Read pinned, local public-source trees. Never download or execute their code."""
+from __future__ import annotations
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+from opencc import OpenCC
+from .cleaning import clean_text
+
+CANONICAL = OpenCC('t2s')
+POETRY_DIRS = {'全唐诗','宋词','元曲','五代诗词','曹操诗集','楚辞','四书五经','论语','诗经','幽梦影','纳兰性德','蒙学'}
+BOOK_ALIASES = {'daxue':'大学','zhongyong':'中庸','mengzi':'孟子','lunyu':'论语','shijing':'诗经','chuci':'楚辞','youmengying':'幽梦影','guwenguanzhi':'古文观止','qianziwen':'千字文','sanzijing-traditional':'三字经'}
+BOOK_DIRS={'四书五经','论语','诗经','楚辞','幽梦影','蒙学'}
+
+def identity(text):
+    text=CANONICAL.convert(text)
+    return re.sub(r'[\W_]+','',text,flags=re.UNICODE)
+
+def work_id(book='',author='',title='',text=''):
+    key=('book',identity(book)) if book else ('poem',identity(author),identity(title) or identity(text.splitlines()[0] if text else ''))
+    return hashlib.sha256(json.dumps(key,ensure_ascii=False).encode()).hexdigest()
+
+def revision(root):
+    if subprocess.check_output(['git','status','--porcelain','--untracked-files=no'],cwd=root,text=True).strip():
+        raise ValueError('source tree differs from its pinned revision')
+    return subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip()
+
+def safe_files(root,glob):
+    root=Path(root).resolve()
+    for f in sorted(root.rglob(glob)):
+        if '.git' in f.relative_to(root).parts or f.is_symlink() or not f.is_file():continue
+        if not f.resolve().is_relative_to(root):raise ValueError('source path escaped root')
+        yield f
+
+def poetry_records(root):
+    root=Path(root).resolve()
+    def walk(obj,path,idx='',author='',book=''):
+        if isinstance(obj,list):
+            for i,item in enumerate(obj):yield from walk(item,path,f'{idx}/{i}',author,book)
+            return
+        if not isinstance(obj,dict):raise ValueError(f'unrecognized poetry object {path}:{idx}')
+        author=obj.get('author',author);author=author if isinstance(author,str) else ''
+        raw=None
+        for key in ('paragraphs','para','content'):
+            value=obj.get(key)
+            if isinstance(value,str):raw=value;break
+            if isinstance(value,list) and all(isinstance(x,str) for x in value):raw='\n'.join(value);break
+        if raw is None:
+            for field in ('content','paragraphs','para'):
+                if isinstance(obj.get(field),list) and any(isinstance(x,dict) for x in obj[field]):
+                    for i,item in enumerate(obj[field]):
+                        yield from walk(item,path,f'{idx}/{field}/{i}',author,book or obj.get('title',''))
+                    return
+            raw=json.dumps(obj,ensure_ascii=False,sort_keys=True)
+            yield dict(record_id=f'{path}#{idx}',work_id=work_id(book,author,str(obj.get('title','')),raw),original_text=raw,prepared_text=raw,flags=['unrecognized_schema'],metadata={'path':path,'item_index':idx,'book':book,'author':author,'reason':'unrecognized original-text fields retained for review'})
+            return
+        title=obj.get('title') or obj.get('chapter') or ''
+        if not isinstance(title,str):title=''
+        # A tune name alone does not identify an individual ci poem.
+        title=title or (raw.splitlines()[0] if raw else '')
+        yield dict(record_id=f'{path}#{idx}',work_id=work_id(book,author,title,raw),original_text=raw,prepared_text=raw,metadata={'path':path,'item_index':idx,'title':title,'author':author,'book':book})
+    for f in safe_files(root,'*.json'):
+        rel=f.relative_to(root);parts=rel.parts
+        if len(parts)<2 or parts[0] not in POETRY_DIRS:continue
+        if any(x in ('error','rank','strains') for x in parts) or f.name.startswith(('author','intro')) or 'preface' in f.name or f.name in ('表面结构字.json','sanzijing-new.json'):continue
+        book=BOOK_ALIASES.get(f.stem,f.stem) if parts[0] in BOOK_DIRS else ''
+        obj=json.loads(f.read_text(encoding='utf-8'))
+        blob=hashlib.sha256(f.read_bytes()).hexdigest()
+        for r in walk(obj,str(rel),book=book):r['metadata']['source_blob_sha256']=blob;yield r
+
+def niutrans_records(root):
+    root=Path(root).resolve()
+    for f in safe_files(root/'古文原文','text.txt'):
+        rel=f.relative_to(root);book=rel.parts[1];raw=f.read_text(encoding='utf-8')
+        yield dict(record_id=str(rel),work_id=work_id(book=book),original_text=raw,prepared_text=raw,metadata={'path':str(rel),'book':book,'chapter':'/'.join(rel.parts[2:-1])})
+
+def kanripo_records(root):
+    root=Path(root).resolve()
+    for f in safe_files(root,'*.txt'):
+        if not re.fullmatch(r'KR\d[a-z]\d{4}_\d+\.txt',f.name):continue
+        raw=f.read_text(encoding='utf-8');title=re.search(r'^#\+TITLE:\s*(.+)',raw,re.M)
+        if not title:raise ValueError(f'missing Kanripo title {f}')
+        book=title.group(1).strip();body=re.sub(r'^#.*(?:\n|$)','',raw,flags=re.M)
+        body=re.sub(r'<pb:[^>]+>','',body).replace('¶','')
+        body=re.sub(r'^\*+\s*','',body,flags=re.M)
+        flags=[]
+        if re.search(r'&KR\w+;',body):flags.append('unresolved_gaiji')
+        if re.search(r'/{8,}',body):flags.append('unresolved_layout')
+        yield dict(record_id=f.name,work_id=work_id(book=book),original_text=raw,prepared_text=body,flags=flags,metadata={'path':f.name,'book':book,'source_preprocessing':'mandoku header/page/line markers removed; body and original retained'})
+
+def catalogue_entries(root):
+    root=Path(root).resolve();seen=set()
+    for f in safe_files(root/'KR','*.txt'):
+        for match in re.finditer(r'^\*{2,3}\s+(KR\d[a-z]\d{4})\s+(.+)$',f.read_text(encoding='utf-8'),re.M):
+            code,title=match.groups()
+            if code in seen:continue
+            seen.add(code)
+            yield {'id':code,'title':title,'category':code[:4],'url':'https://github.com/kanripo/'+code,'catalogue_path':str(f.relative_to(root))}
+
+def ingest_tree(store,kind,root,status='review'):
+    root=Path(root).resolve();rev=revision(root)
+    if kind=='poetry':repo='chinese-poetry/chinese-poetry';license_name='MIT';reader=poetry_records
+    elif kind=='niutrans':repo='NiuTrans/Classical-Modern';license_name='MIT';reader=niutrans_records
+    elif kind=='kanripo':repo='kanripo/'+root.name;license_name='CC-BY-SA-4.0';reader=kanripo_records
+    else:raise ValueError(kind)
+    sid=repo+'@'+rev
+    existing={x['source_id']:x for x in store.list_sources()}
+    if sid not in existing:store.add_source(sid,url='https://github.com/'+repo,revision=rev,license_name=license_name,status=status,metadata={'kind':kind,'license_evidence':'https://github.com/kanripo' if kind=='kanripo' else 'LICENSE at pinned repository revision'})
+    elif existing[sid]['status']!=status:raise ValueError('source approval change requires explicit set_source_status')
+    count=0
+    for r in reader(root):
+        c=clean_text(r.pop('prepared_text'));r['metadata']['operations']=c['operations']
+        flags=sorted(set(c['flags']+r.pop('flags',[])))
+        store.ingest(source_id=sid,clean_text=c['text'],pipeline_version=c['version'],flags=flags,**r)
+        count+=1
+        if count%10000==0:print('INGESTED',sid,count,flush=True)
+    return {'source_id':sid,'records':count,'revision':rev,'status':status}

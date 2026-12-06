@@ -1,0 +1,148 @@
+"""可精确恢复的整遍token窗口采样器（NumPy，CPU纯逻辑，不训练）。
+
+API:
+    TokenWindowSampler(n_tokens, context, batch, seed=1729)
+    next_batch(data: np.ndarray) -> (x, y, valid_tokens)
+
+设计:
+- n_windows = ceil((n_tokens - 1) / context)。窗口 i 起点 start = i * context，
+  x = data[start:start+context]（尾部补 0），
+  y = data[start+1:start+context+1]（与 x 一次 shift，尾部补 -100）。
+- 每个预测目标位置 1..n_tokens-1 在整遍恰好消费一次，无放回。
+- 耗尽后 next_batch 抛 StopIteration，不静默重复、不掉尾。
+- state_dict() / load_state_dict() 全为 plain Python 对象（np array 转 list），
+  load 失败原子拒绝，不部分修改实例；恢复后继续得到完全一样的余下 batches。
+- next_epoch() 仅在耗尽后可调用，以固定 seed 显式重置并重建相同顺序。
+- 原始 data 不拷全表，仅按 batch 切片；可接 np.memmap。
+"""
+
+from __future__ import annotations
+
+import random
+from typing import Any, Dict, List, Tuple
+
+import numpy as np
+
+
+class TokenWindowSampler:
+    def __init__(self, n_tokens: int, context: int, batch: int, seed: int = 1729) -> None:
+        if not isinstance(n_tokens, int) or isinstance(n_tokens, bool) or n_tokens < 2:
+            raise ValueError("n_tokens must be an int >= 2")
+        if not isinstance(context, int) or isinstance(context, bool) or context < 1:
+            raise ValueError("context must be an int >= 1")
+        if not isinstance(batch, int) or isinstance(batch, bool) or batch < 1:
+            raise ValueError("batch must be an int >= 1")
+        if not isinstance(seed, int) or isinstance(seed, bool):
+            raise ValueError("seed must be an int")
+
+        self.n_tokens = int(n_tokens)
+        self.context = int(context)
+        self.batch = int(batch)
+        self.seed = int(seed)
+        self.n_windows = (self.n_tokens - 1 + self.context - 1) // self.context  # ceil((n-1)/context)
+
+        self._rng = random.Random(self.seed)
+        self._permutation: List[int] = list(range(self.n_windows))
+        self._rng.shuffle(self._permutation)
+        self._cursor = 0
+
+    @property
+    def remaining(self) -> int:
+        return self.n_windows - self._cursor
+
+    def state_dict(self) -> Dict[str, Any]:
+        """全部为 plain Python 对象，可 weights_only 安全序列化。"""
+        return {
+            "n_tokens": self.n_tokens,
+            "context": self.context,
+            "batch": self.batch,
+            "seed": self.seed,
+            "permutation": [int(v) for v in self._permutation],
+            "cursor": int(self._cursor),
+            "rng_state": self._rng.getstate(),
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """严格校验配置、完整排列与游标；失败不部分修改实例。"""
+        if not isinstance(state, dict):
+            raise ValueError("state_dict must be a dict")
+        required = ("n_tokens", "context", "batch", "seed", "permutation", "cursor", "rng_state")
+        missing = [k for k in required if k not in state]
+        if missing:
+            raise ValueError(f"state_dict missing keys: {missing}")
+
+        n_tokens = state["n_tokens"]
+        context = state["context"]
+        batch = state["batch"]
+        seed = state["seed"]
+        permutation = state["permutation"]
+        cursor = state["cursor"]
+        rng_state = state["rng_state"]
+
+        def _is_int(v: Any) -> bool:
+            return isinstance(v, int) and not isinstance(v, bool)
+
+        if not all(_is_int(v) for v in (n_tokens, context, batch, seed)):
+            raise ValueError("config fields must be ints")
+        if (n_tokens != self.n_tokens or context != self.context
+                or batch != self.batch or seed != self.seed):
+            raise ValueError("state_dict config does not match sampler config")
+
+        n_windows = (n_tokens - 1 + context - 1) // context
+        if not isinstance(permutation, list) or len(permutation) != n_windows:
+            raise ValueError("permutation must be a list of length n_windows")
+        if not all(_is_int(v) for v in permutation):
+            raise ValueError("permutation entries must be ints")
+        if sorted(permutation) != list(range(n_windows)):
+            raise ValueError("permutation must be a complete permutation of 0..n_windows-1")
+
+        if not _is_int(cursor) or not (0 <= cursor <= n_windows):
+            raise ValueError("cursor must be an int in [0, n_windows]")
+
+        # 在临时 RNG 上先验证 rng_state 可恢复，避免部分修改实例
+        probe = random.Random()
+        probe.setstate(rng_state)
+
+        # 全部校验通过后再赋值（原子）
+        self._permutation = [int(v) for v in permutation]
+        self._cursor = int(cursor)
+        self._rng.setstate(rng_state)
+
+    def next_batch(self, data: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if not isinstance(data, np.ndarray):
+            raise TypeError("data must be a numpy ndarray (np.memmap accepted)")
+        if data.ndim != 1 or not np.issubdtype(data.dtype, np.integer):
+            raise ValueError("data must be a one-dimensional integer token array")
+        if len(data) != self.n_tokens:
+            raise ValueError(f"data length {len(data)} != n_tokens {self.n_tokens}")
+        if self._cursor >= self.n_windows:
+            raise StopIteration("all token windows exhausted; call next_epoch() to start a new epoch")
+
+        b = min(self.batch, self.n_windows - self._cursor)
+        window_ids = self._permutation[self._cursor:self._cursor + b]
+        self._cursor += b
+
+        x = np.zeros((b, self.context), dtype=np.int64)
+        y = np.full((b, self.context), -100, dtype=np.int64)
+        valid = np.zeros(b, dtype=np.int64)
+
+        for j, w in enumerate(window_ids):
+            start = int(w) * self.context
+            x_len = min(self.context, self.n_tokens - start)
+            if x_len > 0:
+                x[j, :x_len] = data[start:start + x_len]
+            y_len = min(self.context, self.n_tokens - 1 - start)
+            if y_len > 0:
+                y[j, :y_len] = data[start + 1:start + 1 + y_len]
+            valid[j] = y_len
+
+        return x, y, valid
+
+    def next_epoch(self) -> None:
+        """仅在耗尽后可调用；固定 seed 重建相同顺序。"""
+        if self._cursor < self.n_windows:
+            raise RuntimeError("next_epoch() may only be called after the sampler is exhausted")
+        self._cursor = 0
+        self._rng = random.Random(self.seed)
+        self._permutation = list(range(self.n_windows))
+        self._rng.shuffle(self._permutation)

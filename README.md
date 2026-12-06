@@ -39,6 +39,8 @@ python -m src.run --help
 
 0.9.7 修复 best-fit 数据打包的槽索引和分隔符空间计算，避免满长度文档覆盖先前文档；验证命令：`python -m pytest -q tests/test_packed_dataset_boundaries.py`。
 
+0.10.0 新增用户授权的有界古典语料研究管线（非主 CLI 替换）：目录候选 10148 条并非全部下载；8 个固定来源版本，369917 条原始记录 / 117513562 字符，8131 条隔离（译文 / PUA / 可疑密集校注），361786 条准入，合并后保留 356869 条 / 70949151 字符，原文 SQLite 保留；pack uint16 字符词表 15914，训练 69294909 tokens。真实 CPU 恢复 5 项测试通过；新 GPU 试训与全量训练尚未执行，corpus_audit / cpu_resume / gpu_resume / gpu_pilot 四门禁未全通过，不宣称 GPU 或语言质量通过。不把 loss 下降等同可用语言能力；不提交权重和数据。详见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/data/classical-corpus.md](docs/data/classical-corpus.md)。
+
 ## 数据格式化
 
 `python -m src.data.formatters --input source.json --output formatted.jsonl` 支持 JSON 数组、对象和 JSONL 转换；`--type sentence` 按句输出，`SentenceFormatter(add_metadata=True)` 则保留原字段并新增句子列表及数量。详情见[格式化器用法](docs/data/formats.md#格式化器用法)。
@@ -75,6 +77,32 @@ MLA 是现代模式的可选开关，默认架构及已有非 MLA 断点不变�
 - 最终结论、已知缺口和归档条件：[EXPERIMENT_REPORT.md](EXPERIMENT_REPORT.md)
 - 版本变更记录：[CHANGELOG.md](CHANGELOG.md)
 - 文档总索引与数据/实验指南：[docs/README.md](docs/README.md) · [docs/data/README.md](docs/data/README.md) · [docs/experiments/README.md](docs/experiments/README.md) · [docs/experiments/quickstart.md](docs/experiments/quickstart.md)
+
+## 有界古典语料研究管线（0.10.0）
+
+本管线为用户授权的有界研究管线，非主 CLI 替换，不启动主训练入口，不提交权重和数据。
+
+语料目录（引用仅，语料本身不入库）：目录候选 10148 条并非全部下载；8 个固定来源版本，369917 条原始记录 / 117513562 字符；8131 条隔离（译文 / PUA / 可疑密集校注），361786 条准入，经精确 + MinHash 合并后保留 356869 条 / 70949151 字符，原文 SQLite 保留；繁简仅用于指纹，按作品 + 重复簇隔离分割，单轮无放回 tail 覆盖。新训练 pack uint16 字符词表 15914，训练 69294909 tokens。详见 [docs/data/classical-corpus.md](docs/data/classical-corpus.md)。
+
+命令边界（`src/corpus/__main__.py` 明确：此 CLI 永不启动训练，`--db` 必填）：
+
+```bash
+python -m src.corpus --db corpus.db ingest --kind poetry --root ./corpus_root --status review
+python -m src.corpus --db corpus.db catalogue --root ./corpus_root
+python -m src.corpus --db corpus.db search "查询关键词" --limit 10
+python -m src.corpus --db corpus.db snapshot --out snapshot.json
+python -m src.corpus --db corpus.db stats
+```
+
+预训练打包与训练（`scripts/pretrain_classical.py`，单 epoch，T4 native FP16）：
+
+```bash
+python scripts/pretrain_classical.py pack --corpus ./sealed_corpus
+python scripts/pretrain_classical.py train --packed ./sealed_corpus/packed --out ./run_out --device cpu --max-updates 300
+python scripts/pretrain_classical.py train --packed ./sealed_corpus/packed --out ./run_out --resume ./run_out/checkpoint_step_....pt
+```
+
+门禁与质量边界：`pack` 要求密封快照 `classical-training-snapshot-v1` 且分割文件 SHA-256 与清单匹配；`--full-corpus` 要求 corpus_audit / cpu_resume / gpu_resume / gpu_pilot 四门禁全部通过。当前真实 CPU 恢复 5 项测试通过；新 GPU 试训与全量训练尚未执行，四门禁未全通过，不宣称 GPU 或语言质量通过，不把 loss 下降等同可用语言能力。
 
 ## 许可证
 
