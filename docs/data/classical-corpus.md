@@ -1,4 +1,4 @@
-# 古典语料研究管线（0.10.0）
+# 古典语料研究管线（0.10.1）
 
 ## 定位
 
@@ -48,6 +48,24 @@ python scripts/pretrain_classical.py train --packed ./sealed_corpus/packed --out
 
 - 新增 `--checkpoint-ratio`，默认 1，允许 0..1，与配置及恢复指纹绑定；本轮 T4 已实测不同重算比例；数值和速度证据见下文。
 
+## Drive 自动检查点（0.10.1）
+
+使用独立[续训入口](../../scripts/pretrain_classical_durable.py)与 [Drive 保存模块](../../scripts/drive_checkpointing.py)，原训练入口、模型和采样器保持冻结版本。软件 0.10.1 不会更改训练源码 `2a5d9b66def189b17970223ef8ae0517940fb307`、数据身份、词表或恢复指纹。
+
+每 250 步同步上传完整模型、优化器、调度器、AMP scaler、采样位置和 RNG 状态。上传采用分块续传与固定文件身份；服务端大小和 MD5 与本地一致后，才提交完成标志。保存失败抛错，训练不再继续推进；旧检查点保留，不依赖人工下载或临时盘上的 `latest.json` 确认持久保存。
+
+恢复时查询同运行、同指纹的已完成云端记录，选择最新候选，下载后再次校验 SHA-256。最新候选损坏则记录原因并回退更早完好点。突发终止仍可能重跑最后最多 250 步及在途保存覆盖的进度，不能保证未保存进度零丢失。
+
+真实云端验收已在用户明确授权后的 Colab `torch 2.14.1+cpu` 上通过：70237-byte 完整 tiny Transformer 检查点上传后核对服务端大小/MD5，删除本地测试文件，由新 Store 查询、下载并校验 SHA-256；2+2 步恢复与连续 4 步的模型、优化器、调度器、scaler、采样器、Python/NumPy/CPU RNG 和计数精确一致。这是实际 Drive API 调用，不是本地 fake transport。
+
+真实第 1000 步检查点也已从原 19 分卷恢复并核对 SHA-256，再由新 Store 上传为 1513318411-byte 单文件；独立 Drive 连接器读回大小与 MD5 一致。SHA-256：`80cfd93cd4ade3bb91e1c630b6d2f1e2794a52196a9ec465ac50162312207a23`；MD5：`49b72bb94868342e1a84257d0176f62b`。它仍是第 1000 步恢复点，不是第 4225 步权重。
+
+本地新增 16 项协议与冻结 runner 集成回归，包含上传失败停止、参数别名绕过拒绝、缓存源码混用拒绝以及 HTTP 重试 jitter 不改变训练随机流。整套 593 项通过、1 项 CUDA-only 跳过，退出 0，另有 2 条已有 SyntaxWarning。
+
+GPU 重连仍提示 usage limits，全量续训尚未启动；新 notebook 固定训练源 `2a5d9b6`，通过 Drive API 自动恢复和每 250 步同步校验。CPU 可验证准备与云端保存步骤，GPU 门禁阻止在 CPU 上启动大模型训练。上述 CPU 验收不替代 GPU 端到端验收。没有创建后台自动化、购买算力或切换账号。
+
+续训入口的 `--runner` 须指向冻结源码，`--runner-sha256` 须匹配原文件；`--local-out`、恢复点及保存间隔由适配器统一管理，不应在透传训练参数中再次指定。查看完整参数：`python scripts/pretrain_classical_durable.py --help`。
+
 ## 质量门禁与已知边界
 
 - `pack` 要求快照字段 `snapshot == 'classical-training-snapshot-v1'`，并校验 `train/validation/test` SHA-256；不匹配则拒绝打包。
@@ -80,7 +98,7 @@ AMP 溢出会降低缩放并重试同一窗口、恢复 dropout RNG；成功后�
 
 ## 相关文档
 
-- [CHANGELOG.md](../../CHANGELOG.md) — 0.10.0 变更记录
+- [CHANGELOG.md](../../CHANGELOG.md) — 0.10.1 与历史变更记录
 - [EXPERIMENT_REPORT.md](../../EXPERIMENT_REPORT.md) — 工程证据与收尾状态
 - [ROADMAP.md](../../ROADMAP.md) — 交付状态与路线图
 - [README.md](../../README.md) — 主 CLI 与快速验证入口

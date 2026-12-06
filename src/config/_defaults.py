@@ -1,7 +1,7 @@
 """Shared defaults for the package and standalone configuration entry points."""
 
 # ─── Version ─────────────────────────────────────────────────────────────────
-VERSION = "0.10.0"
+VERSION = "0.10.1"
 
 # ─── Model Architecture ──────────────────────────────────────────────────────
 DEFAULT_D_MODEL = 768

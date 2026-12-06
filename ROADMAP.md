@@ -14,6 +14,13 @@
   - CI 包含 `baseline`、`tokenizer-id`、`cpu-training` 三项；分支 `1fd15c1` 的 [CI 46256505396](https://github.com/Luckycat133/train_a_model/actions/runs/46256505396) 与 `6f72b3a` 的 [CI 47383504485](https://github.com/Luckycat133/train_a_model/actions/runs/47383504485) 为对应历史提交的运行记录，不替代新提交的检查。
   - 真实授权语料预训练与作品级去重切分、SentencePiece BPE/Unigram 训练验收、CUDA/MPS/多卡分布式执行、`torch.compile` Inductor 实际加速收益、真实偏好语料 RL（DPO/GRPO）闭环质量验收、held-out 语言模型质量指标（G6）以及历史大体积权重清理仍未验收。
 
+### 2026-12-06 — 0.10.1 Drive 自动检查点
+
+- 独立[续训入口](scripts/pretrain_classical_durable.py) 每 250 步同步保存完整状态；Drive API 服务端大小和 MD5 校验通过后提交完成标志。失败停止继续训练，已保存旧点保留。
+- 查询同运行、同指纹的最新云端完成记录；下载 SHA-256 校验失败时回退更早完好点并记录原因。突发终止仍可能重跑最后最多 250 步及在途保存覆盖的进度，未承诺零丢失。
+- 原训练源码仍固定 `2a5d9b66def189b17970223ef8ae0517940fb307`，不改模型、采样器与恢复指纹。真实 Colab CPU 云端保存/下载及 2+2 vs 4 全状态精确恢复已通过；第 1000 步完整检查点已按新流程上传并由独立 Drive 连接器读回核对。本地整套 593 项通过、1 项 CUDA-only 跳过（2 条已有 SyntaxWarning）。
+- GPU 重连仍提示 usage limits，全量续训尚未启动；CPU 云端通过不替代 GPU 端到端验收。没有新增后台自动化、付费算力或账号切换。
+
 ### 2026-12-06 — 0.10.0 有界古典语料研究管线（归档前收尾）
 
 新增用户授权的有界古典语料研究管线，非主 CLI 替换，不提交权重和数据；保留已有归档历史定位，归档验收条件不变。v2 事实置顶，v1 历史事实保留：

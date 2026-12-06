@@ -38,6 +38,18 @@ The lightweight job was also reproduced in a clean environment containing only `
 
 Formatter alias checks happen before output truncation and preserve ordinary output-open semantics. They do not implement atomic publication or guard against concurrent path replacement; a later conversion error can still leave partial unrelated output.
 
+### Drive checkpoint adapter — 2026-12-06 (0.10.1)
+
+The separate [durable resume entry](scripts/pretrain_classical_durable.py) synchronously publishes a complete checkpoint every 250 updates through the Drive API. A checkpoint becomes discoverable as complete only after the server size and MD5 match the local file. Save failure raises before further training; older checkpoints are retained. Recovery selects the newest complete record for the same run and fingerprint, checks downloaded SHA-256, and records rejection and fallback when a newer object is corrupt.
+
+The adapter wraps `torch.save` only inside one training process. It does not change the frozen training source `2a5d9b66def189b17970223ef8ae0517940fb307`, model, sampler, or checkpoint fingerprint; software version 0.10.1 is separate from the training identity. Abrupt termination can still require repeating the last interval of up to 250 updates and progress covered by an in-flight save. This is not a zero-loss guarantee.
+
+Validation: 16 new protocol and frozen-runner integration regressions cover upload-failure stop, argument-alias bypass refusal, cached-source mixing refusal, and preservation of the training random stream across HTTP retry jitter. The complete local suite passed 593 tests, with 1 CUDA-only test skipped and 2 pre-existing SyntaxWarnings (exit 0).
+
+After explicit user authorization, a real Colab `torch 2.14.1+cpu` session uploaded a 70237-byte complete tiny Transformer checkpoint, matched Drive server size/MD5, deleted the local test file, and restored through a new Store with downloaded SHA-256 verification. Split 2+2 updates exactly matched continuous 4-update model, optimizer, scheduler, scaler, sampler, Python/NumPy/CPU RNG and counters. This used the real Drive API, not the fake protocol transport. The original 19 parts were also restored and SHA-256 checked, then the real step-1000 checkpoint was published as a 1513318411-byte single file through the new Store; an independent Drive connector confirmed size and MD5. Its SHA-256 is `80cfd93cd4ade3bb91e1c630b6d2f1e2794a52196a9ec465ac50162312207a23`; MD5 is `49b72bb94868342e1a84257d0176f62b`.
+
+A GPU reconnect still reports usage limits; full training has not resumed. CPU cloud validation does not establish the GPU end-to-end path. No background automation, paid compute, or account switch was added. The 4225-step observation and durable step-1000 recovery point below remain unchanged.
+
 ### Current engineering evidence — 2026-12-06 (0.10.0)
 
 The bounded classical-Chinese corpus research pipeline at 0.10.0 is not a replacement of the main training CLI: it does not start `src.run` training, commits no weights or data, and does not equate loss decrease with usable language ability. The v1 snapshot is retained as historical evidence.

@@ -39,6 +39,10 @@ python -m src.run --help
 
 0.9.7 修复 best-fit 数据打包的槽索引和分隔符空间计算，避免满长度文档覆盖先前文档；验证命令：`python -m pytest -q tests/test_packed_dataset_boundaries.py`。
 
+0.10.1 新增[自动 Drive 检查点续训入口](scripts/pretrain_classical_durable.py)：每 250 步上传完整状态，服务端大小和 MD5 核对通过后才确认保存；失败即停止继续训练。恢复时选择同指纹的最新完好云端检查点，下载 SHA-256 不符则回退并记录原因。旧点保留；突发终止仍可能重跑最后一个保存间隔及在途保存覆盖的进度。
+
+真实 Colab CPU 已通过 Drive 上传、服务端校验、删除本地副本后重新下载和精确 2+2 步恢复；第 1000 步完整检查点也已用新流程上传并独立读回核对。本地整套 593 项通过、1 项 CUDA-only 跳过。免费 GPU 重连仍提示 usage limits，全量续训尚未启动；CPU 验收不代表 GPU 端到端已通过。适配器保持训练源 `2a5d9b6` 和原恢复指纹。用法与边界见 [Drive 自动检查点](docs/data/classical-corpus.md#drive-自动检查点0101)。
+
 0.10.0 新增用户授权的有界古典语料研究管线：v2 保存 25 个固定来源版本、370694 条完整源文 / 131033789 原始字符，另保留 84757 派生段落。清洗去重后封存 400465 条 / 75322172 字符，训练分区为 74707868 tokens，字符词表 16539。四项工程门禁通过，生成仍重复、语义欠连贯。
 
 全量训练状态：Colab 免费 GPU 配额耗尽，最后观察到 4225/9120 步、34611099/74707867 tokens；全量未完成，未做最终完整验证集/测试集评估。第 4000 步固定 65536 目标验证 NLL 为 4.253155；4000 步检查点下载失败，可可靠恢复至第 1000 步（8192000 tokens），完整检查点和推理权重另存实验产物。
@@ -82,7 +86,7 @@ MLA 是现代模式的可选开关，默认架构及已有非 MLA 断点不变�
 - 版本变更记录：[CHANGELOG.md](CHANGELOG.md)
 - 文档总索引与数据/实验指南：[docs/README.md](docs/README.md) · [docs/data/README.md](docs/data/README.md) · [docs/experiments/README.md](docs/experiments/README.md) · [docs/experiments/quickstart.md](docs/experiments/quickstart.md)
 
-## 有界古典语料研究管线（0.10.0）
+## 有界古典语料研究管线（0.10.1）
 
 本管线为用户授权的有界研究管线，非主 CLI 替换，不启动主训练入口，不提交权重和数据。v2 事实置顶，v1 历史事实保留，详见 [docs/data/classical-corpus.md](docs/data/classical-corpus.md)。
 
