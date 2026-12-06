@@ -25,3 +25,24 @@ class SourcesTest(unittest.TestCase):
  def test_canonical_work_shared_across_script(self):
   self.assertEqual(work_id(book='論語'),work_id(book='论语'))
 if __name__=='__main__':unittest.main()
+
+
+def test_paragraph_quarantine_preserves_parent_and_book_identity(tmp_path):
+    from src.corpus.sources import _ingest_paragraphs
+    from src.corpus.store import CorpusStore
+    body='天地玄黃\n\nbad &KR123;\n\n宇宙洪荒'
+    record={'record_id':'book_001.txt','work_id':'book','original_text':'#+TITLE: book\n'+body,'prepared_text':body,'metadata':{'book':'book'}}
+    with CorpusStore(tmp_path/'paragraph.sqlite3') as store:
+        store.add_source('s',url='https://example.org',revision='fixed',license_name='MIT',status='approved')
+        assert _ingest_paragraphs(store,'s',record)==4
+        rows=list(store.iter_documents());admitted=list(store.iter_documents(admitted_only=True))
+        assert {r['clean_text'] for r in admitted}=={'天地玄黃','宇宙洪荒'}
+        assert {r['work_id'] for r in rows}=={'book'}
+        parent=next(r for r in rows if r['flags']==['provenance_only'])
+        assert parent['original_text']==record['original_text']
+        for row in rows:
+            if row==parent:continue
+            assert row['metadata']['parent_doc_id']==parent['doc_id']
+            start,end=row['metadata']['prepared_offsets']
+            assert row['original_text']==body[start:end]
+        assert any('unresolved_gaiji' in r['flags'] for r in rows)

@@ -89,3 +89,14 @@ def test_optimized_python_still_enforces_full_gate(tmp_path):
  data=fixture(tmp_path)
  r=subprocess.run([sys.executable,'-O',str(SCRIPT),*map(str,command(data,tmp_path/'denied',2,'--full-corpus'))],cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
  assert r.returncode!=0 and not list((tmp_path/'denied').glob('checkpoint*.pt'))
+
+
+def test_checkpoint_ratio_is_restored_and_config_drift_refused(tmp_path):
+ data=fixture(tmp_path);out=tmp_path/'no-recompute'
+ run(*command(data,out,1,'--checkpoint-ratio','0'))
+ ck=latest(out)
+ assert json.loads((out/'config.json').read_text())['gradient_checkpointing_ratio']==0
+ run(*command(data,out,20,'--checkpoint-ratio','0','--resume',ck))
+ assert json.loads((out/'result.json').read_text())['pass_complete']
+ run(*command(data,tmp_path/'mismatch',20,'--checkpoint-ratio','.5','--resume',ck),success=False)
+ run(*command(data,tmp_path/'invalid',1,'--checkpoint-ratio','nan'),success=False)

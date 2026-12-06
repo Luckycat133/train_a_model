@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import sqlite3
 import unicodedata
+import re
+from functools import lru_cache
 from opencc import OpenCC
 
 def sha(path):
@@ -26,6 +28,17 @@ def audit(database, snapshot):
     counts = {}
     chars = {}
     conn = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)
+    @lru_cache(maxsize=128)
+    def parent_body(parent_id):
+        parent = conn.execute('SELECT original_text,metadata,source_id,work_id,flags FROM documents WHERE doc_id=?',(parent_id,)).fetchone()
+        if parent is None or json.loads(parent[4]) != ['provenance_only']:
+            raise ValueError('missing provenance parent')
+        body = re.sub(r'^#.*(?:\n|$)','',parent[0],flags=re.M)
+        body = re.sub(r'<pb:[^>]+>','',body).replace('¶','')
+        body = re.sub(r'^\*+\s*','',body,flags=re.M)
+        if hashlib.sha256(body.encode()).hexdigest()!=json.loads(parent[1])['prepared_sha256']:
+            raise ValueError('parent prepared-body hash mismatch')
+        return body,parent[2],parent[3]
     try:
         if not conn.execute('PRAGMA quick_check').fetchone()[0] == 'ok':
             raise ValueError("validation failed: conn.execute('PRAGMA quick_check').fetchone()[0] == 'ok'")
@@ -50,6 +63,13 @@ def audit(database, snapshot):
                     row = conn.execute('SELECT d.clean_text,d.clean_sha256,d.work_id,d.source_id,d.pipeline_version,d.is_quarantined,s.status FROM documents d JOIN sources s USING(source_id) WHERE doc_id=?', (did,)).fetchone()
                     if not row == (text, d['clean_sha256'], d['work_id'], d['source_id'], d['pipeline_version'], 0, 'approved'):
                         raise ValueError(did)
+                    original, metadata = conn.execute('SELECT original_text,metadata FROM documents WHERE doc_id=?',(did,)).fetchone()
+                    metadata = json.loads(metadata)
+                    if 'parent_doc_id' in metadata:
+                        body,source_id,work_id = parent_body(metadata['parent_doc_id'])
+                        start,end = metadata['prepared_offsets']
+                        if original != body[start:end] or source_id != d['source_id'] or work_id != d['work_id']:
+                            raise ValueError('paragraph provenance mismatch: '+did)
                     if not d['source_id'] in registry:
                         raise ValueError("validation failed: d['source_id'] in registry")
                     if not hashlib.sha256(text.encode()).hexdigest() == d['clean_sha256']:

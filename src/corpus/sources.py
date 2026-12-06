@@ -98,7 +98,37 @@ def catalogue_entries(root):
             seen.add(code)
             yield {'id':code,'title':title,'category':code[:4],'url':'https://github.com/kanripo/'+code,'catalogue_path':str(f.relative_to(root))}
 
-def ingest_tree(store,kind,root,status='review'):
+def _ingest_paragraphs(store, sid, record):
+    """Retain the source file, then quarantine individual prepared paragraphs.
+
+    Segment offsets refer to the prepared body; the full original is retained
+    by parent_doc_id. Work identity remains book-level for split isolation.
+    """
+    raw = record['original_text']
+    body = record['prepared_text']
+    pipeline = clean_text('')['version'] + '+kanripo-paragraph-v1'
+    parent = store.ingest(source_id=sid, record_id=record['record_id']+'#original',
+        work_id=record['work_id'], original_text=raw, clean_text=None,
+        pipeline_version=pipeline, flags=['provenance_only'],
+        metadata={**record['metadata'], 'prepared_sha256':hashlib.sha256(body.encode()).hexdigest()})
+    count = 1
+    for match in re.finditer(r'\S[\s\S]*?(?=\n[ \t]*\n|\Z)', body):
+        text = match.group()
+        cleaned = clean_text(text)
+        flags = set(cleaned['flags'])
+        if re.search(r'&KR\w+;',text):flags.add('unresolved_gaiji')
+        if re.search(r'/{8,}',text):flags.add('unresolved_layout')
+        store.ingest(source_id=sid,
+            record_id=f"{record['record_id']}#paragraph:{match.start()}:{match.end()}",
+            work_id=record['work_id'], original_text=text, clean_text=cleaned['text'],
+            pipeline_version=pipeline, flags=sorted(flags),
+            metadata={'parent_doc_id':parent, 'original_scope':'prepared-paragraph',
+                'prepared_offsets':[match.start(),match.end()], 'operations':cleaned['operations']})
+        count += 1
+    return count
+
+def ingest_tree(store,kind,root,status='review',paragraphs=False):
+    if paragraphs and kind!='kanripo':raise ValueError('paragraph mode currently supports Kanripo only')
     root=Path(root).resolve();rev=revision(root)
     if kind=='poetry':repo='chinese-poetry/chinese-poetry';license_name='MIT';reader=poetry_records
     elif kind=='niutrans':repo='NiuTrans/Classical-Modern';license_name='MIT';reader=niutrans_records
@@ -110,6 +140,9 @@ def ingest_tree(store,kind,root,status='review'):
     elif existing[sid]['status']!=status:raise ValueError('source approval change requires explicit set_source_status')
     count=0
     for r in reader(root):
+        if paragraphs:
+            count += _ingest_paragraphs(store,sid,r)
+            continue
         c=clean_text(r.pop('prepared_text'));r['metadata']['operations']=c['operations']
         flags=sorted(set(c['flags']+r.pop('flags',[])))
         store.ingest(source_id=sid,clean_text=c['text'],pipeline_version=c['version'],flags=flags,**r)

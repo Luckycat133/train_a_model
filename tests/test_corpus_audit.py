@@ -39,3 +39,23 @@ def test_source_approval_revocation_invalidates_snapshot(tmp_path):
     db,out=prepare(tmp_path)
     with CorpusStore(db) as store:store.set_source_status('approved','rejected')
     with pytest.raises(ValueError):audit_module.audit(db,out)
+
+
+def test_paragraph_parent_tamper_is_detected(tmp_path):
+    import sqlite3
+    from src.corpus.sources import _ingest_paragraphs
+    db,out=prepare(tmp_path)
+    # Keep one cleaning family, with a distinct, explicitly segmented source.
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE documents SET pipeline_version='classical-clean-v2'")
+    record={'record_id':'book.txt','work_id':'book','original_text':'#+TITLE: book\n天地玄黃\n\n宇宙洪荒','prepared_text':'天地玄黃\n\n宇宙洪荒','metadata':{}}
+    new=tmp_path/'paragraph-sealed'
+    with CorpusStore(db) as store:
+        store.add_source('paragraph',url='https://example.org/p',revision='pinned',license_name='MIT',status='approved')
+        _ingest_paragraphs(store,'paragraph',record)
+        with store.transaction():export_snapshot(store,new)
+    assert audit_module.audit(db,new)['passed']
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE documents SET original_text=original_text || 'tamper' WHERE record_id='book.txt#original'")
+    with pytest.raises(ValueError,match='parent prepared-body hash mismatch'):
+        audit_module.audit(db,new)

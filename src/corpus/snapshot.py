@@ -201,7 +201,7 @@ def _dependency_versions() -> Dict[str, str]:
 def export_snapshot(store, out, seed=SEED_DEFAULT, near_dedup=True):
     out=Path(out)
     if out.exists():raise FileExistsError(f'refusing to overwrite snapshot: {out}')
-    cc=_OpenCC();meta={};exact={};edges=[];pairs=0;pipeline_version=None
+    cc=_OpenCC();meta={};exact={};edges=[];pairs=0;pipeline_version=None;source_pipelines={}
     indexes={n:MinHashLSH(threshold=NEAR_THRESHOLD,num_perm=NUM_PERM,params=(16,4)) for n in (3,5)}
     @lru_cache(maxsize=256)
     def candidate_shingles(doc_id,n):
@@ -211,8 +211,11 @@ def export_snapshot(store, out, seed=SEED_DEFAULT, near_dedup=True):
     for d in store.iter_documents(admitted_only=True):
         _validate_doc(d)
         if d['flags'] or not d['clean_text']:raise ValueError('store admitted quarantined/empty document')
-        if pipeline_version is None:pipeline_version=d["pipeline_version"]
-        elif d["pipeline_version"]!=pipeline_version:raise ValueError("mixed cleaning pipeline versions; use a database with one admitted pipeline version")
+        family=d["pipeline_version"].split("+",1)[0]
+        if pipeline_version is None:pipeline_version=family
+        elif family!=pipeline_version:raise ValueError("mixed cleaning pipeline versions; use a database with one admitted cleaning version")
+        previous=source_pipelines.setdefault(d["source_id"],d["pipeline_version"])
+        if previous!=d["pipeline_version"]:raise ValueError("mixed cleaning strategies within one source")
         did=d['doc_id'];canonical=_canonical_for_exact(d['clean_text'],cc)
         if not canonical:raise ValueError(f'empty canonical document: {did}')
         fp=_sha256(canonical)

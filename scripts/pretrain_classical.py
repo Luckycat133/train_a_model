@@ -135,6 +135,8 @@ def train(args):
     from src.corpus.sampling import TokenWindowSampler
     if min(args.context, args.batch, args.accumulation, args.max_updates, args.eval_batches, args.checkpoint_every, args.eval_every) < 1 or args.seconds <= 0:
         raise ValueError('positive training budgets and dimensions required')
+    if not math.isfinite(args.checkpoint_ratio) or not 0 <= args.checkpoint_ratio <= 1:
+        raise ValueError('checkpoint ratio must be finite and between 0 and 1')
     if args.epochs != 1:
         raise ValueError('this full-pass runner supports exactly one epoch')
     if not args.full_corpus and args.max_updates > 300:
@@ -188,7 +190,7 @@ def train(args):
     sampler = TokenWindowSampler(len(train_data), args.context, args.batch, args.seed)
     planned = math.ceil(sampler.n_windows / (args.batch * args.accumulation))
     arch = dict(vocab_size=len(vocab), d_model=32 if args.tiny else 768, nhead=4 if args.tiny else 12, num_layers=1 if args.tiny else 12, dim_feedforward=64 if args.tiny else 3072, dropout=0.1, max_len=max(1024, args.context), use_weight_tying=True, mode='modern')
-    config = dict(model=arch, context=args.context, batch=args.batch, accumulation=args.accumulation, learning_rate=args.lr, planned_updates=planned, warmup_updates=min(1000, max(1, int(planned * 0.02))), seed=args.seed, precision=str(dtype), source_revision=revision, torch_version=str(torch.__version__), device=device.type, data_identity=data_identity(meta), script_sha256=digest(__file__), sampler_sha256=digest(root / 'src/corpus/sampling.py'), gradient_checkpointing=True)
+    config = dict(model=arch, context=args.context, batch=args.batch, accumulation=args.accumulation, learning_rate=args.lr, planned_updates=planned, warmup_updates=min(1000, max(1, int(planned * 0.02))), seed=args.seed, precision=str(dtype), source_revision=revision, torch_version=str(torch.__version__), device=device.type, data_identity=data_identity(meta), script_sha256=digest(__file__), sampler_sha256=digest(root / 'src/corpus/sampling.py'), gradient_checkpointing=args.checkpoint_ratio > 0, gradient_checkpointing_ratio=args.checkpoint_ratio)
     fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -198,7 +200,8 @@ def train(args):
     if not args.resume and list(out.glob('checkpoint*.pt')):
         raise ValueError('existing checkpoint requires explicit resume')
     model = SimpleTransformer(**arch).to(device)
-    model.gradient_checkpointing = True
+    model.gradient_checkpointing = args.checkpoint_ratio > 0
+    model.set_gradient_checkpointing_ratio(args.checkpoint_ratio)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.1, fused=cuda)
     warmup = config['warmup_updates']
 
@@ -373,6 +376,7 @@ def main():
     q.add_argument('--eval-every', type=int, default=250)
     q.add_argument('--checkpoint-every', type=int, default=2000)
     q.add_argument('--resume')
+    q.add_argument('--checkpoint-ratio', type=float, default=1.0)
     q.add_argument('--tiny', action='store_true')
     a = p.parse_args()
     if a.command == 'pack':
