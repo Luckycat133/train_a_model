@@ -37,6 +37,10 @@ python -m src.run --train your-data.jsonl --resume
 python -m src.run --help
 ```
 
+0.10.2 扩充古文研究数据库：统一库保存 130 个全文来源版本（原 25 个 approved + 新增 105 个 review），共 780782 行。新增两批保留 6413 份完整源文件、63771937 原始字符，全部待审；目录 10148 个条目中已取得固定全文的 KR_ID 为 128 个，不能称已收齐古文。新增 `merge/audit/quality/index` 命令，独立质量覆盖层与全局精确重复索引不改变原文，也不批准新来源进入训练。用法与计数口径见[数据库扩充](docs/data/classical-corpus.md#研究数据库扩充0102)。
+
+本轮软件整套回归已通过（包含同一 SQLite 读快照保护）：Python 3.12 / Torch 2.15，660 项通过、1 项 CUDA-only 跳过，退出 0。统一库全行 SHA、外键、父链偏移核验及质量规则覆盖、精确重复索引流程均已完成；这不等于语言质量批准，也未执行全库近重复去重。新增来源仍全部 review。搜索保留 review 和隔离原文，训练准入单独遵守质量覆盖层；精确计数见[实库核验结果](docs/data/classical-corpus.md#实库工程核验结果)。
+
 0.9.7 修复 best-fit 数据打包的槽索引和分隔符空间计算，避免满长度文档覆盖先前文档；验证命令：`python -m pytest -q tests/test_packed_dataset_boundaries.py`。
 
 0.10.1 新增[自动 Drive 检查点续训入口](scripts/pretrain_classical_durable.py)：每 250 步上传完整状态，服务端大小和 MD5 核对通过后才确认保存；失败即停止继续训练。恢复时选择同指纹的最新完好云端检查点，下载 SHA-256 不符则回退并记录原因。旧点保留；突发终止仍可能重跑最后一个保存间隔及在途保存覆盖的进度。
@@ -86,11 +90,11 @@ MLA 是现代模式的可选开关，默认架构及已有非 MLA 断点不变�
 - 版本变更记录：[CHANGELOG.md](CHANGELOG.md)
 - 文档总索引与数据/实验指南：[docs/README.md](docs/README.md) · [docs/data/README.md](docs/data/README.md) · [docs/experiments/README.md](docs/experiments/README.md) · [docs/experiments/quickstart.md](docs/experiments/quickstart.md)
 
-## 有界古典语料研究管线（0.10.1）
+## 有界古典语料研究管线（0.10.2）
 
-本管线为用户授权的有界研究管线，非主 CLI 替换，不启动主训练入口，不提交权重和数据。v2 事实置顶，v1 历史事实保留，详见 [docs/data/classical-corpus.md](docs/data/classical-corpus.md)。
+本管线为用户授权的有界研究管线，非主 CLI 替换，不启动主训练入口，不提交权重和数据。研究数据库扩充与冻结 v2 训练身份分开，v1/v2 历史事实保留，详见 [docs/data/classical-corpus.md](docs/data/classical-corpus.md)。
 
-v2 语料（当前交付）：25 个固定来源版本，370694 条完整源文记录 / 131033789 原始字符，84757 派生段落；数据库 455451 行（含 1170 provenance_only 父记录），准入 410403 行，quarantine 45048 行含 1170 父记录，不可等同全部是脏数据；catalogue 候选 10148 条并非全文全获取。v2 快照 400465 条 / 75322172 字符（train 392950 / 74314918，validation 4106 / 723264，test 3409 / 283990），字符词表 16539，train 74707868 tokens；原文 + 父子段落位置溯源，Kanripo `--paragraphs` 仅隔离坏段并保持 book work_id，清洗版本族 与同 source 策略一致。
+v2 语料（冻结训练数据）：25 个固定来源版本，370694 条完整源文记录 / 131033789 原始字符，84757 派生段落；数据库 455451 行（含 1170 provenance_only 父记录），准入 410403 行，quarantine 45048 行含 1170 父记录，不可等同全部是脏数据；catalogue 候选 10148 条并非全文全获取。v2 快照 400465 条 / 75322172 字符（train 392950 / 74314918，validation 4106 / 723264，test 3409 / 283990），字符词表 16539，train 74707868 tokens；原文 + 父子段落位置溯源，Kanripo `--paragraphs` 仅隔离坏段并保持 book work_id，清洗版本族 与同 source 策略一致。
 
 v1 语料（历史保留）：8 个固定来源版本，369917 条原始记录 / 117513562 字符；合并后保留 356869 条 / 70949151 字符；pack uint16 字符词表 15914，训练 69294909 tokens。
 
@@ -102,6 +106,13 @@ python -m src.corpus --db corpus.db catalogue --root ./corpus_root
 python -m src.corpus --db corpus.db search "查询关键词" --limit 10
 python -m src.corpus --db corpus.db snapshot --out ./sealed_corpus
 python -m src.corpus --db corpus.db stats
+
+# research.db 须先通过 SQLite backup 从现有库生成独立副本
+# 在独立研究数据库中合并待审来源，再重建质量覆盖层和精确索引
+python -m src.corpus --db research.db merge --incoming additions_review.db
+python -m src.corpus --db research.db audit
+python -m src.corpus --db research.db quality
+python -m src.corpus --db research.db index
 ```
 
 预训练打包与训练（`scripts/pretrain_classical.py`，单 epoch，T4 native FP16；CPU 示例使用 `--tiny`）：

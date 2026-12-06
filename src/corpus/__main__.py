@@ -11,8 +11,22 @@ def main():
  q=sub.add_parser('catalogue');q.add_argument('--root',required=True)
  q=sub.add_parser('search');q.add_argument('query');q.add_argument('--limit',type=int,default=10)
  q=sub.add_parser('snapshot');q.add_argument('--out',required=True)
+ q=sub.add_parser('merge');q.add_argument('--incoming',required=True)
+ sub.add_parser('audit')
+ sub.add_parser('quality')
+ sub.add_parser('index')
  sub.add_parser('stats')
- a=p.parse_args();Path(a.db).parent.mkdir(parents=True,exist_ok=True)
+ a=p.parse_args()
+ if a.command in ('merge','audit','quality','index'):
+  from .merge import merge_database,audit_database,build_exact_index
+  if a.command=='merge':out=merge_database(a.db,a.incoming)
+  elif a.command=='audit':out=audit_database(a.db)
+  elif a.command=='quality':
+   from .quality import audit_quality
+   out=audit_quality(a.db)
+  else:out=build_exact_index(a.db,progress_every=0)
+  print(json.dumps(out,ensure_ascii=False,indent=2));return
+ Path(a.db).parent.mkdir(parents=True,exist_ok=True)
  with CorpusStore(a.db) as store:
   if a.command=='ingest':out=ingest_tree(store,a.kind,a.root,a.status,paragraphs=a.paragraphs)
   elif a.command=='catalogue':

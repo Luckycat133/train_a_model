@@ -17,7 +17,8 @@ API 约定：
   不一致拒绝覆盖；保留原文/清洗 SHA-256、清洗版本、flags、metadata。
   flags 非空默认隔离（quarantine）。
 - iter_documents(admitted_only=False)：按需返回约束键的文档字典迭代器；
-  admitted_only 时仅返回 approved 来源、flags 为空且 clean_text 非空的文档。
+  admitted_only 时仅返回 approved 来源、flags 为空且 clean_text 非空的文档；
+  数据库存在质量覆盖层时还须通过完整性验证，并排除其 candidate_excluded 记录。
 - stats() -> dict：来源/文档统计。
 - search(query, limit=10)：中文 literal 子串检索，参数化 SQL，%/_/单引号均
   按字面处理，不当通配符；返回匹配文档列表。
@@ -136,6 +137,18 @@ class CorpusStore:
 
     # ------------------------------------------------------------------ sources
 
+    def _invalidate_derived(self, *, documents_changed=False):
+        """Invalidate only derived tables, inside the caller's transaction."""
+        tables = {row[0] for row in self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+            "('exact_fingerprints','exact_index_metadata','quality_audit_metadata')")}
+        if 'exact_fingerprints' in tables:
+            self._conn.execute('DELETE FROM exact_fingerprints')
+        if 'exact_index_metadata' in tables:
+            self._conn.execute("INSERT OR REPLACE INTO exact_index_metadata VALUES ('state','stale')")
+        if documents_changed and 'quality_audit_metadata' in tables:
+            self._conn.execute("INSERT OR REPLACE INTO quality_audit_metadata VALUES ('state','stale')")
+
     def add_source(self, source_id, *, url, revision, license_name,
                    status="review", metadata=None):
         if status not in _VALID_STATUSES:
@@ -152,16 +165,21 @@ class CorpusStore:
             (source_id, url, revision, license_name, status,
              "{}" if metadata is None else _dump_json(metadata)),
         )
+        self._invalidate_derived()
         return source_id
 
     def set_source_status(self, source_id, status):
         if status not in _VALID_STATUSES:
             raise ValueError(f"invalid source status: {status!r}")
+        previous = self._conn.execute('SELECT status FROM sources WHERE source_id=?',
+                                      (source_id,)).fetchone()
         cur = self._conn.execute(
             "UPDATE sources SET status = ? WHERE source_id = ?", (status, source_id)
         )
         if cur.rowcount == 0:
             raise ValueError(f"unknown source: {source_id!r}")
+        if previous[0] != status:
+            self._invalidate_derived()
         return status
 
     def list_sources(self) -> list[dict]:
@@ -235,6 +253,7 @@ class CorpusStore:
              orig_sha, clean_sha, pipeline_version, _dump_json(flags_list),
              _dump_json(metadata if metadata is not None else {}), is_quarantined),
         )
+        self._invalidate_derived(documents_changed=True)
         return doc_id
 
     def get_document(self, doc_id):
@@ -275,6 +294,25 @@ class CorpusStore:
 
     def iter_documents(self, admitted_only=False):
         if admitted_only:
+            # Keep overlay existence, validation and text reads in one SQLite
+            # snapshot. The enclosing store/transaction owns commit or rollback.
+            if not self._conn.in_transaction:
+                self._conn.execute('BEGIN')
+            # Old sealed databases have no overlay and retain their contract.
+            # New catalogues must never bypass a stale/missing quality receipt.
+            quality = None
+            if self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                  "AND name IN ('quality_annotations','quality_audit_metadata')").fetchone():
+                from src.corpus.quality import validate_quality
+                quality = validate_quality(self._conn)
+            quality_filter = (
+                "AND EXISTS (SELECT 1 FROM quality_annotations q "
+                "WHERE q.doc_id=d.doc_id AND q.clean_sha256=d.clean_sha256 "
+                "AND q.candidate_excluded=0) "
+                "AND EXISTS (SELECT 1 FROM quality_audit_metadata "
+                "WHERE key='state' AND value='ready') "
+                if quality is not None else ""
+            )
             sql = (
                 "SELECT d.doc_id, d.source_id, d.record_id, d.work_id, "
                 "d.original_text, d.clean_text, d.original_sha256, "
@@ -283,6 +321,7 @@ class CorpusStore:
                 "JOIN sources s ON s.source_id = d.source_id "
                 "WHERE s.status = 'approved' AND d.is_quarantined = 0 "
                 "AND d.clean_text IS NOT NULL AND d.clean_text != '' "
+                + quality_filter +
                 "ORDER BY d.created_at"
             )
         else:
