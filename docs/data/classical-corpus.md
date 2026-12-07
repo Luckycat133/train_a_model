@@ -22,7 +22,28 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q -W error::pytest.PytestR
 
 0.10.3 修复 bundle 已真实上传并核验 MD5，真实 GPU 多分块自动保存闭环随后通过：新进程从服务端重新下载第 1250 步检查点并核验 SHA，继续到 1500 步；保存屏障自动上传 1513318411-byte 完整状态，服务端大小/MD5 核对完成并写入 `complete=true` 后，训练继续，已观察到第 1625 步。独立 Drive 连接器也核对了第 1500 步大小和 MD5。
 
-第 1500 步检查点 SHA-256 为 `686bff9f358668fd4f62dc2bbc4013a24f05b1ac61dcc8929a8de76663e91f14`，MD5 为 `2773872afbf27cc9428d2d19da4a8e62`。本地整套软件、真实 loopback HTTP 四项、真实 GPU 自动保存闭环是分别获得的证据。整轮训练仍在运行；1500 步固定 65536 目标验证 NLL 为 4.782824993，不是最终完整 held-out 评估。旧的 CPU、v2 训练和语料验收历史保留如下。
+第 1500 步检查点 SHA-256 为 `686bff9f358668fd4f62dc2bbc4013a24f05b1ac61dcc8929a8de76663e91f14`，MD5 为 `2773872afbf27cc9428d2d19da4a8e62`。本地整套软件、真实 loopback HTTP 四项、真实 GPU 自动保存闭环是分别获得的证据。该作业随后因 Colab 断开而中断，最新状态见下节；1500 步固定 65536 目标验证 NLL 为 4.782824993，不是最终完整 held-out 评估。旧的 CPU、v2 训练和语料验收历史保留如下。
+
+### 2026-12-07 中断与可继续的云端点
+
+同一 GPU 作业从 Drive 第 1250 步恢复后，最后观测到第 8850 步 / 72499099 tokens；约北京时间 17:56，Colab 弹出 `Runtime disconnected`，原因文本为 `inactivity or maximum duration`，不能断言具体是哪一项。目前没有重连或重启。
+
+| 已确认的云端完整检查点 | 记录 |
+|---|---|
+| 训练进度 | 8750 步 / 71679899 tokens |
+| 文件大小 | 1513318411 bytes |
+| MD5 | `b55faed11aff7a59523d2db9defabf60` |
+| 记录的 SHA-256 | `4222d6f02c3f0bd19574512fac5111fa1aa2e9d4edd8d016278fa593d59f1042` |
+
+Drive 连接器与 rclone 的独立云端元数据一致；现有 rclone 的单线程重试最终独立完整下载了第 8750 步检查点，1513318411-byte 大小、MD5 和 SHA-256 均与上表完全匹配。
+
+此前部分下载入口和首轮并发下载受限，rclone 单线程有界重试最终成功；入口受限不等于文件损坏。
+
+本地 `torch.load(weights_only=True, map_location="cpu")` 成功，全部 `STATE_KEYS`、模型、优化器、调度器、scaler、数据游标及 RNG 字段齐全，模型全部浮点权重有限；8750 updates / 8750 attempts / 71679899 tokens 和恢复指纹一致。`sampler.load_state_dict` 严格恢复成功，cursor 为 280000，剩余 11828 个窗口，验收记录为外部实验产物 `第8750步_独立下载验证.json`。Mac reader Torch 2.15 只做读取核验，没有执行 optimizer step；实际训练环境仍为 Torch 2.14.1+cu130，第 8750 步的实际 GPU 优化器续训尚未验证，此前从第 1250 步真实 GPU 下载恢复并续训的证据保留。
+
+至少最后观测的 100 步没有保存在这一点中，不能保证实际只需重跑 100 步；最后最多 250 步保存间隔及在途保存覆盖的进度仍可能重跑。下次恢复应查询同运行/同指纹的最新完好点，下载后核验 SHA，并按既有损坏点回退规则处理，不能固定回退第 1000 步。
+
+单遍目标 74707867 tokens 尚未完成，因此最终完整 held-out 评估未执行。冻结 v2 数据、词表、模型、训练源码及恢复指纹未变，未混入 v3 新增语料。软件 667 passed / 1 CUDA-only skipped，退出 0；提交 `68f53bd` 的 [CI 47778000628](https://github.com/Luckycat133/train_a_model/actions/runs/47778000628) 三个 job 成功。工程门禁通过不等于语言质量通过，也不等于整轮训练完成。
 
 ## 研究数据库扩充（0.10.2）
 
