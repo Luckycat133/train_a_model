@@ -38,6 +38,18 @@ The lightweight job was also reproduced in a clean environment containing only `
 
 Formatter alias checks happen before output truncation and preserve ordinary output-open semantics. They do not implement atomic publication or guard against concurrent path replacement; a later conversion error can still leave partial unrelated output.
 
+### Drive multichunk transport repair — 2026-12-07 (0.10.3)
+
+A real free T4 session (`torch 2.14.1+cu130`) resumed from update 1000 to 1250, reaching 10240000 tokens at approximately 14.5k tokens/s with 7.45 GiB peak GPU memory. The first automatic upload of the approximately 1.51 GB complete checkpoint failed because bare `httplib2.Http` treated resumable-upload progress HTTP 308 as a redirect and raised `RedirectMissingLocation`. The save barrier stopped the process, preserving the cloud update-1000 checkpoint and the complete update-1250 local temporary file.
+
+After correcting the transport with official `googleapiclient.http.build_http`, the real update-1250 complete checkpoint (1513318411 bytes) was uploaded and independently verified through the Drive connector for server size and MD5. These 250 updates need not be repeated. The permanent `build_drive_service` helper centralizes this transport for the durable entry; only the upload adapter changes, with frozen training source `2a5d9b66def189b17970223ef8ae0517940fb307`, data, model, sampler and checkpoint fingerprint preserved.
+
+The earlier live CPU checkpoint was only 70237 bytes, below a single 8 MiB chunk, and did not exercise intermediate upload-progress 308 responses. All four real loopback multichunk transport tests passed using the actual Google SDK against a local HTTP service, without mocks or skips. The complete local suite passed **667 tests, with 1 CUDA-only skipped**, exit 0, with 2 pre-existing `prepare_data` SyntaxWarnings, using `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests test`.
+
+Install `python -m pip install -r requirements-drive.txt` for the adapter and complete suite; it pins the Drive SDK/HTTP transport versions listed in the [Drive guide](docs/data/classical-corpus.md#drive-多分块上传修复0103). CPU CI installs these dependencies; baseline does not. The 0.10.3 repair bundle has been uploaded and MD5-verified.
+
+The real GPU multichunk automatic-save loop subsequently passed: a new process downloaded server update 1250 and verified SHA-256, trained to update 1500, and automatically uploaded the 1513318411-byte complete checkpoint through the save barrier. Training continued only after server size/MD5 verification and `complete=true`, and was observed at update 1625. An independent Drive connector also verified update-1500 size and MD5; checkpoint digests are recorded in the Drive guide. This is evidence separate from the full local suite and the four loopback HTTP tests. The full training pass remains running; update-1500 NLL 4.782824993 on fixed 65536 validation targets is not the final full held-out evaluation. Prior corpus, CPU and training evidence remains historical below.
+
 ### Research corpus expansion — 2026-12-06 (0.10.2)
 
 The separate research database holds 130 fixed full-text source versions: 25 original `approved` versions and 105 new `review` versions (26 + 79). It contains 377107 complete source records / 194965726 original characters and 403675 derived paragraphs, totaling 780782 rows, including 7583 provenance-only parents. The two additions contribute 6413 complete source files / 63771937 original characters. The 10148-entry catalogue has fixed full text for 128 distinct KR IDs; this is not a complete collection of all classical Chinese texts, and version count is not work count.

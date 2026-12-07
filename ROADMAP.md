@@ -14,6 +14,13 @@
   - CI 包含 `baseline`、`tokenizer-id`、`cpu-training` 三项；分支 `1fd15c1` 的 [CI 46256505396](https://github.com/Luckycat133/train_a_model/actions/runs/46256505396) 与 `6f72b3a` 的 [CI 47383504485](https://github.com/Luckycat133/train_a_model/actions/runs/47383504485) 为对应历史提交的运行记录，不替代新提交的检查。
   - 真实授权语料预训练与作品级去重切分、SentencePiece BPE/Unigram 训练验收、CUDA/MPS/多卡分布式执行、`torch.compile` Inductor 实际加速收益、真实偏好语料 RL（DPO/GRPO）闭环质量验收、held-out 语言模型质量指标（G6）以及历史大体积权重清理仍未验收。
 
+### 2026-12-07 — 0.10.3 Drive 多分块上传修复
+
+- 免费 T4（`torch 2.14.1+cu130`）已从第 1000 步恢复至 1250 步（10240000 tokens），观察约 14.5k tokens/s、峰值 7.45 GiB。首次多分块上传因裸 `httplib2.Http` 误处理 HTTP 308 而抛出 `RedirectMissingLocation`；保存屏障停止进程，保住第 1000 步云端及第 1250 步本地完整状态。
+- 用官方 `build_http` 修正传输后，真实第 1250 步完整检查点已补传，独立 Drive 连接器大小/MD5 核对通过，无须重跑 250 步。永久 `build_drive_service` helper 统一上传适配配置，不改冻结训练源码 `2a5d9b6`、数据或指纹。
+- 小于单个分块的旧 CPU 验收没有覆盖中间分块 308；真实 loopback 多分块传输四项已实际通过，非 mock、非 skip。本轮整套 667 项通过、1 项 CUDA-only 跳过，退出 0。修复 bundle 已上传并核验 MD5。
+- 真实 GPU 多分块闭环已通过：重新下载服务端 1250 步并核验 SHA，1500 步完整状态自动上传并经服务端 size/MD5/`complete=true` 确认后继续，已观察到 1625 步；独立 Drive 连接器核对通过。整轮仍在运行，固定目标验证不替代最终完整 held-out 评估。
+
 ### 2026-12-06 — 0.10.2 古文研究数据库扩充
 
 - 继续当前任务内的收集与清洗：新增 26 + 79 个 review 来源版本，保留 6413 份完整源文件 / 63771937 原始字符。统一库 130 个全文版本（25 approved + 105 review）、780782 行：377107 条完整源记录 / 194965726 原始字符，403675 派生段落，总行含 7583 溯源父记录。目录 10148 个条目中已取得固定全文的 KR_ID 为 128 个，覆盖仍不完整。

@@ -1,8 +1,28 @@
-# 古典语料研究管线（0.10.2）
+# 古典语料研究管线（0.10.3）
 
 ## 定位
 
 本管线为用户授权的有界古典语料研究管线，属 0.10.0 新增，**非主训练 CLI 替换**。它不启动 `src.run` 主训练入口，不提交模型权重和语料数据，不把 loss 下降等同可用语言能力。保留已有归档历史定位，归档验收条件不变。扩充后的研究数据库不替换冻结 v2 训练数据，v1/v2 历史事实保留。
+
+## Drive 多分块上传修复（0.10.3）
+
+2026-12-07，免费 T4（`torch 2.14.1+cu130`）从第 1000 步恢复并训练到第 1250 步，累计 10240000 tokens，观察速度约 14.5k tokens/s、峰值显存 7.45 GiB。第 1250 步首次自动上传约 1.51 GB 的完整检查点时，裸 `httplib2.Http` 将 Google 续传进度 HTTP 308 当成重定向；该进度应答没有 `Location`，因此抛出 `RedirectMissingLocation`。
+
+保存屏障按设计停止训练进程，第 1000 步云端检查点保留，第 1250 步完整状态仍在本地临时文件。使用官方 `googleapiclient.http.build_http` 修正传输后，真实第 1250 步完整检查点（1513318411 bytes）已补传至 Drive，独立 Drive 连接器核对服务端大小与 MD5 通过；这 250 步不必重跑。
+
+永久修复由 `scripts/drive_checkpointing.py` 的 `build_drive_service` 统一构建官方传输并设置客户端超时，`scripts/pretrain_classical_durable.py` 复用该 helper。保留 TLS 校验及普通重定向行为，不将续传的 308 当作重定向；仅改变上传适配层，不改冻结训练源码 `2a5d9b66def189b17970223ef8ae0517940fb307`、模型、数据、采样器或检查点指纹。
+
+0.10.1 的真实 CPU 云端 tiny 检查点只有 70237 bytes，小于一个 8 MiB 分块，未覆盖中间分块的 308 应答。真实 loopback 多分块传输四项已实际通过：使用 Google SDK 和本地 HTTP 服务，非 mock、非 skip。
+
+适配器及整套测试需先运行 `python -m pip install -r requirements-drive.txt`。该文件锁定 `google-api-python-client==2.203.0`、`google-auth-httplib2==0.4.4`、`httplib2==0.32.1`；CPU CI 安装此依赖，baseline 不安装。本轮本地整套 667 项通过、1 项 CUDA-only 跳过，退出 0，另有两条已有 `prepare_data` SyntaxWarning，命令为：
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests test
+```
+
+0.10.3 修复 bundle 已真实上传并核验 MD5，真实 GPU 多分块自动保存闭环随后通过：新进程从服务端重新下载第 1250 步检查点并核验 SHA，继续到 1500 步；保存屏障自动上传 1513318411-byte 完整状态，服务端大小/MD5 核对完成并写入 `complete=true` 后，训练继续，已观察到第 1625 步。独立 Drive 连接器也核对了第 1500 步大小和 MD5。
+
+第 1500 步检查点 SHA-256 为 `686bff9f358668fd4f62dc2bbc4013a24f05b1ac61dcc8929a8de76663e91f14`，MD5 为 `2773872afbf27cc9428d2d19da4a8e62`。本地整套软件、真实 loopback HTTP 四项、真实 GPU 自动保存闭环是分别获得的证据。整轮训练仍在运行；1500 步固定 65536 目标验证 NLL 为 4.782824993，不是最终完整 held-out 评估。旧的 CPU、v2 训练和语料验收历史保留如下。
 
 ## 研究数据库扩充（0.10.2）
 
@@ -58,7 +78,7 @@ python -m src.corpus --db research.db index
 
 `candidate_excluded` 与已有隔离行重叠，不能把两者相加当作新排除总数；逐项 flag 也可重叠，不能相加当作行数。质量身份为 `633231500b48a09616f76408161c05ced089aa431049e97d97392c7cee43b8ba`。本索引 `near_dedup_performed=false`，没有建立全库近重复清除或作品级无泄漏结论；全部新增 105 个来源仍为 review，review 唯一代表项也不获自动训练准入。
 
-本轮软件验收环境为 Python 3.12 / Torch 2.15，以下命令最终整套 660 项通过、1 项 CUDA-only 跳过，退出 0，包含同一 SQLite 读快照保护；软件测试不代表实库语言质量或许可审查通过。
+0.10.2 软件验收环境为 Python 3.12 / Torch 2.15，以下命令最终整套 660 项通过、1 项 CUDA-only 跳过，退出 0，包含同一 SQLite 读快照保护；软件测试不代表实库语言质量或许可审查通过。
 
 ```bash
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests test
@@ -158,7 +178,7 @@ AMP 溢出会降低缩放并重试同一窗口、恢复 dropout RNG；成功后�
 
 ## 相关文档
 
-- [CHANGELOG.md](../../CHANGELOG.md) — 0.10.2 与历史变更记录
+- [CHANGELOG.md](../../CHANGELOG.md) — 0.10.3 与历史变更记录
 - [EXPERIMENT_REPORT.md](../../EXPERIMENT_REPORT.md) — 工程证据与收尾状态
 - [ROADMAP.md](../../ROADMAP.md) — 交付状态与路线图
 - [README.md](../../README.md) — 主 CLI 与快速验证入口

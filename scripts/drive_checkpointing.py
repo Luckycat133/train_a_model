@@ -33,6 +33,22 @@ STATE_KEYS = frozenset(('fingerprint', 'config', 'model_state_dict',
 _guard_lock = threading.Lock()
 
 
+def build_drive_service(credentials, timeout=120):
+    """Build the official Drive transport with resumable-upload 308 handling.
+
+    Google uses 308 as upload progress, without a redirect Location. Its
+    build_http configures that exception while retaining TLS verification and
+    ordinary redirects. Set the per-client timeout without global socket state.
+    """
+    import google_auth_httplib2
+    from googleapiclient.discovery import build
+    from googleapiclient.http import build_http
+    http = build_http()
+    http.timeout = timeout
+    authorized = google_auth_httplib2.AuthorizedHttp(credentials, http=http)
+    return build('drive', 'v3', http=authorized, cache_discovery=False)
+
+
 def _hashes(path):
     sha = hashlib.sha256()
     md5 = hashlib.md5()
@@ -186,10 +202,19 @@ class DriveCheckpointStore:
                 response = None
                 while response is None:
                     _, response = request.next_chunk(num_retries=3)
-            except Exception:
+            except Exception as upload_error:
                 # An accepted upload can lose its response. Check its exact ID;
                 # a partial/absent or corrupt object does not count as success.
-                self._receipt(self._get(file_id), fingerprint, require_complete=False)
+                try:
+                    recovered = self._get(file_id)
+                    self._receipt(recovered, fingerprint, require_complete=False)
+                    if any(recovered.get('appProperties', {}).get(k) != v
+                           for k, v in props.items() if k != 'complete'):
+                        raise ValueError('uploaded checkpoint identity differs from local state')
+                except Exception as verification_error:
+                    # Keep the transport failure primary. Missing/incomplete
+                    # metadata is evidence of failed recovery, not its cause.
+                    raise upload_error from verification_error
         verified = self._get(file_id)
         self._receipt(verified, fingerprint, require_complete=False)
         self.service.files().update(fileId=file_id,

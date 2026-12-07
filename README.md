@@ -37,9 +37,13 @@ python -m src.run --train your-data.jsonl --resume
 python -m src.run --help
 ```
 
+0.10.3 修复 Drive 多分块上传传输：2026-12-07 的免费 T4 已从第 1000 步恢复至第 1250 步（10240000 tokens，约 14.5k tokens/s，峰值 7.45 GiB）。首次自动上传因 HTTP 308 被误当作重定向而停止；保存屏障保住第 1000 步云端点及第 1250 步本地完整临时文件。修正传输后，第 1250 步完整检查点已补传并经独立 Drive 连接器核对大小和 MD5，无须重跑这 250 步。本轮本地整套 667 项通过、1 项 CUDA-only 跳过，退出 0。真实 GPU 自动保存闭环也已通过：从云端 1250 步重新下载并核验 SHA，1500 步完整状态自动上传且服务端确认完成后，训练继续到至少 1625 步；整轮仍在运行，详见[多分块上传修复](docs/data/classical-corpus.md#drive-多分块上传修复0103)。
+
+Drive 适配器使用前安装 `python -m pip install -r requirements-drive.txt`；运行整套测试也需此依赖。真实 loopback 多分块传输四项均已执行通过，使用 Google SDK 和本地 HTTP 服务，不是 mock，也未跳过；保留的两条已有 `prepare_data` SyntaxWarning 不影响本轮退出 0。
+
 0.10.2 扩充古文研究数据库：统一库保存 130 个全文来源版本（原 25 个 approved + 新增 105 个 review），共 780782 行。新增两批保留 6413 份完整源文件、63771937 原始字符，全部待审；目录 10148 个条目中已取得固定全文的 KR_ID 为 128 个，不能称已收齐古文。新增 `merge/audit/quality/index` 命令，独立质量覆盖层与全局精确重复索引不改变原文，也不批准新来源进入训练。用法与计数口径见[数据库扩充](docs/data/classical-corpus.md#研究数据库扩充0102)。
 
-本轮软件整套回归已通过（包含同一 SQLite 读快照保护）：Python 3.12 / Torch 2.15，660 项通过、1 项 CUDA-only 跳过，退出 0。统一库全行 SHA、外键、父链偏移核验及质量规则覆盖、精确重复索引流程均已完成；这不等于语言质量批准，也未执行全库近重复去重。新增来源仍全部 review。搜索保留 review 和隔离原文，训练准入单独遵守质量覆盖层；精确计数见[实库核验结果](docs/data/classical-corpus.md#实库工程核验结果)。
+0.10.2 软件整套回归已通过（包含同一 SQLite 读快照保护）：Python 3.12 / Torch 2.15，660 项通过、1 项 CUDA-only 跳过，退出 0。统一库全行 SHA、外键、父链偏移核验及质量规则覆盖、精确重复索引流程均已完成；这不等于语言质量批准，也未执行全库近重复去重。新增来源仍全部 review。搜索保留 review 和隔离原文，训练准入单独遵守质量覆盖层；精确计数见[实库核验结果](docs/data/classical-corpus.md#实库工程核验结果)。
 
 0.9.7 修复 best-fit 数据打包的槽索引和分隔符空间计算，避免满长度文档覆盖先前文档；验证命令：`python -m pytest -q tests/test_packed_dataset_boundaries.py`。
 
@@ -49,7 +53,7 @@ python -m src.run --help
 
 0.10.0 新增用户授权的有界古典语料研究管线：v2 保存 25 个固定来源版本、370694 条完整源文 / 131033789 原始字符，另保留 84757 派生段落。清洗去重后封存 400465 条 / 75322172 字符，训练分区为 74707868 tokens，字符词表 16539。四项工程门禁通过，生成仍重复、语义欠连贯。
 
-全量训练状态：Colab 免费 GPU 配额耗尽，最后观察到 4225/9120 步、34611099/74707867 tokens；全量未完成，未做最终完整验证集/测试集评估。第 4000 步固定 65536 目标验证 NLL 为 4.253155；4000 步检查点下载失败，可可靠恢复至第 1000 步（8192000 tokens），完整检查点和推理权重另存实验产物。
+2026-12-06 历史全量训练状态：Colab 免费 GPU 配额耗尽，最后观察到 4225/9120 步、34611099/74707867 tokens；全量未完成，未做最终完整验证集/测试集评估。第 4000 步固定 65536 目标验证 NLL 为 4.253155；4000 步检查点下载失败，可可靠恢复至第 1000 步（8192000 tokens），完整检查点和推理权重另存实验产物。
 
 v1 历史与逐项证据见 [CHANGELOG.md](CHANGELOG.md) 和 [docs/data/classical-corpus.md](docs/data/classical-corpus.md)。语料与权重单独保存，不提交至仓库。
 
@@ -90,7 +94,7 @@ MLA 是现代模式的可选开关，默认架构及已有非 MLA 断点不变�
 - 版本变更记录：[CHANGELOG.md](CHANGELOG.md)
 - 文档总索引与数据/实验指南：[docs/README.md](docs/README.md) · [docs/data/README.md](docs/data/README.md) · [docs/experiments/README.md](docs/experiments/README.md) · [docs/experiments/quickstart.md](docs/experiments/quickstart.md)
 
-## 有界古典语料研究管线（0.10.2）
+## 有界古典语料研究管线（0.10.3）
 
 本管线为用户授权的有界研究管线，非主 CLI 替换，不启动主训练入口，不提交权重和数据。研究数据库扩充与冻结 v2 训练身份分开，v1/v2 历史事实保留，详见 [docs/data/classical-corpus.md](docs/data/classical-corpus.md)。
 

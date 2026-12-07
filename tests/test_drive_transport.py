@@ -1,0 +1,131 @@
+"""Real Google SDK/httplib2 requests against a loopback resumable-upload server.
+
+These tests require requirements-drive.txt and perform no Google requests.
+"""
+import importlib.util
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import threading
+
+from google.auth.credentials import AnonymousCredentials
+import google_auth_httplib2
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaFileUpload
+import httplib2
+import pytest
+
+spec = importlib.util.spec_from_file_location('drive_transport_test',
+    Path(__file__).resolve().parents[1] / 'scripts/drive_checkpointing.py')
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+@pytest.fixture
+def server(monkeypatch):
+    # No process proxy or real credentials may redirect this loopback test.
+    for key in ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'all_proxy'):
+        monkeypatch.delenv(key, raising=False)
+    state = dict(data=bytearray(), ranges=[], fail=False, redirects=0)
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def reply(self, code, body=b'', **headers):
+            self.send_response(code)
+            self.send_header('Content-Length', str(len(body)))
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(body)
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get('Content-Length', 0)))
+            self.reply(200, Location=state['url']+'/session')
+        def do_PUT(self):
+            body=self.rfile.read(int(self.headers['Content-Length']))
+            state['ranges'].append(self.headers['Content-Range'])
+            if state['fail']:
+                self.reply(400, b'{"error":{"message":"upload rejected"}}')
+                return
+            state['data'].extend(body)
+            end, total = self.headers['Content-Range'].split('/')
+            last=int(end.split('-')[1])
+            if last+1 < int(total):
+                # Drive's 308 has Range, deliberately no Location redirect.
+                self.reply(308, Range='bytes=0-'+str(last))
+            else:
+                self.reply(200, json.dumps({'id':'complete'}).encode(), **{'Content-Type':'application/json'})
+        def do_GET(self):
+            if self.path == '/redirect':
+                state['redirects']+=1
+                self.reply(302, Location=state['url']+'/final')
+            else:
+                self.reply(200, b'redirect preserved')
+    httpd=ThreadingHTTPServer(('127.0.0.1',0), Handler)
+    state['url']='http://127.0.0.1:'+str(httpd.server_port)
+    thread=threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield state
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def request(service, server, tmp_path):
+    data=b'classical-checkpoint-'*(module.CHUNK_BYTES//21+1)+b'end'
+    # More than two 8 MiB chunks, so two 308 responses precede completion.
+    data=data*2
+    path=tmp_path/'transport.bin'
+    path.write_bytes(data)
+    upload=MediaFileUpload(str(path), chunksize=module.CHUNK_BYTES, resumable=True)
+    result=service.files().create(body={'name':'local-test'}, media_body=upload)
+    result.uri=server['url']+'/init'
+    return result, data
+
+
+def test_raw_httplib_reproduces_missing_location(server,tmp_path):
+    http=google_auth_httplib2.AuthorizedHttp(AnonymousCredentials(),http=httplib2.Http(timeout=120))
+    service=build('drive','v3',http=http,cache_discovery=False)
+    upload,_=request(service,server,tmp_path)
+    with pytest.raises(httplib2.RedirectMissingLocation):
+        upload.next_chunk(num_retries=0)
+    assert len(server['ranges'])==1
+
+
+def test_official_builder_allows_308_then_completes_multiple_chunks(server,tmp_path):
+    service=module.build_drive_service(AnonymousCredentials())
+    upload,data=request(service,server,tmp_path)
+    response=None
+    progress=[]
+    while response is None:
+        status,response=upload.next_chunk(num_retries=0)
+        if status is not None:
+            progress.append(status.resumable_progress)
+    assert response=={'id':'complete'}
+    assert bytes(server['data'])==data
+    assert len(server['ranges'])==3
+    assert progress==[module.CHUNK_BYTES,2*module.CHUNK_BYTES]
+
+
+def test_builder_keeps_other_redirects_tls_validation_and_timeout(server):
+    service=module.build_drive_service(AnonymousCredentials(),timeout=37)
+    http=service._http.http
+    assert http.timeout==37
+    assert http.disable_ssl_certificate_validation is False
+    assert http.follow_redirects is True
+    assert 308 not in http.redirect_codes
+    assert {301,302,303,307} <= http.redirect_codes
+    response,body=service._http.request(server['url']+'/redirect')
+    assert response.status==200 and body==b'redirect preserved'
+    assert server['redirects']==1
+
+
+def test_real_upload_rejection_does_not_advance_to_next_chunk(server,tmp_path):
+    server['fail']=True
+    service=module.build_drive_service(AnonymousCredentials())
+    upload,_=request(service,server,tmp_path)
+    with pytest.raises(HttpError,match='upload rejected'):
+        upload.next_chunk(num_retries=0)
+    assert len(server['ranges'])==1 and not server['data']

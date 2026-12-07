@@ -71,10 +71,12 @@ class FakeDrive:
                 data = Path(media).read_bytes()
                 meta = copy.deepcopy(body or drive.objects[file_id]['meta'])
                 meta.update(id=file_id, size=str(len(data)), md5Checksum=hashlib.md5(data).hexdigest())
-                if fault == 'wrong_md5':
+                if fault in ('wrong_md5', 'response_lost_wrong_md5'):
                     meta['md5Checksum'] = '0' * 32
+                if fault == 'response_lost_wrong_props':
+                    meta['appProperties']['sha256'] = 'a' * 64
                 drive.objects[file_id] = dict(data=data, meta=meta)
-                if fault == 'response_lost':
+                if fault in ('response_lost', 'response_lost_wrong_md5', 'response_lost_wrong_props'):
                     raise TimeoutError('accepted bytes but response lost')
                 return None, copy.deepcopy(meta)
         return Upload()
@@ -210,8 +212,9 @@ def test_disconnected_upload_stops_and_reuses_preallocated_id(tmp_path):
     publisher, fake = store(tmp_path)
     path, state = checkpoint(tmp_path)
     fake.fault = 'disconnect'
-    with pytest.raises(ValueError, match='missing'):
+    with pytest.raises(ConnectionError, match='upload disconnected') as failed:
         publisher.publish(path, state)
+    assert isinstance(failed.value.__cause__, ValueError)
     assert publisher.latest_verified(FP) is None
     receipt = publisher.publish(path, state)
     assert fake.generated == 1 and fake.create_ids == ['file-1', 'file-1']
@@ -226,6 +229,38 @@ def test_unknown_accepted_upload_checks_same_id_before_any_new_create(tmp_path):
     fake.fault = 'response_lost'
     receipt = publisher.publish(path, state)
     assert receipt['complete'] and fake.generated == 1 and len(fake.create_ids) == 1
+
+
+@pytest.mark.parametrize('fault', ['response_lost_wrong_md5', 'response_lost_wrong_props'])
+def test_lost_response_with_unverified_content_keeps_original_failure(tmp_path, fault):
+    publisher, fake = store(tmp_path)
+    path, state = checkpoint(tmp_path)
+    fake.fault = fault
+    with pytest.raises(TimeoutError, match='response lost') as failed:
+        publisher.publish(path, state)
+    assert isinstance(failed.value.__cause__, ValueError)
+    assert publisher.last_receipt is None
+    assert fake.objects['file-1']['meta']['appProperties']['complete'] == 'false'
+    assert publisher.latest_verified(FP) is None
+
+
+def test_failed_recovery_lookup_preserves_original_upload_error(tmp_path, monkeypatch):
+    publisher, fake = store(tmp_path)
+    path, state = checkpoint(tmp_path)
+    fake.fault = 'disconnect'
+    get = publisher._get
+    calls = 0
+    def lookup(file_id):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise PermissionError('recovery metadata access failed')
+        return get(file_id)
+    monkeypatch.setattr(publisher, '_get', lookup)
+    with pytest.raises(ConnectionError, match='upload disconnected') as failed:
+        publisher.publish(path, state)
+    assert isinstance(failed.value.__cause__, PermissionError)
+    assert publisher.last_receipt is None and not fake.objects
 
 
 def test_lost_commit_response_stops_then_resolves_same_object(tmp_path):
@@ -311,7 +346,7 @@ def test_guard_failure_stops_before_any_further_optimizer_update(tmp_path):
     fake.fault = 'disconnect'
     step, snapshot = experiment()
     original_save = torch.save
-    with pytest.raises(ValueError):
+    with pytest.raises(ConnectionError, match='upload disconnected'):
         with checkpoint_guard(publisher, tmp_path):
             for _ in range(5):
                 step()

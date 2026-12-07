@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from drive_checkpointing import DriveCheckpointStore, checkpoint_guard
+from drive_checkpointing import DriveCheckpointStore, build_drive_service, checkpoint_guard
 
 
 def frozen_runner(path, expected_sha256):
@@ -111,12 +111,8 @@ def main():
         training_args = training_args[1:]
     # Official Google client dependencies are optional outside this adapter.
     import google.auth
-    import google_auth_httplib2
-    import httplib2
-    from googleapiclient.discovery import build
     credentials, _ = google.auth.default()
-    http = google_auth_httplib2.AuthorizedHttp(credentials, http=httplib2.Http(timeout=120))
-    service = build('drive', 'v3', http=http, cache_discovery=False)
+    service = build_drive_service(credentials)
     store = DriveCheckpointStore(service, args.folder_id, args.run_id, args.journal_dir)
     runner = frozen_runner(args.runner, args.runner_sha256)
     receipt = train_with_store(runner, training_args, store, args.local_out,
