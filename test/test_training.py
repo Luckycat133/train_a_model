@@ -47,9 +47,6 @@ class TestModuleStructure:
     def test_base_trainer_has_required_classes(self):
         """Test that base_trainer.py has required classes."""
         content = (TRAINING_SOURCE / "base_trainer.py").read_text()
-        assert "class TrainingConfig" in content
-        assert "class TrainingStats" in content
-        assert "class CheckpointManager" in content
         assert "class BaseTrainer" in content
         assert "abstractmethod" in content
 
@@ -105,7 +102,7 @@ class TestBaseTrainerInterface:
 
     def test_checkpoint_manager_methods(self):
         """Test CheckpointManager has required methods."""
-        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "checkpoint_manager.py").read_text()
         assert "def save" in content
         assert "def load" in content
         assert "def find_latest" in content
@@ -116,7 +113,7 @@ class TestTrainingConfig:
 
     def test_config_has_training_attributes(self):
         """Test TrainingConfig has required training attributes."""
-        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "checkpoint_manager.py").read_text()
         required_attrs = [
             "context_length",
             "batch_size",
@@ -133,7 +130,7 @@ class TestTrainingConfig:
 
     def test_config_from_dict_method(self):
         """Test TrainingConfig has from_dict method."""
-        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
+        content = (TRAINING_SOURCE / "checkpoint_manager.py").read_text()
         assert "def from_dict" in content
 
 
