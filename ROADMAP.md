@@ -1,6 +1,6 @@
 # 灵猫墨韵：交付状态与路线图
 
-## 当前维护入口 — 2026-12-06
+## 当前维护入口 — 2026-12-08
 
 当前重构分支定位仍为 **Experimental — Preparing for Archive**。分支在 `2026-11-15` 审查后已完成两轮有界 CPU 工程收敛与职责解耦；下方 `2026-11-15` 矩阵及 `R0–R3` 条目作为历史审查快照保留，不再表示这些基础接口尚未实现。当前工程证据与分层边界统一见 [实验报告](EXPERIMENT_REPORT.md#current-engineering-evidence--2026-11-29)，执行门禁见 [VALIDATION](docs/development/VALIDATION.md)。
 
@@ -14,12 +14,18 @@
   - CI 包含 `baseline`、`tokenizer-id`、`cpu-training` 三项；分支 `1fd15c1` 的 [CI 46256505396](https://github.com/Luckycat133/train_a_model/actions/runs/46256505396) 与 `6f72b3a` 的 [CI 47383504485](https://github.com/Luckycat133/train_a_model/actions/runs/47383504485) 为对应历史提交的运行记录，不替代新提交的检查。
   - 真实授权语料预训练与作品级去重切分、SentencePiece BPE/Unigram 训练验收、CUDA/MPS/多卡分布式执行、`torch.compile` Inductor 实际加速收益、真实偏好语料 RL（DPO/GRPO）闭环质量验收、held-out 语言模型质量指标（G6）以及历史大体积权重清理仍未验收。
 
-### 2026-12-07 — 0.10.3 Drive 多分块上传修复
+### 2026-12-08 — 冻结 v2 完整单遍与 held-out 评估
+
+- 免费 T4 / `torch 2.14.1+cu130` 从最新 8750 步经下载 SHA 核验后真实 GPU 续训，9120 updates / 74707867 targets，remaining 0、`pass_complete=true`、退出 0；9000/9120 完整检查点自动 Drive 保存成功。冻结源、数据、词表、模型与指纹不变，未混入 v3 review 新增语料。
+- 完整 validation 727369 targets：NLL 3.931152 / PPL 50.9656；test 287398 targets：NLL 4.028126 / PPL 56.1556。推理严格加载及有限 CUDA logits 通过；五个 prompt 生成仍重复、语义/事实不可靠，工程完成不等于语言质量通过或指令能力。
+- 本次只补最后 370 步 / 3027968 tokens，约 381.816 秒含保存/小评估/生成，非整轮从零耗时。完整权重、推理权重及结果已保存至 Drive 且独立元数据一致；最终完整检查点已在 Colab 同 Torch 环境由新 Store 完整重新下载并通过 SHA/完整状态/采样器核验，读回不额外更新优化器；Mac 本次未形成最终完整 checkpoint 副本。自动续训任务已满足停止条件并删除，当前聊天保留，未宣称仓库归档完成。原 667/1skip 和 CI 是先前代码门禁，本次未重跑；[完整证据与限制](docs/data/classical-corpus.md#冻结v2完整单遍结果2026-12-08)。
+
+### 2026-12-07 — 0.10.3 Drive 多分块上传修复（历史）
 
 - 免费 T4（`torch 2.14.1+cu130`）已从第 1000 步恢复至 1250 步（10240000 tokens），观察约 14.5k tokens/s、峰值 7.45 GiB。首次多分块上传因裸 `httplib2.Http` 误处理 HTTP 308 而抛出 `RedirectMissingLocation`；保存屏障停止进程，保住第 1000 步云端及第 1250 步本地完整状态。
 - 用官方 `build_http` 修正传输后，真实第 1250 步完整检查点已补传，独立 Drive 连接器大小/MD5 核对通过，无须重跑 250 步。永久 `build_drive_service` helper 统一上传适配配置，不改冻结训练源码 `2a5d9b6`、数据或指纹。
-- 小于单个分块的旧 CPU 验收没有覆盖中间分块 308；真实 loopback 多分块传输四项已实际通过，非 mock、非 skip。本轮整套 667 项通过、1 项 CUDA-only 跳过，退出 0。修复 bundle 已上传并核验 MD5。
-- 真实 GPU 多分块闭环已通过：重新下载服务端 1250 步并核验 SHA，1500 步完整状态自动上传并经服务端 size/MD5/`complete=true` 确认后继续，已观察到 1625 步；独立 Drive 连接器核对通过。该作业在 2026-12-07 约北京时间 17:56 被 Colab 以 `inactivity or maximum duration` 断开，具体原因未能区分，未重连/重启；最后观测 8850 步，云端最新完整点 8750 步，已单线程独立完整下载并通过哈希、完整状态及采样器加载核验；Mac 仅做读取验证，8750 步 GPU 实际续训尚未执行。单遍未完成，下一次从同指纹最新完好点继续，不固定回退 1000；固定目标验证不替代最终完整 held-out 评估。
+- 小于单个分块的旧 CPU 验收没有覆盖中间分块 308；真实 loopback 多分块传输四项已实际通过，非 mock、非 skip。2026-12-07 整套 667 项通过、1 项 CUDA-only 跳过，退出 0。修复 bundle 已上传并核验 MD5。
+- 真实 GPU 多分块闭环已通过：重新下载服务端 1250 步并核验 SHA，1500 步完整状态自动上传并经服务端 size/MD5/`complete=true` 确认后继续，已观察到 1625 步；独立 Drive 连接器核对通过。该作业在 2026-12-07 约北京时间 17:56 被 Colab 以 `inactivity or maximum duration` 断开，具体原因未能区分，未重连/重启；最后观测 8850 步，云端最新完整点 8750 步，已单线程独立完整下载并通过哈希、完整状态及采样器加载核验；Mac 仅做读取验证，当时 8750 步 GPU 实际续训尚未执行、单遍未完成；该点已于 2026-12-08 在同指纹下恢复并完成，未固定回退 1000；固定目标验证不替代最终完整 held-out 评估。
 
 ### 2026-12-06 — 0.10.2 古文研究数据库扩充
 

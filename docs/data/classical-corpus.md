@@ -4,6 +4,28 @@
 
 本管线为用户授权的有界古典语料研究管线，属 0.10.0 新增，**非主训练 CLI 替换**。它不启动 `src.run` 主训练入口，不提交模型权重和语料数据，不把 loss 下降等同可用语言能力。保留已有归档历史定位，归档验收条件不变。扩充后的研究数据库不替换冻结 v2 训练数据，v1/v2 历史事实保留。
 
+## 冻结v2完整单遍结果（2026-12-08）
+
+免费 T4 / `torch 2.14.1+cu130` 从实时最新第 8750 步完整检查点下载并校验 SHA 后，真实 GPU 续训到 9120 updates / 9120 attempts / 74707867 next-token targets，remaining windows 为 0，`state=complete`、`stop_reason=pass_complete`、`pass_complete=true`，进程退出 0。日志记录第 9000、9120 步均经保存屏障自动上传完整状态并由服务端验证为 complete。冻结训练源 `2a5d9b66def189b17970223ef8ae0517940fb307`、数据身份 `70da51b10bfd8e69f5dce3a1c6f9af325fe87b1c074f1cd0b411ff9f9bfcbbf4`、指纹 `d2fe18270f1711866e5db195d55195e2d3d66fa92f911c61263dc2d911f0568a` 以及词表、模型不变；没有混入 v3 新增 review 语料。完成的是冻结 v2 的一遍，不是全部古文覆盖。
+
+| 完整 held-out 分区 | next-token targets | NLL | Perplexity |
+|---|---:|---:|---:|
+| validation | 727369 | 3.931151767105142 | 50.965644430240324 |
+| test | 287398 | 4.028126151393549 | 56.155585530033086 |
+
+评估完整消费各 packed held-out targets 一次，是 next-character prediction；与此前固定 65536 targets 的小验证区分。推理 FP16 权重严格读回及 CUDA 前向有限 logits 检查通过。五个实际生成 prompt（temperature 0.8、top-k 40、每项最多 120 新 tokens、seed 12345 + prompt index、无 BOS）有表面古文风格，但仍出现重复、语义与事实不可靠；这些数值和样例不是语言质量批准，base model 也没有因此成为指令模型。
+
+本次只补最后 370 updates / 3027968 tokens，`elapsed_seconds=381.81588247` 包含保存、小评估和生成，不是整轮从零训练耗时；平均 optimizer attempt 0.579094363584 秒，peak allocated 7.449779987 GiB、reserved 7.828125 GiB。完整结果及日志为外部实验产物 `续训20261208/result.json`、`full_heldout_evaluation.json`、`full_train.log` 和 `运行记录.json`。
+
+| 最终产物 | 字节数 | SHA-256 |
+|---|---:|---|
+| 完整第 9120 步 checkpoint | 1513318411 | `50382a1e5e20ee15f34aa99fb0550a4f7153050b07ee5edae19e75fdbf8de532` |
+| FP16 推理权重 | 252009872 | `6f2a56b0bd809e1cee0aa37ed85b459622a2a2a74387e38ca864ea8530905ce3` |
+
+完整 checkpoint 的 MD5 为 `c0f1c34f66cb36655b0491ae33761e76`。权重、完整评估、result 和日志已 Drive 保存，独立连接器元数据一致；推理导出严格读回已通过。最终完整 checkpoint 的新 Store 也在 Colab / Torch 2.14.1+cu130 从 Drive 完整重新下载 1513318411 bytes，SHA-256 匹配；`weights_only=True` CPU 解码、全部 `STATE_KEYS` 和模型浮点权重有限检查通过，sampler 严格恢复到 cursor 291828 / remaining 0，证明为 `final_checkpoint_readback.json`。此次读回没有额外执行 optimizer step，实际 8750→9120 的 GPU 优化器续训另有训练日志证明。
+
+Mac 下载最终完整 checkpoint 遇到 rclone 项目限流，没有形成独立本地最终完整检查点；本地已完整取回并核验 252009872-byte 最终推理权重，以及 result、eval、log、config、metrics 和 readback 证明，旧第 8750 步完整本地备份保留。自动续训任务已满足停止条件并删除，当前聊天保留；这不表示仓库归档验收完成。语料和权重不进入 Git。667 passed / 1 CUDA-only skipped 和旧 CI 是先前代码门禁，不是本次重新运行；GPU 续训、全遍完成、完整 held-out 和推理检查是本次分别取得的实测证据。
+
 ## Drive 多分块上传修复（0.10.3）
 
 2026-12-07，免费 T4（`torch 2.14.1+cu130`）从第 1000 步恢复并训练到第 1250 步，累计 10240000 tokens，观察速度约 14.5k tokens/s、峰值显存 7.45 GiB。第 1250 步首次自动上传约 1.51 GB 的完整检查点时，裸 `httplib2.Http` 将 Google 续传进度 HTTP 308 当成重定向；该进度应答没有 `Location`，因此抛出 `RedirectMissingLocation`。
@@ -14,7 +36,7 @@
 
 0.10.1 的真实 CPU 云端 tiny 检查点只有 70237 bytes，小于一个 8 MiB 分块，未覆盖中间分块的 308 应答。真实 loopback 多分块传输四项已实际通过：使用 Google SDK 和本地 HTTP 服务，非 mock、非 skip。
 
-适配器及整套测试需先运行 `python -m pip install -r requirements-drive.txt`。该文件锁定 `google-api-python-client==2.203.0`、`google-auth-httplib2==0.4.4`、`httplib2==0.32.1`；CPU CI 安装此依赖，baseline 不安装。本轮本地整套 667 项通过、1 项 CUDA-only 跳过，退出 0，另有两条已有 `prepare_data` SyntaxWarning，命令为：
+适配器及整套测试需先运行 `python -m pip install -r requirements-drive.txt`。该文件锁定 `google-api-python-client==2.203.0`、`google-auth-httplib2==0.4.4`、`httplib2==0.32.1`；CPU CI 安装此依赖，baseline 不安装。2026-12-07 本地整套 667 项通过、1 项 CUDA-only 跳过，退出 0，另有两条已有 `prepare_data` SyntaxWarning，命令为：
 
 ```bash
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests test
@@ -26,7 +48,7 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q -W error::pytest.PytestR
 
 ### 2026-12-07 中断与可继续的云端点
 
-同一 GPU 作业从 Drive 第 1250 步恢复后，最后观测到第 8850 步 / 72499099 tokens；约北京时间 17:56，Colab 弹出 `Runtime disconnected`，原因文本为 `inactivity or maximum duration`，不能断言具体是哪一项。目前没有重连或重启。
+以下为 2026-12-07 当日历史；该第 8750 步已于次日在真实 GPU 上恢复并完成单遍，当前结果见上文。同一 GPU 作业从 Drive 第 1250 步恢复后，最后观测到第 8850 步 / 72499099 tokens；约北京时间 17:56，Colab 弹出 `Runtime disconnected`，原因文本为 `inactivity or maximum duration`，不能断言具体是哪一项。当时没有重连或重启。
 
 | 已确认的云端完整检查点 | 记录 |
 |---|---|
@@ -39,11 +61,11 @@ Drive 连接器与 rclone 的独立云端元数据一致；现有 rclone 的单�
 
 此前部分下载入口和首轮并发下载受限，rclone 单线程有界重试最终成功；入口受限不等于文件损坏。
 
-本地 `torch.load(weights_only=True, map_location="cpu")` 成功，全部 `STATE_KEYS`、模型、优化器、调度器、scaler、数据游标及 RNG 字段齐全，模型全部浮点权重有限；8750 updates / 8750 attempts / 71679899 tokens 和恢复指纹一致。`sampler.load_state_dict` 严格恢复成功，cursor 为 280000，剩余 11828 个窗口，验收记录为外部实验产物 `第8750步_独立下载验证.json`。Mac reader Torch 2.15 只做读取核验，没有执行 optimizer step；实际训练环境仍为 Torch 2.14.1+cu130，第 8750 步的实际 GPU 优化器续训尚未验证，此前从第 1250 步真实 GPU 下载恢复并续训的证据保留。
+本地 `torch.load(weights_only=True, map_location="cpu")` 成功，全部 `STATE_KEYS`、模型、优化器、调度器、scaler、数据游标及 RNG 字段齐全，模型全部浮点权重有限；8750 updates / 8750 attempts / 71679899 tokens 和恢复指纹一致。`sampler.load_state_dict` 严格恢复成功，cursor 为 280000，剩余 11828 个窗口，验收记录为外部实验产物 `第8750步_独立下载验证.json`。Mac reader Torch 2.15 只做读取核验，没有执行 optimizer step；实际训练环境仍为 Torch 2.14.1+cu130，当时第 8750 步的实际 GPU 优化器续训尚未验证，此前从第 1250 步真实 GPU 下载恢复并续训的证据保留。
 
 至少最后观测的 100 步没有保存在这一点中，不能保证实际只需重跑 100 步；最后最多 250 步保存间隔及在途保存覆盖的进度仍可能重跑。下次恢复应查询同运行/同指纹的最新完好点，下载后核验 SHA，并按既有损坏点回退规则处理，不能固定回退第 1000 步。
 
-单遍目标 74707867 tokens 尚未完成，因此最终完整 held-out 评估未执行。冻结 v2 数据、词表、模型、训练源码及恢复指纹未变，未混入 v3 新增语料。软件 667 passed / 1 CUDA-only skipped，退出 0；提交 `68f53bd` 的 [CI 47778000628](https://github.com/Luckycat133/train_a_model/actions/runs/47778000628) 三个 job 成功。工程门禁通过不等于语言质量通过，也不等于整轮训练完成。
+截至该历史中断时，单遍目标 74707867 tokens 尚未完成，最终完整 held-out 评估尚未执行；二者已于 2026-12-08 完成，结果见上文。冻结 v2 数据、词表、模型、训练源码及恢复指纹未变，未混入 v3 新增语料。软件 667 passed / 1 CUDA-only skipped，退出 0；提交 `68f53bd` 的 [CI 47778000628](https://github.com/Luckycat133/train_a_model/actions/runs/47778000628) 三个 job 成功。工程门禁通过不等于语言质量通过，也不等于整轮训练完成。
 
 ## 研究数据库扩充（0.10.2）
 
@@ -175,7 +197,7 @@ GPU 重连仍提示 usage limits，全量续训尚未启动；新 notebook 固�
 - 源码固定 `2a5d9b66def189b17970223ef8ae0517940fb307`；GitHub Actions 47614296120 三 job 成功；摄入防护版本 `ef46597` 本地回归 577 项通过、1 项 CUDA-only 跳过；Actions 47619192860 三个 job 通过。这是独立的软件侧回归，训练仍固定上述源码（GitHub Actions 47613008419 对历史提交 6eebec4 三 job 成功）。
 - 不提交 `.pt`/`.pth`/`.ckpt` 权重，不提交语料；历史权重清理须在另行授权、备份与协调后完成。
 
-## 当前实验状态（2026-12-06）
+## 历史实验状态（2026-12-06）
 
 - v2 模型 125983899 参数；context 256，batch 32，accum 1，本次显存充足显式 `--checkpoint-ratio 0`（代码默认仍 1）。基准 compute 14752 tokens/s，GPU peak 7.472 GiB；对比 v2 ratio 0.5 compute 12629 tokens/s，跨数据基准不宣称严格提速。
 - pilot：300 updates / 2457600 tokens，226.36 sec（含最终 save/eval/generation）；验证 65536 targets，NLL 9.839299 → 5.810269；生成仍重复、语义欠连贯，工程门禁通过不等于语言质量通过。

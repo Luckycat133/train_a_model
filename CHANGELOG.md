@@ -8,13 +8,16 @@
 
 ## [0.10.3] - 2026-12-07
 
+- 2026-12-08 实测收尾：冻结 v2 从最新 8750 步真实 GPU 恢复至 9120 updates / 74707867 targets，remaining 0、`pass_complete=true`、退出 0；9000/9120 完整状态自动 Drive 保存成功。完整 held-out validation/test NLL 为 3.931152/4.028126、PPL 为 50.9656/56.1556；推理严格加载与有限 CUDA logits 通过，实际生成仍重复且语义/事实不可靠，不能称为语言质量或指令能力通过。
+- 本次仅续训最后 370 步 / 3027968 tokens，约 381.816 秒包含保存/小评估/生成，非整轮从零耗时；冻结身份未变，未纳入 v3 review 新增语料。最终完整检查点与结果已 Drive 保存并独立核对元数据，新 Store 在 Colab / Torch 2.14.1+cu130 完整重新下载最终检查点，SHA、weights-only 完整状态解码与 sampler 严格恢复通过（cursor 291828、remaining 0），未执行额外 optimizer step；Mac 本次未取回最终完整 checkpoint。667/1skip 与旧 CI 仅是先前代码门禁，本次未重跑；原中断和恢复记录保留如下。
+
 - 修复 Drive 8 MiB 分块续传的传输配置：`build_drive_service` 使用官方 `googleapiclient.http.build_http`，避免裸 `httplib2.Http` 将上传进度 HTTP 308 当作需要 `Location` 的重定向而抛出 `RedirectMissingLocation`。续训入口复用该 helper，仅改上传适配层，不改冻结模型源码 `2a5d9b6`、数据或恢复指纹。
 - 真实 T4（`torch 2.14.1+cu130`）已从第 1000 步恢复至 1250 步，累计 10240000 tokens，约 14.5k tokens/s、峰值显存 7.45 GiB。首次多分块自动上传失败时，保存屏障停止进程，保留第 1000 步云端点和第 1250 步本地完整临时文件。修正传输后，1250 步检查点 1513318411 bytes 已补传，独立 Drive 连接器核对大小和 MD5 通过，无须重跑这 250 步。
 - 原 70237-byte CPU 云端验收小于一个分块，没有覆盖中间分块的 HTTP 308；真实 loopback 多分块传输四项均实际通过，使用 Google SDK 和本地 HTTP 服务，非 mock、非 skip。本轮整套 667 项通过、1 项 CUDA-only 跳过，退出 0（2 条已有 `prepare_data` SyntaxWarning）。
 - 新增锁定的 `requirements-drive.txt` 供适配器与真实传输回归安装；CPU CI 安装该文件，baseline 不增加此依赖。0.10.3 修复 bundle 已上传并核验 MD5。
 - 真实 GPU 多分块自动保存闭环通过：新进程重新下载服务端 1250 步并校验 SHA，1500 步的 1513318411-byte 完整检查点经保存屏障自动上传，服务端 size/MD5 一致并写入 `complete=true` 后继续训练，已观察到 1625 步；独立 Drive 连接器亦核对 1500 步大小/MD5。该作业随后中断，1500 步固定 65536 目标验证 NLL 为 4.782824993，不是最终完整 held-out 评估。
 
-- 2026-12-07 约北京时间 17:56，Colab 以 `inactivity or maximum duration` 断开，无法进一步确定原因；未重连或重启。同一作业最后观测 8850 步 / 72499099 tokens，云端最新完整点为 8750 步 / 71679899 tokens，Drive 连接器与 rclone 元数据一致，现有 rclone 单线程重试已独立完整取回 8750 步，大小/MD5/SHA、完整状态和采样器严格加载核验通过；Mac 仅读取验证，未做优化器更新或第 8750 步 GPU 实际续训。单遍及最终完整 held-out 评估未完成；后续从同指纹最新完好点继续，不固定回退 1000。至少最后观测 100 步未保存，仍可能重跑最后 250 步间隔及在途保存覆盖的进度；冻结 v2 身份未变，未纳入 v3 语料。
+- 历史中断：2026-12-07 约北京时间 17:56，Colab 以 `inactivity or maximum duration` 断开，无法进一步确定原因；未重连或重启。同一作业最后观测 8850 步 / 72499099 tokens，云端最新完整点为 8750 步 / 71679899 tokens，Drive 连接器与 rclone 元数据一致，现有 rclone 单线程重试已独立完整取回 8750 步，大小/MD5/SHA、完整状态和采样器严格加载核验通过；Mac 仅读取验证，未做优化器更新或第 8750 步 GPU 实际续训。单遍及最终完整 held-out 评估未完成；后续从同指纹最新完好点继续，不固定回退 1000。至少最后观测 100 步未保存，仍可能重跑最后 250 步间隔及在途保存覆盖的进度；冻结 v2 身份未变，未纳入 v3 语料。
 
 ## [0.10.2] - 2026-12-06
 
