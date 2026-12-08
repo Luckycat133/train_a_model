@@ -14,6 +14,7 @@ import pytest
 
 
 TRAINING_SOURCE = Path(__file__).resolve().parents[1] / "src" / "training"
+CHECKPOINT_SOURCE = TRAINING_SOURCE / "checkpoint_manager.py"
 
 
 @pytest.fixture(autouse=True)
@@ -45,13 +46,14 @@ class TestModuleStructure:
         assert "GRPOTrainer" in content
 
     def test_base_trainer_has_required_classes(self):
-        """Test that base_trainer.py has required classes."""
-        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
-        assert "class TrainingConfig" in content
-        assert "class TrainingStats" in content
-        assert "class CheckpointManager" in content
-        assert "class BaseTrainer" in content
-        assert "abstractmethod" in content
+        """Test that base_trainer.py and checkpoint_manager.py have required classes."""
+        base_content = (TRAINING_SOURCE / "base_trainer.py").read_text()
+        ckpt_content = CHECKPOINT_SOURCE.read_text()
+        assert "class TrainingConfig" in ckpt_content
+        assert "class TrainingStats" in ckpt_content
+        assert "class CheckpointManager" in ckpt_content
+        assert "class BaseTrainer" in base_content
+        assert "abstractmethod" in base_content
 
     def test_pretrain_has_causal_lm_trainer(self):
         """Test that pretrain.py has CausalLanguageModelTrainer."""
@@ -105,7 +107,7 @@ class TestBaseTrainerInterface:
 
     def test_checkpoint_manager_methods(self):
         """Test CheckpointManager has required methods."""
-        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
+        content = CHECKPOINT_SOURCE.read_text()
         assert "def save" in content
         assert "def load" in content
         assert "def find_latest" in content
@@ -116,7 +118,7 @@ class TestTrainingConfig:
 
     def test_config_has_training_attributes(self):
         """Test TrainingConfig has required training attributes."""
-        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
+        content = CHECKPOINT_SOURCE.read_text()
         required_attrs = [
             "context_length",
             "batch_size",
@@ -133,7 +135,7 @@ class TestTrainingConfig:
 
     def test_config_from_dict_method(self):
         """Test TrainingConfig has from_dict method."""
-        content = (TRAINING_SOURCE / "base_trainer.py").read_text()
+        content = CHECKPOINT_SOURCE.read_text()
         assert "def from_dict" in content
 
 
