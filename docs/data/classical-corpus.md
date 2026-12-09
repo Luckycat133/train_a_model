@@ -1,8 +1,62 @@
-# 古典语料研究管线（0.10.3）
+# 古典语料研究管线（0.10.4）
 
 ## 定位
 
 本管线为用户授权的有界古典语料研究管线，属 0.10.0 新增，**非主训练 CLI 替换**。它不启动 `src.run` 主训练入口，不提交模型权重和语料数据，不把 loss 下降等同可用语言能力。保留已有归档历史定位，归档验收条件不变。扩充后的研究数据库不替换冻结 v2 训练数据，v1/v2 历史事实保留。
+
+## 阶段续训（0.10.4）
+
+独立入口 [continue_classical.py](../../scripts/continue_classical.py) 用于经用户授权的 continued base pretraining。冻结 v2 已完成 9120 步 / 74707867 预测目标，完整测试 PPL 56.1556；生成仍重复、语义和事实不可靠，语言质量未通过。不得再次派发同一冻结 v2 单遍并将其称为新增语料优化。
+
+### 阶段身份与迁移
+
+`--plan` JSON 使用 `format=classical-continuation-plan-v1`，包含唯一 `run_id`，父检查点的 `sha256`、`fingerprint`、完整 `model` 配置和 `tokenizer_sha256`，以及 `data_identity`、`admission_report_sha256`、`diagnosis`、`epochs`、`context`、`batch`、`accumulation`、`seed`、`learning_rate`、`warmup_updates` 和 `checkpoint_ratio`。保持父模型形状与冻结词表，`context` 不得超过父模型 `max_len`；该入口不扩词表、不改变模型架构。新数据身份由 train/validation/test 的源文件哈希、packed 文件哈希和词表哈希计算。
+
+首次阶段初始化严格检查父 SHA、父指纹和模型配置，仅载入模型权重。优化器、调度器、scaler、采样器、计数和随机流重新初始化，属于显式 **warm start**。父检查点保留，不改旧指纹。新阶段配置同时绑定计划、源码 revision/文件哈希、数据、词表和 Torch/设备/精度；评估 batch 数、步数间隔、生成长度和固定评估 seed 也纳入指纹。这些身份变化需要新阶段，不能放宽严格恢复检查。GPU pilot 的执行步数上限不改变计划身份。
+
+阶段内部恢复完整模型、优化器、调度器、scaler、Python/NumPy/CPU/CUDA RNG、epoch 与数据游标。同一 epoch 内无放回消费目标，耗尽后用 `seed + epoch` 建立下一遍的确定顺序。恢复同阶段时要求计划、源码、数据和运行时身份一致，不能用更换指纹掩盖不兼容。
+
+### 语料与执行门禁
+
+v3 原库新增来源保持 `review`；训练准入通过独立、可追溯清洗快照决定，不把全部待审来源改为 approved。按作品、异名/异版本和重复内容隔离后再打包，审计 OOV、缺字、目录和模板噪声，保留原文、排除理由及来源。旧 v2 完整测试只作回归，反复调参后不称新盲测；新评估集须保留 v2 未见作品。
+
+`packed/training_approval.json` 的 `data_identity` 必须匹配计划。每个门禁在 `gates` 中为 true，并在 `evidence` 下提供 `{ "file": "packed 内相对路径.json", "sha256": "文件 SHA-256" }`；收据文件须为 JSON 且 `passed=true`。先检查 `corpus_audit`，其报告须绑定相同 `data_identity`，SHA 必须等于计划的 `admission_report_sha256`。`--full-stage` 另检查以下收据内容：
+
+- `cpu_resume`：当前续训脚本的 `script_sha256`、非空的已执行测试 `command`、`exit_code=0`。
+- `gpu_pilot` 和 `gpu_resume`：当前阶段 `fingerprint`、`data_identity`、`device=cuda`、相同 `torch_version`、`finite_loss=true` 及正整数 `updates`；`cloud_checkpoint` 须有同指纹和步数、非空 `file_id`、正整数 `bytes`、合法 SHA-256 和 `complete=true`，并声明 `fresh_download_sha256_verified=true`。这些字段应来自真实服务端校验和完整重新下载，不用本地文件存在替代。
+- `gpu_resume` 另须 `full_state_restored=true`、非负 `restored_updates` 与正整数 `actual_optimizer_updates_after_restore`；两者之和必须等于报告的 `updates`，证明恢复后实际推进优化器。
+
+入口拒绝不匹配的字段与收据哈希；调用方仍须保留并核验实际命令、日志、云端元数据及恢复证据，不能仅凭手写 `passed=true` 宣称门禁通过。旧 v2 收据不能自动批准当前新阶段。
+
+```bash
+# 使用已冻结的 stage-plan.json、已审 packed 与核验过的父检查点。
+# 每个阶段使用独立的 Drive 目录和日志目录；先在同一 T4 环境验证有界 pilot。
+python scripts/continue_classical.py --plan stage-plan.json --packed ./admitted/packed \
+  --parent-checkpoint ./parent_v2_9120.pt --out ./stage-pilot --device cuda \
+  --folder-id "$STAGE_DRIVE_FOLDER_ID" --journal-dir ./stage-journal --pilot-updates 4
+
+# 核验 pilot 的完整云端保存、独立下载和实际恢复后，写入真实门禁收据。
+# Drive 自动发现该 run/指纹最新完好点；不要同时传 --resume。
+python scripts/continue_classical.py --plan stage-plan.json --packed ./admitted/packed \
+  --parent-checkpoint ./parent_v2_9120.pt --out ./stage-run --device cuda \
+  --folder-id "$STAGE_DRIVE_FOLDER_ID" --journal-dir ./stage-journal --full-stage
+```
+
+不使用 Drive 的有界本地测试可通过 `--resume` 显式恢复；生产续训须传 `--folder-id`、`--journal-dir` 并验证真实云端保存。`--revision` 可额外锁定源码 commit。`python scripts/continue_classical.py --help` 给出实际参数。
+
+真实 CUDA 恢复验收入口为 `scripts/verify_classical_stage_live.py --repo REPO --packed PACKED --plan PLAN --parent-checkpoint PARENT --out PROOF_OUT --folder-id STAGE_FOLDER`。它在同一计划下比较连续 4 步与真实 Drive 保存/恢复的 2＋2 步，并从新 Store 完整下载比较全部状态；成功才生成对应 GPU 收据。独占锁、原 operation 记录与运行前云端检查拒绝重复派发。失败或中断后先检查原进程、日志和云端点，勿重复运行 driver。它必须在实际 CUDA 环境执行，源码检查不能代替其结果。
+
+2026-12-09 本地最终离线 `tests test` 门禁为 **681 passed / 1 CUDA-only skipped**，退出 0，37.10 秒；Python 3.12 / Torch 2.15.0 / macOS。初轮发现两条旧版本断言仍固定 0.10.3，同步至 0.10.4 后重新完整运行通过。新增阶段跨 epoch、完整状态恢复、失败保存屏障、时间保存及信号边界均有真实小模型回归；这不等同于新阶段实际 GPU 或语言质量验收。
+
+### 保存、诊断与外部调度
+
+默认 `--save-every 250 --save-seconds 300`，允许更密集，拒绝放宽；在优化器更新边界按先到条件保存，评估或在途上传本身可能耗时。完整状态先同步提交至 Drive，只有服务端大小/MD5/`complete` 核验通过才继续更新；保存失败立即停止。恢复下载核对 SHA，坏点回退留证，旧点不删除。SIGTERM/SIGINT 在运行时仍存活时尽力补存；被强制回收后不能假设还有保存机会，记录最后观测步数、最新已核验点及未保存间隔。
+
+固定验证窗口和五个固定 prompt/seed/采样参数记录阶段变化；默认每 500 步评估，`max_validation_nll_increase` 默认 0.35，可在计划中明确设置，超过相对本阶段初始验证 NLL 的阈值即暂停当前阶段。这是数值退化护栏，不是用户质量验收标准。完整阶段结束后另做全留出目标评估、旧 v2 回归和真实样例审查，报告重复、连贯性、风格与事实可靠性；工程门禁或较低 PPL 均不自动表示达标。
+
+当前外部授权调度（2026-12-08 指示，覆盖下方历史停止范围）：每天北京时间 15:00 仅触发一次，先核对原作业，避免重复派发。资源可用时持续有意义的训练；阶段结束后诊断并衔接下一阶段，直至实际 Colab usage limit 或资源回收。撞限后完成保存核对、日志复盘与代码/数据策略优化，次日 15:00 续训。该调度由外部任务管理，不由训练脚本创建或删除；单阶段结束、单遍完成、质量改善或撞限均不得自动删除/停用，只有用户明确要求才停止。免费配额刷新与低负载时段不作固定保证，不购买算力或绕过限制。
+
+新增阶段的真实 GPU 恢复、云端可取回性、吞吐、显存和语言质量结果，必须记录在该阶段实测回执中；下方 v2 与 0.10.3 的证据仅适用于各自历史版本。
 
 ## 冻结v2完整单遍结果（2026-12-08）
 

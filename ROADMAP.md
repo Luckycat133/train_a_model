@@ -1,6 +1,6 @@
 # 灵猫墨韵：交付状态与路线图
 
-## 当前维护入口 — 2026-12-08
+## 当前维护入口 — 2026-12-09
 
 当前重构分支定位仍为 **Experimental — Preparing for Archive**。分支在 `2026-11-15` 审查后已完成两轮有界 CPU 工程收敛与职责解耦；下方 `2026-11-15` 矩阵及 `R0–R3` 条目作为历史审查快照保留，不再表示这些基础接口尚未实现。当前工程证据与分层边界统一见 [实验报告](EXPERIMENT_REPORT.md#current-engineering-evidence--2026-11-29)，执行门禁见 [VALIDATION](docs/development/VALIDATION.md)。
 
@@ -13,6 +13,12 @@
   - 公开 `src.run` 入口与 `src/training/` 实验性训练器虽已共享底层 `runtime` 原语，但各自承担 CLI 与原型验证职责，不能包装为已验收的多卡生产训练平台。
   - CI 包含 `baseline`、`tokenizer-id`、`cpu-training` 三项；分支 `1fd15c1` 的 [CI 46256505396](https://github.com/Luckycat133/train_a_model/actions/runs/46256505396) 与 `6f72b3a` 的 [CI 47383504485](https://github.com/Luckycat133/train_a_model/actions/runs/47383504485) 为对应历史提交的运行记录，不替代新提交的检查。
   - 真实授权语料预训练与作品级去重切分、SentencePiece BPE/Unigram 训练验收、CUDA/MPS/多卡分布式执行、`torch.compile` Inductor 实际加速收益、真实偏好语料 RL（DPO/GRPO）闭环质量验收、held-out 语言模型质量指标（G6）以及历史大体积权重清理仍未验收。
+
+### 2026-12-09 — 独立阶段续训与当前外部调度
+
+用户授权在已备份 v3 研究库上继续清洗准入及 base model 质量优化。0.10.4 新增独立 `scripts/continue_classical.py`：新阶段从核验过的 v2 模型权重显式 warm start，重置优化器/调度器/scaler/数据游标/RNG，绑定新的运行、数据、计划、源码和父检查点身份；同阶段才完整恢复，并支持多 epoch。冻结 v2 单遍及原指纹保持不变。新阶段 GPU、保存恢复、全留出集和生成质量证据仍须逐项取得，不能继承 v2 工程结论。用法及门禁见[阶段续训](docs/data/classical-corpus.md#阶段续训0104)。
+
+当前外部授权任务每天北京时间 15:00 触发一次；先跟进原作业，资源可用时在阶段诊断基础上持续有意义的训练至 Colab usage limit 或资源回收，之后复盘，次日续训。完整检查点按最多 250 步或 300 秒在更新边界同步保存；强制回收后不承诺还能补存。单阶段、单遍完成和撞限均不自动删除或停用任务，只有用户明确要求才停止。下方“任务已删除”仅记录原 v2 收尾时的历史动作，已被这次持续质量目标与调度指示覆盖；训练软件本身不管理外部定时任务。
 
 ### 2026-12-08 — 冻结 v2 完整单遍与 held-out 评估
 

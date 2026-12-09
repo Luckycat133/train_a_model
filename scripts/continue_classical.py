@@ -1,0 +1,444 @@
+"""Explicit weights-only stage migration and exact within-stage continuation.
+
+The historical one-pass v2 runner is untouched. A versioned plan identifies the
+parent, admitted data and new schedule; execution/pilot limits do not change it.
+Drive saves are synchronous commit barriers, never background best effort.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import nullcontext
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pretrain_classical import data_identity, digest, native_precision, optimizer_update, write_json
+
+
+def checked_evidence(packed, approval, gate, *, fingerprint=None, config=None):
+    if approval.get('gates', {}).get(gate) is not True:
+        raise ValueError('missing stage gate: ' + gate)
+    item = approval.get('evidence', {}).get(gate, {})
+    path = (packed / item.get('file', '')).resolve()
+    if not path.is_relative_to(packed.resolve()) or not path.is_file():
+        raise ValueError('gate evidence must be a file inside packed: ' + gate)
+    if digest(path) != item.get('sha256'):
+        raise ValueError('gate evidence SHA-256 mismatch: ' + gate)
+    report = json.loads(path.read_text())
+    if report.get('passed') is not True:
+        raise ValueError('gate evidence did not pass: ' + gate)
+    if gate == 'corpus_audit' and report.get('data_identity') != approval['data_identity']:
+        raise ValueError('corpus audit evidence belongs to different data')
+    if gate == 'cpu_resume':
+        if (report.get('script_sha256') != digest(__file__) or report.get('exit_code') != 0
+                or not isinstance(report.get('command'), str) or not report['command'].strip()):
+            raise ValueError('CPU resume evidence must bind current source and executed test command')
+    if gate in ('gpu_resume', 'gpu_pilot'):
+        checkpoint = report.get('cloud_checkpoint', {})
+        if (report.get('fingerprint') != fingerprint or report.get('data_identity') != config['data_identity']
+                or report.get('device') != 'cuda' or report.get('torch_version') != config['torch_version']
+                or report.get('finite_loss') is not True or type(report.get('updates')) is not int
+                or report['updates'] < 1 or checkpoint.get('complete') is not True
+                or checkpoint.get('fingerprint') != fingerprint or checkpoint.get('updates') != report['updates']
+                or not isinstance(checkpoint.get('file_id'), str) or not checkpoint['file_id']
+                or type(checkpoint.get('bytes')) is not int or checkpoint['bytes'] < 1
+                or not re.fullmatch('[0-9a-f]{64}', str(checkpoint.get('sha256', '')))
+                or report.get('fresh_download_sha256_verified') is not True):
+            raise ValueError('GPU evidence must bind this stage/runtime and complete cloud readback: ' + gate)
+        if gate == 'gpu_resume':
+            restored, advanced = report.get('restored_updates'), report.get('actual_optimizer_updates_after_restore')
+            if (report.get('full_state_restored') is not True or type(restored) is not int or restored < 0
+                    or type(advanced) is not int or advanced < 1 or restored + advanced != report['updates']):
+                raise ValueError('GPU resume evidence must prove actual optimizer progress after full-state restore')
+    return item['sha256']
+
+
+def prepare(args):
+    import numpy as np
+    import torch
+    for name, module in list(sys.modules.items()):
+        if name == 'src' or name.startswith('src.'):
+            filename = getattr(module, '__file__', None)
+            if filename is None or not Path(filename).resolve().is_relative_to(ROOT / 'src'):
+                raise ValueError('cached model modules belong to another source tree: ' + name)
+    from src.corpus.sampling import TokenWindowSampler
+    if min(args.eval_batches, args.eval_every, args.generation_tokens) < 1:
+        raise ValueError('positive evaluation intervals and generation length required')
+    packed = Path(args.packed)
+    plan = json.loads(Path(args.plan).read_text())
+    required = {'format', 'run_id', 'parent', 'data_identity', 'epochs', 'context',
+                'batch', 'accumulation', 'seed', 'learning_rate', 'warmup_updates',
+                'checkpoint_ratio', 'diagnosis', 'admission_report_sha256'}
+    if not required <= plan.keys() or plan['format'] != 'classical-continuation-plan-v1':
+        raise ValueError('invalid continuation plan')
+    for k in ('epochs', 'context', 'batch', 'accumulation', 'warmup_updates'):
+        if type(plan[k]) is not int or plan[k] < 1:
+            raise ValueError('positive integer plan field required: ' + k)
+    if (type(plan['seed']) is not int or not isinstance(plan['run_id'], str) or not plan['run_id']
+            or not isinstance(plan['diagnosis'], str) or not plan['diagnosis'].strip()):
+        raise ValueError('run identity, seed and diagnosis are required')
+    if (not math.isfinite(plan['learning_rate']) or plan['learning_rate'] <= 0
+            or not math.isfinite(plan['checkpoint_ratio']) or not 0 <= plan['checkpoint_ratio'] <= 1):
+        raise ValueError('invalid learning rate or checkpoint ratio')
+    if not math.isfinite(plan.get('max_validation_nll_increase', .35)) or plan.get('max_validation_nll_increase', .35) <= 0:
+        raise ValueError('validation guard increase must be finite and positive')
+    if not 1 <= args.save_every <= 250 or not 0 < args.save_seconds <= 300:
+        raise ValueError('save interval must be <=250 updates and <=300 seconds')
+    if args.pilot_updates is not None and not 1 <= args.pilot_updates <= 300:
+        raise ValueError('pilot_updates must be between 1 and 300')
+    if not args.full_stage and args.pilot_updates is None:
+        raise ValueError('choose an explicit pilot limit or --full-stage')
+    meta = json.loads((packed / 'manifest.json').read_text())
+    codec = json.loads((packed / 'tokenizer.json').read_text())
+    vocab = codec['vocab']
+    if (sorted(vocab.values()) != list(range(len(vocab))) or len(vocab) >= 65536
+            or [vocab.get(k) for k in ('<pad>', '<unk>', '<bos>', '<eos>')] != [0, 1, 2, 3]):
+        raise ValueError('invalid frozen character vocabulary')
+    for split in ('train', 'validation', 'test'):
+        if digest(packed / (split + '.bin')) != meta['bin_hashes'][split]:
+            raise ValueError('corrupt packed split: ' + split)
+    if digest(packed / 'tokenizer.json') != meta['tokenizer_sha256']:
+        raise ValueError('tokenizer hash mismatch')
+    parent = plan['parent']
+    if plan['context'] > parent['model']['max_len']:
+        raise ValueError('stage context exceeds parent model maximum length')
+    if (meta['tokenizer_sha256'] != parent['tokenizer_sha256']
+            or parent['model']['vocab_size'] != len(vocab)):
+        raise ValueError('stage must retain the parent vocabulary and model shape')
+    if data_identity(meta) != plan['data_identity']:
+        raise ValueError('stage plan data identity mismatch')
+    approval = json.loads((packed / 'training_approval.json').read_text())
+    if approval.get('data_identity') != plan['data_identity']:
+        raise ValueError('approval belongs to different data')
+    if checked_evidence(packed, approval, 'corpus_audit') != plan['admission_report_sha256']:
+        raise ValueError('plan admission report mismatch')
+    data = {}
+    for split in ('train', 'validation', 'test'):
+        data[split] = np.memmap(packed / (split + '.bin'), dtype='<u2', mode='r')
+        if len(data[split]) <= plan['context'] + 1 or int(data[split].max()) >= len(vocab):
+            raise ValueError('invalid packed token range/length: ' + split)
+    if meta['counts']['train']['unknown_fraction'] >= .01:
+        raise ValueError('training OOV exceeds one percent')
+    device = torch.device('cuda' if args.device == 'auto' and torch.cuda.is_available()
+                          else 'cpu' if args.device == 'auto' else args.device)
+    if device.type == 'cuda' and not torch.cuda.is_available():
+        raise ValueError('CUDA unavailable')
+    dtype = native_precision(torch, device)
+    sampler = TokenWindowSampler(len(data['train']), plan['context'], plan['batch'], plan['seed'])
+    per_epoch = math.ceil(sampler.n_windows / (plan['batch'] * plan['accumulation']))
+    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    if args.revision and revision != args.revision:
+        raise ValueError('source revision mismatch')
+    config = dict(format='classical-continuation-state-v1', plan=plan,
+                  migration='model_weights_only; optimizer/scheduler/scaler/data_cursor/RNG reset',
+                  model=parent['model'], planned_updates=per_epoch * plan['epochs'],
+                  updates_per_epoch=per_epoch, source_revision=revision,
+                  max_validation_nll_increase=plan.get('max_validation_nll_increase', .35),
+                  evaluation=dict(batches=args.eval_batches, every_updates=args.eval_every,
+                                  generation_tokens=args.generation_tokens, seed=8675309),
+                  source_hashes={str(p.relative_to(ROOT)): digest(p) for p in
+                      [ROOT / 'scripts/continue_classical.py', ROOT / 'scripts/pretrain_classical.py',
+                       ROOT / 'scripts/drive_checkpointing.py', *sorted((ROOT / 'src').rglob('*.py'))]},
+                  torch_version=str(torch.__version__), device=device.type, precision=str(dtype),
+                  data_identity=plan['data_identity'], tokenizer_sha256=meta['tokenizer_sha256'])
+    fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    if args.full_stage:
+        for gate in ('cpu_resume', 'gpu_resume', 'gpu_pilot'):
+            checked_evidence(packed, approval, gate, fingerprint=fingerprint, config=config)
+    return plan, config, fingerprint, vocab, data, device, dtype
+
+
+def train(args, *, store=None):
+    os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+    from src.model import SimpleTransformer
+    from src.corpus.sampling import TokenWindowSampler
+    from drive_checkpointing import checkpoint_guard
+    plan, config, fingerprint, vocab, data, device, dtype = prepare(args)
+    if store is not None and store.run_id != plan['run_id']:
+        raise ValueError('Drive store run identity mismatch')
+    cuda = device.type == 'cuda'
+    torch.set_num_threads(2)
+    torch.manual_seed(plan['seed']); random.seed(plan['seed']); np.random.seed(plan['seed'])
+    if cuda:
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    if (out / 'config.json').exists() and json.loads((out / 'config.json').read_text()) != config:
+        raise ValueError('output directory belongs to a different stage/config')
+    resume = Path(args.resume) if args.resume else None
+    receipt = None
+    if store is not None:
+        if resume is not None:
+            raise ValueError('Drive discovery owns resume; do not supply --resume')
+        restore = Path(tempfile.mkdtemp(prefix='restore-', dir=out)) / 'checkpoint.pt'
+        receipt = store.restore_latest(fingerprint, restore)
+        if receipt is not None:
+            resume = restore
+    if resume is None and list(out.glob('checkpoint*.pt')):
+        raise ValueError('existing local checkpoint requires explicit resume')
+    # Network retry jitter during cloud discovery cannot change stage-zero RNG.
+    torch.manual_seed(plan['seed']); random.seed(plan['seed']); np.random.seed(plan['seed'])
+    model = SimpleTransformer(**config['model']).to(device)
+    if not cuda and sum(p.numel() for p in model.parameters()) > 1_000_000:
+        raise ValueError('large-model CPU training is prohibited; use an available GPU')
+    model.gradient_checkpointing = plan['checkpoint_ratio'] > 0
+    model.set_gradient_checkpointing_ratio(plan['checkpoint_ratio'])
+    optimizer = torch.optim.AdamW(model.parameters(), lr=plan['learning_rate'], weight_decay=.1, fused=cuda)
+    warmup = min(plan['warmup_updates'], config['planned_updates'])
+    def lr_scale(step):
+        if step < warmup:
+            return (step + 1) / warmup
+        phase = min(1, (step - warmup) / max(1, config['planned_updates'] - warmup))
+        return .1 + .9 * .5 * (1 + math.cos(math.pi * phase))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_scale)
+    scaler = torch.amp.GradScaler('cuda', enabled=cuda and dtype == torch.float16, init_scale=1024)
+    epoch = updates = attempts = tokens = 0
+    initial_validation = None
+    sampler = TokenWindowSampler(len(data['train']), plan['context'], plan['batch'], plan['seed'])
+    if resume is not None:
+        state = torch.load(resume, map_location='cpu', weights_only=True)
+        if state.get('fingerprint') != fingerprint or state.get('config') != config:
+            raise ValueError('resume stage/data/source/runtime mismatch')
+        if receipt is not None and any(state[k] != receipt[k] for k in ('updates', 'attempts', 'tokens')):
+            raise ValueError('Drive receipt counters differ from restored state')
+        epoch, updates, attempts, tokens = (state[k] for k in ('epoch', 'updates', 'attempts', 'tokens'))
+        initial_validation = state['initial_validation']
+        if not 0 <= epoch < plan['epochs'] or not 0 <= updates <= config['planned_updates']:
+            raise ValueError('invalid restored stage progress')
+        sampler = TokenWindowSampler(len(data['train']), plan['context'], plan['batch'], plan['seed'] + epoch)
+        sampler.load_state_dict(state['sampler_state'])
+        model.load_state_dict(state['model_state_dict'], strict=True)
+        optimizer.load_state_dict(state['optimizer_state_dict'])
+        scheduler.load_state_dict(state['scheduler_state_dict']); scaler.load_state_dict(state['scaler_state_dict'])
+        random.setstate(state['python_rng_state']); torch.set_rng_state(state['cpu_rng_state'])
+        ns = state['numpy_rng_state']; np.random.set_state((ns[0], np.array(ns[1], dtype=np.uint32), *ns[2:]))
+        if cuda:
+            torch.cuda.set_rng_state_all(state['cuda_rng_state'])
+        del state
+    else:
+        if args.parent_checkpoint is None or digest(args.parent_checkpoint) != plan['parent']['sha256']:
+            raise ValueError('explicit parent checkpoint SHA-256 mismatch')
+        parent = torch.load(args.parent_checkpoint, map_location='cpu', weights_only=True)
+        if (parent.get('fingerprint') != plan['parent']['fingerprint']
+                or parent['config']['model'] != config['model']):
+            raise ValueError('parent fingerprint/model mismatch')
+        model.load_state_dict(parent['model_state_dict'], strict=True)
+        if any(not torch.isfinite(v).all().item() for v in model.state_dict().values() if v.is_floating_point()):
+            raise ValueError('nonfinite parent model weights')
+        del parent
+    write_json(out / 'config.json', config)
+    stopped = []
+    def request_stop(signum, _frame):
+        stopped.append(signum)
+    old_handlers = {s: signal.signal(s, request_stop) for s in (signal.SIGTERM, signal.SIGINT)}
+    started = time.monotonic(); start_updates = updates; start_tokens = tokens
+    last_save_time = started; last_saved_updates = updates
+    step_times = []
+    log = (out / 'metrics.jsonl').open('a', encoding='utf-8', buffering=1)
+    def record(value):
+        value.update(updates=updates, attempts=attempts, tokens=tokens, epoch=epoch,
+                     remaining_windows=sampler.remaining, fingerprint=fingerprint,
+                     elapsed_seconds=time.monotonic() - started)
+        log.write(json.dumps(value, ensure_ascii=False, allow_nan=False) + '\n')
+        write_json(out / 'status.json', value)
+        print('METRIC', json.dumps(value, ensure_ascii=False), flush=True)
+    def save():
+        nonlocal last_save_time, last_saved_updates
+        path = out / f'checkpoint_step_{updates:06d}_attempt_{attempts:06d}.pt'
+        ns = np.random.get_state()
+        state = dict(fingerprint=fingerprint, config=config, model_state_dict=model.state_dict(),
+                     optimizer_state_dict=optimizer.state_dict(), scheduler_state_dict=scheduler.state_dict(),
+                     scaler_state_dict=scaler.state_dict(), updates=updates, attempts=attempts, tokens=tokens,
+                     epoch=epoch, initial_validation=initial_validation,
+                     sampler_state=sampler.state_dict(), python_rng_state=random.getstate(),
+                     numpy_rng_state=(ns[0], ns[1].tolist(), *ns[2:]), cpu_rng_state=torch.get_rng_state(),
+                     cuda_rng_state=torch.cuda.get_rng_state_all() if cuda else [])
+        temporary = path.with_suffix('.tmp'); torch.save(state, temporary)
+        with temporary.open('rb') as f:
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+        write_json(out / 'latest.json', {'checkpoint': path.name, 'updates': updates, 'sha256': digest(path)})
+        last_save_time = time.monotonic(); last_saved_updates = updates
+        return path
+    def autocast():
+        return torch.autocast('cuda', dtype=dtype) if cuda else nullcontext()
+    def evaluate():
+        model.eval(); rng = np.random.default_rng(8675309); total = count = 0
+        with torch.inference_mode(), autocast():
+            for _ in range(args.eval_batches):
+                starts = rng.integers(0, len(data['validation']) - plan['context'], size=plan['batch'])
+                x = torch.from_numpy(np.stack([data['validation'][i:i + plan['context']].astype(np.int64) for i in starts])).to(device)
+                y = torch.from_numpy(np.stack([data['validation'][i + 1:i + plan['context'] + 1].astype(np.int64) for i in starts])).to(device)
+                total += F.cross_entropy(model(x).float().flatten(0, 1), y.flatten(), reduction='sum').item()
+                count += y.numel()
+        if not math.isfinite(total):
+            raise FloatingPointError('nonfinite validation loss')
+        return dict(nll=total / count, perplexity=math.exp(min(80, total / count)), tokens=count)
+    def generate():
+        model.eval(); rows = []; inverse = {v: k for k, v in vocab.items()}
+        with torch.random.fork_rng(devices=[device.index or 0] if cuda else []), torch.inference_mode():
+            for i, prompt in enumerate(('天地玄黃，', '學而時習之，', '昔者莊周夢為胡蝶，', '山川異域，', '春江潮水連海平，')):
+                torch.manual_seed(12345 + i); ids = [vocab.get(c, 1) for c in prompt]; new = []
+                for _ in range(args.generation_tokens):
+                    with autocast():
+                        logits = model(torch.tensor([ids[-plan['context']:]], device=device))[0, -1].float() / .8
+                    logits[:3] = -torch.inf
+                    values, indices = logits.topk(min(40, len(vocab) - 3))
+                    token = int(indices[torch.multinomial(values.softmax(-1), 1)])
+                    if token == 3:
+                        break
+                    ids.append(token); new.append(inverse[token])
+                rows.append(dict(prompt=prompt, continuation=''.join(new)))
+        return rows
+    try:
+        with checkpoint_guard(store, out) if store is not None else nullcontext():
+            # Persist explicit migration before consuming any newly admitted token.
+            baseline = evaluate()
+            if initial_validation is None:
+                initial_validation = baseline
+            checkpoint = save()
+            write_json(out / 'resumed_baseline.json', {'validation': baseline, 'samples': generate(), 'resume_from': str(resume) if resume else None})
+            if cuda:
+                torch.cuda.reset_peak_memory_stats()
+            record({'state': 'running', 'validation': baseline, 'migration': resume is None})
+            quality_guard = baseline['nll'] > initial_validation['nll'] + config['max_validation_nll_increase']
+            while updates < config['planned_updates'] and not stopped and not quality_guard:
+                if args.pilot_updates is not None and updates - start_updates >= args.pilot_updates:
+                    break
+                if time.monotonic() - last_save_time >= args.save_seconds:
+                    checkpoint = save()
+                if stopped:
+                    break
+                if not sampler.remaining:
+                    # A completed epoch checkpoint retains the exhausted sampler.
+                    # The next one is rebuilt from its own deterministic epoch seed.
+                    epoch += 1
+                    sampler = TokenWindowSampler(len(data['train']), plan['context'], plan['batch'], plan['seed'] + epoch)
+                model.train(); window = []; nvalid = 0
+                for _ in range(plan['accumulation']):
+                    try:
+                        x, y, valid = sampler.next_batch(data['train'])
+                    except StopIteration:
+                        break
+                    window.append((x, y)); nvalid += int(valid.sum())
+                if nvalid <= 0:
+                    raise ValueError('empty optimizer window')
+                if cuda:
+                    torch.cuda.synchronize()
+                step_start = time.monotonic()
+                def loss_fn(x, y):
+                    with autocast():
+                        return F.cross_entropy(model(torch.from_numpy(x).to(device)).float().flatten(0, 1),
+                                               torch.from_numpy(y).to(device).flatten(), ignore_index=-100, reduction='sum')
+                loss, retries = optimizer_update(model, optimizer, scheduler, scaler, window, nvalid, loss_fn, cuda=cuda)
+                updates += 1; attempts += retries; tokens += nvalid
+                if cuda:
+                    torch.cuda.synchronize()
+                step_times.append(time.monotonic() - step_start)
+                if (updates - last_saved_updates >= args.save_every
+                        or time.monotonic() - last_save_time >= args.save_seconds
+                        or not sampler.remaining):
+                    checkpoint = save()
+                if updates % 25 == 0:
+                    record(dict(state='running', train_nll=loss, learning_rate=scheduler.get_last_lr()[0],
+                                tokens_per_second=(tokens - start_tokens) / (time.monotonic() - started),
+                                peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30 if cuda else 0))
+                if updates % args.eval_every == 0:
+                    validation = evaluate()
+                    record(dict(state='running', validation=validation, samples=generate()))
+                    if validation['nll'] > initial_validation['nll'] + config['max_validation_nll_increase']:
+                        quality_guard = True
+                        break
+            if last_saved_updates != updates:
+                checkpoint = save()
+            final = evaluate()
+            quality_guard = quality_guard or final['nll'] > initial_validation['nll'] + config['max_validation_nll_increase']
+            complete = updates == config['planned_updates']
+            if complete and tokens != plan['epochs'] * (len(data['train']) - 1):
+                raise ValueError('multi-epoch target coverage mismatch')
+            inference = {k: v.detach().cpu().half() if v.is_floating_point() else v.detach().cpu() for k, v in model.state_dict().items()}
+            torch.save(dict(model_config=config['model'], model_state_dict=inference, updates=updates,
+                            fingerprint=fingerprint, tokenizer_sha256=config['tokenizer_sha256']), out / 'inference_fp16.pt')
+            result = dict(state='stage_complete' if complete else 'paused', stage_complete=complete,
+                          stop_reason='quality_guard' if quality_guard else 'stage_complete' if complete else 'signal' if stopped else 'pilot_boundary',
+                          quality_guard_triggered=quality_guard,
+                          signals=stopped, checkpoint=str(checkpoint), checkpoint_sha256=digest(checkpoint),
+                          validation_before=baseline, validation_after=final,
+                          initial_validation=initial_validation, samples_after=generate(),
+                          sampling=dict(temperature=.8, top_k=40, max_new_tokens=args.generation_tokens,
+                                        seed='12345 + prompt index', bos=False),
+                          tokens_this_run=tokens - start_tokens, updates_this_run=updates - start_updates,
+                          total_targets=plan['epochs'] * (len(data['train']) - 1),
+                          parameters=sum(p.numel() for p in model.parameters()),
+                          peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30 if cuda else 0,
+                          peak_reserved_gib=torch.cuda.max_memory_reserved() / 2**30 if cuda else 0,
+                          mean_optimizer_attempt_seconds=sum(step_times) / max(1, len(step_times)),
+                          parent=plan['parent'], resume_from=str(resume) if resume else None,
+                          last_cloud_receipt=store.last_receipt if store is not None else None)
+            record(result); write_json(out / 'result.json', result)
+            return result
+    except BaseException as exc:
+        # Never try another optimizer update after an upload/numerical failure.
+        record(dict(state='failed', error_type=type(exc).__name__, error=str(exc),
+                    last_cloud_receipt=store.last_receipt if store is not None else None))
+        raise
+    finally:
+        log.close()
+        for signum, handler in old_handlers.items():
+            signal.signal(signum, handler)
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p.add_argument('--plan', required=True, type=Path)
+    p.add_argument('--packed', required=True, type=Path)
+    p.add_argument('--out', required=True, type=Path)
+    p.add_argument('--parent-checkpoint', type=Path)
+    p.add_argument('--resume', type=Path)
+    p.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
+    p.add_argument('--revision')
+    p.add_argument('--pilot-updates', type=int)
+    p.add_argument('--full-stage', action='store_true')
+    p.add_argument('--save-every', type=int, default=250)
+    p.add_argument('--save-seconds', type=float, default=300)
+    p.add_argument('--eval-batches', type=int, default=8)
+    p.add_argument('--eval-every', type=int, default=500)
+    p.add_argument('--generation-tokens', type=int, default=120)
+    p.add_argument('--folder-id')
+    p.add_argument('--journal-dir', type=Path)
+    return p
+
+
+def main():
+    args = parser().parse_args()
+    if args.eval_batches < 1 or args.eval_every < 1:
+        raise ValueError('positive evaluation intervals required')
+    store = None
+    if args.folder_id:
+        import google.auth
+        from drive_checkpointing import DriveCheckpointStore, build_drive_service
+        if not args.journal_dir:
+            raise ValueError('--journal-dir is required with Drive')
+        credentials, _ = google.auth.default()
+        plan = json.loads(args.plan.read_text())
+        store = DriveCheckpointStore(build_drive_service(credentials), args.folder_id, plan['run_id'], args.journal_dir)
+    train(args, store=store)
+
+
+if __name__ == '__main__':
+    main()

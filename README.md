@@ -98,9 +98,15 @@ MLA 是现代模式的可选开关，默认架构及已有非 MLA 断点不变�
 - 版本变更记录：[CHANGELOG.md](CHANGELOG.md)
 - 文档总索引与数据/实验指南：[docs/README.md](docs/README.md) · [docs/data/README.md](docs/data/README.md) · [docs/experiments/README.md](docs/experiments/README.md) · [docs/experiments/quickstart.md](docs/experiments/quickstart.md)
 
-## 有界古典语料研究管线（0.10.3）
+## 有界古典语料研究管线（0.10.4）
 
 本管线为用户授权的有界研究管线，非主 CLI 替换，不启动主训练入口，不提交权重和数据。研究数据库扩充与冻结 v2 训练身份分开，v1/v2 历史事实保留，详见 [docs/data/classical-corpus.md](docs/data/classical-corpus.md)。
+
+0.10.4 新增独立的[阶段续训入口](scripts/continue_classical.py)：从已核验父检查点仅迁移兼容模型权重，显式重置优化器、调度器、scaler、采样器和 RNG，使用新的运行、数据、计划及源码指纹；这次迁移称为 warm start。同阶段中断后恢复完整状态，支持跨 epoch，并按最多 250 步或 300 秒的先到条件在更新边界同步保存。Drive 服务端大小、MD5 和完成标记确认前不继续，失败即停止。旧 v2 单遍入口与历史指纹保持独立。
+
+先使用固定计划和已审语料执行有界 GPU pilot，核验完整保存、重新下载与恢复后，才能带门禁收据执行 `--full-stage`。阶段结束后需比较固定验证、生成与旧 v2 回归，再决定下一阶段；不凭 epoch 完成或 PPL 降低宣称质量通过。新阶段的 GPU 恢复、吞吐、显存与质量结果须由其各自实测回执证明，旧 v2 证据不自动继承。计划格式、命令和门禁见[阶段续训](docs/data/classical-corpus.md#阶段续训0104)。
+
+外部授权调度为每天北京时间 15:00 一次：已有作业运行时跟进同一作业，健康训练持续至 Colab 使用限制或资源回收；阶段完成后先诊断并推进有意义的后续阶段。单阶段、单遍完成或撞限均不得自动删除、停用定时任务，只有用户明确要求才停止。保存依靠训练中的同步检查点；后端强制回收后无法保证补存。
 
 v2 语料（冻结训练数据）：25 个固定来源版本，370694 条完整源文记录 / 131033789 原始字符，84757 派生段落；数据库 455451 行（含 1170 provenance_only 父记录），准入 410403 行，quarantine 45048 行含 1170 父记录，不可等同全部是脏数据；catalogue 候选 10148 条并非全文全获取。v2 快照 400465 条 / 75322172 字符（train 392950 / 74314918，validation 4106 / 723264，test 3409 / 283990），字符词表 16539，train 74707868 tokens；原文 + 父子段落位置溯源，Kanripo `--paragraphs` 仅隔离坏段并保持 book work_id，清洗版本族 与同 source 策略一致。
 

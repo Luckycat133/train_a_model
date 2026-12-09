@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, 'chore/refactor-redundancy-*', 'feat/classical-corpus-*', 'fix/drive-resumable-*']
+    branches: [main, 'chore/refactor-redundancy-*', 'feat/classical-corpus-*', 'feat/classical-v3-*', 'fix/drive-resumable-*']
   pull_request:
 
 permissions:

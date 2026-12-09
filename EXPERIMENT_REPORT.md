@@ -2,6 +2,12 @@
 
 Status: **Experimental — Preparing for Archive**  
 
+## Continued-pretraining scope — 2026-12-09 (0.10.4)
+
+The separately authorized next task is v3 corpus admission and continued **base** pretraining from the verified, completed v2 model. The new [stage entry point](scripts/continue_classical.py) makes an explicit weights-only warm start: optimizer, scheduler, scaler, data cursor, counters and RNG reset, with a new run/plan/data/source/parent identity. Exact full-state restoration applies within that new stage, including deterministic epoch transitions; historical v2 source, fingerprint and completed one-pass evidence remain unchanged. Newly collected `review` sources are not automatically admitted. New-stage CUDA, live Drive restoration, held-out quality and resource measurements require separate receipts; no new GPU or language-quality pass is inferred here.
+
+The current **external** authorized schedule is once daily at 15:00 Asia/Shanghai. It follows an already running job rather than dispatching duplicates and, while useful and numerically healthy, continues across diagnosed stage boundaries until Colab usage limits or runtime reclamation. Complete checkpoints synchronously reach verified Drive storage at update boundaries on the earlier of at most 250 updates or 300 seconds; hard reclamation may prevent any final save. Quota ends that day's GPU dispatch, followed by log/code/data review and next-day restoration. Stage completion, quality improvement and quota are not permission to delete or disable the external task; only an explicit user instruction stops it. Historical statements below that the original v2 task was deleted describe that earlier closeout and do not override this current instruction. Training scripts do not own the external schedule. See the [stage guide](docs/data/classical-corpus.md#阶段续训0104) for migration, admission and recovery contracts.
+
 ## Current engineering evidence — 2026-11-29
 
 The 2026-11-15 audit preserved below is a historical snapshot. Its statements about missing MLA and unverified CPU training describe that earlier commit, not the current branch. The project remains experimental; bounded engineering tests do not establish production model quality, corpus rights, GPU performance, or archive completion.
