@@ -12,6 +12,53 @@ CANONICAL = OpenCC('t2s')
 POETRY_DIRS = {'全唐诗','宋词','元曲','五代诗词','曹操诗集','楚辞','四书五经','论语','诗经','幽梦影','纳兰性德','蒙学'}
 BOOK_ALIASES = {'daxue':'大学','zhongyong':'中庸','mengzi':'孟子','lunyu':'论语','shijing':'诗经','chuci':'楚辞','youmengying':'幽梦影','guwenguanzhi':'古文观止','qianziwen':'千字文','sanzijing-traditional':'三字经'}
 BOOK_DIRS={'四书五经','论语','诗经','楚辞','幽梦影','蒙学'}
+KANRIPO_LEGACY = 'kanripo-legacy-v1'
+KANRIPO_PAGE_AWARE = 'kanripo-page-aware-v2'
+KANRIPO_PARAGRAPH_VERSIONS = {
+    'classical-clean-v2+kanripo-paragraph-v1': KANRIPO_LEGACY,
+    'classical-clean-v2+kanripo-paragraph-page-aware-v2': KANRIPO_PAGE_AWARE,
+}
+
+def prepare_kanripo_text(raw, version=KANRIPO_LEGACY):
+    """Replay explicit source preparation; legacy operations remain byte-stable.
+
+    Page-aware preparation removes only standalone page-marker lines and their
+    own line endings. It does not infer prose boundaries or join physical lines.
+    Offsets into this result are Unicode character offsets, before clean_text.
+    """
+    if version not in (KANRIPO_LEGACY, KANRIPO_PAGE_AWARE):
+        raise ValueError('unsupported Kanripo preparation version: '+str(version))
+    body = re.sub(r'^#.*(?:\n|$)', '', raw, flags=re.M)
+    if version == KANRIPO_PAGE_AWARE:
+        body = re.sub(r'^[ \t]*<pb:[^>\r\n]+>[ \t¶]*(?:\r?\n|\Z)', '', body, flags=re.M)
+    body = re.sub(r'<pb:[^>]+>', '', body).replace('¶', '')
+    heading = r'^\*+\s*' if version == KANRIPO_LEGACY else r'^\*+[ \t]*'
+    return re.sub(heading, '', body, flags=re.M)
+
+def kanripo_paragraph_preparation_version(pipeline_version):
+    """Resolve only complete, supported paragraph pipeline identities."""
+    if not isinstance(pipeline_version, str):
+        raise ValueError('unsupported Kanripo preparation version: pipeline identity must be a string')
+    version = KANRIPO_PARAGRAPH_VERSIONS.get(pipeline_version)
+    if version is None:
+        raise ValueError('unsupported Kanripo preparation version')
+    return version
+
+def is_kanripo_paragraph_child(record_id, pipeline_version, flags=()):
+    """Declared derived identity must not depend on optional metadata keys."""
+    return ('#paragraph:' in record_id or
+        (isinstance(pipeline_version, str) and
+         re.search(r'(?:^|\+)kanripo-paragraph(?:-|$)', pipeline_version) is not None and
+         flags != ['provenance_only']))
+
+def rebuild_kanripo_prepared(raw, pipeline_version, metadata):
+    """Fail closed on unknown or contradictory stored preparation identities."""
+    version = kanripo_paragraph_preparation_version(pipeline_version)
+    marker = metadata.get('source_preparation_version')
+    if (version == KANRIPO_PAGE_AWARE and marker != version) or (
+            version == KANRIPO_LEGACY and marker not in (None, version)):
+        raise ValueError('unsupported or conflicting Kanripo preparation version')
+    return prepare_kanripo_text(raw, version)
 
 def identity(text):
     text=CANONICAL.convert(text)
@@ -75,19 +122,23 @@ def niutrans_records(root):
         rel=f.relative_to(root);book=rel.parts[1];raw=f.read_text(encoding='utf-8')
         yield dict(record_id=str(rel),work_id=work_id(book=book),original_text=raw,prepared_text=raw,metadata={'path':str(rel),'book':book,'chapter':'/'.join(rel.parts[2:-1])})
 
-def kanripo_records(root):
+def kanripo_records(root, *, page_aware=False):
     root=Path(root).resolve()
     for f in safe_files(root,'*.txt'):
         if not re.fullmatch(r'KR\d[a-z]\d{4}_\d+\.txt',f.name):continue
-        raw=f.read_text(encoding='utf-8');title=re.search(r'^#\+TITLE:\s*(.+)',raw,re.M)
+        raw=f.read_bytes().decode('utf-8') if page_aware else f.read_text(encoding='utf-8')
+        title=re.search(r'^#\+TITLE:\s*(.+)',raw,re.M)
         if not title:raise ValueError(f'missing Kanripo title {f}')
-        book=title.group(1).strip();body=re.sub(r'^#.*(?:\n|$)','',raw,flags=re.M)
-        body=re.sub(r'<pb:[^>]+>','',body).replace('¶','')
-        body=re.sub(r'^\*+\s*','',body,flags=re.M)
+        book=title.group(1).strip()
+        body=prepare_kanripo_text(raw, KANRIPO_PAGE_AWARE if page_aware else KANRIPO_LEGACY)
+        metadata={'path':f.name,'book':book,'source_preprocessing':'mandoku header/page/line markers removed; body and original retained'}
+        if page_aware:
+            metadata.update(source_preparation_version=KANRIPO_PAGE_AWARE,
+                source_preprocessing='mandoku headers/markers removed; standalone page lines removed with their own newline; physical body lines and original retained')
         flags=[]
         if re.search(r'&KR\w+;',body):flags.append('unresolved_gaiji')
         if re.search(r'/{8,}',body):flags.append('unresolved_layout')
-        yield dict(record_id=f.name,work_id=work_id(book=book),original_text=raw,prepared_text=body,flags=flags,metadata={'path':f.name,'book':book,'source_preprocessing':'mandoku header/page/line markers removed; body and original retained'})
+        yield dict(record_id=f.name,work_id=work_id(book=book),original_text=raw,prepared_text=body,flags=flags,metadata=metadata)
 
 def catalogue_entries(root):
     root=Path(root).resolve();seen=set()
@@ -106,13 +157,18 @@ def _ingest_paragraphs(store, sid, record):
     """
     raw = record['original_text']
     body = record['prepared_text']
-    pipeline = clean_text('')['version'] + '+kanripo-paragraph-v1'
+    version = record['metadata'].get('source_preparation_version', KANRIPO_LEGACY)
+    if version not in (KANRIPO_LEGACY, KANRIPO_PAGE_AWARE):
+        raise ValueError('unsupported Kanripo preparation version: '+str(version))
+    page_aware = version == KANRIPO_PAGE_AWARE
+    pipeline = clean_text('')['version'] + ('+kanripo-paragraph-page-aware-v2' if page_aware else '+kanripo-paragraph-v1')
     parent = store.ingest(source_id=sid, record_id=record['record_id']+'#original',
         work_id=record['work_id'], original_text=raw, clean_text=None,
         pipeline_version=pipeline, flags=['provenance_only'],
         metadata={**record['metadata'], 'prepared_sha256':hashlib.sha256(body.encode()).hexdigest()})
     count = 1
-    for match in re.finditer(r'\S[\s\S]*?(?=\n[ \t]*\n|\Z)', body):
+    separator = r'\S[\s\S]*?(?=\r?\n[ \t]*\r?\n|\Z)' if page_aware else r'\S[\s\S]*?(?=\n[ \t]*\n|\Z)'
+    for match in re.finditer(separator, body):
         text = match.group()
         cleaned = clean_text(text)
         flags = set(cleaned['flags'])
@@ -127,7 +183,9 @@ def _ingest_paragraphs(store, sid, record):
         count += 1
     return count
 
-def ingest_tree(store,kind,root,status='review',paragraphs=False):
+def ingest_tree(store,kind,root,status='review',paragraphs=False,kanripo_page_aware=False):
+    if kanripo_page_aware and (kind!='kanripo' or not paragraphs):
+        raise ValueError('page-aware mode requires Kanripo paragraph ingestion')
     if paragraphs and kind!='kanripo':raise ValueError('paragraph mode currently supports Kanripo only')
     root=Path(root).resolve();rev=revision(root)
     if kind=='poetry':repo='chinese-poetry/chinese-poetry';license_name='MIT';reader=poetry_records
@@ -142,7 +200,8 @@ def ingest_tree(store,kind,root,status='review',paragraphs=False):
         ['git','ls-tree','-r','--name-only','-z','HEAD'],cwd=root
     ).decode('utf-8').rstrip('\0').split('\0'))
     count=0
-    for r in reader(root):
+    records = reader(root, page_aware=True) if kanripo_page_aware else reader(root)
+    for r in records:
         if r['metadata']['path'] not in tracked:
             raise ValueError('source file is not tracked at the pinned revision: '+r['metadata']['path'])
         if paragraphs:

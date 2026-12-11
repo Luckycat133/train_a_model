@@ -8,6 +8,12 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 显式 Kanripo 分页感知摄入（0.10.7）
+
+`src.corpus ingest --kind kanripo --paragraphs --kanripo-page-aware` 为未来独立数据快照提供分页感知模式：移除独立 `pb` 标记整行及其行结束符，避免印刷分页留下假空段；保留正文单换行、真实空段、诗与公式结构，不自动把所有短行连成散文。默认 legacy 路径及旧身份保持不变，重建审计按已存储的 pipeline/metadata 区分版本，未知或冲突策略拒绝继续。
+
+该模式不重写原库、冻结快照或当前 source `e29dcd0b` 的 stage2，不自动准入、打包或训练。分页与切词诊断不等于已证明生成退化的单一原因；新模式的模型效果 **NOT_RUN**。用法、身份与证据边界见[语料指南](docs/data/classical-corpus.md#kanripo-分页感知摄入0107)。
+
 ## 新阶段检查点效率（0.10.6）
 
 完整云端下载通过 SHA-256 校验后，阶段入口复用该点为本地初始检查点，避免同一步再次序列化与上传。Drive 网络分块默认 64 MiB，可用 `--drive-chunk-mib 8` 等整数 1..64 调整；哈希仍用 8 MiB 读块。新优化器更新继续受同步服务端校验屏障保护。本地回归不代表实际传输提速，新源码须独立新阶段和 GPU/Drive 门禁；详见 [阶段指南](docs/data/classical-corpus.md#检查点恢复与网络分块0106)。

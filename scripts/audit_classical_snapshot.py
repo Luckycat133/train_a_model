@@ -6,9 +6,15 @@ import json
 from pathlib import Path
 import sqlite3
 import unicodedata
-import re
+import sys
 from functools import lru_cache
 from opencc import OpenCC
+
+# Keep the documented direct-script invocation usable from outside the checkout.
+if __package__ in (None, ''):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.corpus.sources import (rebuild_kanripo_prepared, is_kanripo_paragraph_child,
+                                kanripo_paragraph_preparation_version)
 
 def sha(path):
     with Path(path).open('rb') as f:
@@ -30,15 +36,13 @@ def audit(database, snapshot):
     conn = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)
     @lru_cache(maxsize=128)
     def parent_body(parent_id):
-        parent = conn.execute('SELECT original_text,metadata,source_id,work_id,flags FROM documents WHERE doc_id=?',(parent_id,)).fetchone()
+        parent = conn.execute('SELECT original_text,metadata,source_id,work_id,flags,pipeline_version FROM documents WHERE doc_id=?',(parent_id,)).fetchone()
         if parent is None or json.loads(parent[4]) != ['provenance_only']:
             raise ValueError('missing provenance parent')
-        body = re.sub(r'^#.*(?:\n|$)','',parent[0],flags=re.M)
-        body = re.sub(r'<pb:[^>]+>','',body).replace('¶','')
-        body = re.sub(r'^\*+\s*','',body,flags=re.M)
+        body = rebuild_kanripo_prepared(parent[0],parent[5],json.loads(parent[1]))
         if hashlib.sha256(body.encode()).hexdigest()!=json.loads(parent[1])['prepared_sha256']:
             raise ValueError('parent prepared-body hash mismatch')
-        return body,parent[2],parent[3]
+        return body,parent[2],parent[3],parent[5]
     try:
         if not conn.execute('PRAGMA quick_check').fetchone()[0] == 'ok':
             raise ValueError("validation failed: conn.execute('PRAGMA quick_check').fetchone()[0] == 'ok'")
@@ -63,12 +67,24 @@ def audit(database, snapshot):
                     row = conn.execute('SELECT d.clean_text,d.clean_sha256,d.work_id,d.source_id,d.pipeline_version,d.is_quarantined,s.status FROM documents d JOIN sources s USING(source_id) WHERE doc_id=?', (did,)).fetchone()
                     if not row == (text, d['clean_sha256'], d['work_id'], d['source_id'], d['pipeline_version'], 0, 'approved'):
                         raise ValueError(did)
-                    original, metadata = conn.execute('SELECT original_text,metadata FROM documents WHERE doc_id=?',(did,)).fetchone()
+                    original, metadata, record_id = conn.execute('SELECT original_text,metadata,record_id FROM documents WHERE doc_id=?',(did,)).fetchone()
                     metadata = json.loads(metadata)
-                    if 'parent_doc_id' in metadata:
-                        body,source_id,work_id = parent_body(metadata['parent_doc_id'])
-                        start,end = metadata['prepared_offsets']
-                        if original != body[start:end] or source_id != d['source_id'] or work_id != d['work_id']:
+                    declared_child = is_kanripo_paragraph_child(record_id,d['pipeline_version'])
+                    if declared_child:
+                        kanripo_paragraph_preparation_version(d['pipeline_version'])
+                    if declared_child or 'parent_doc_id' in metadata:
+                        pid = metadata.get('parent_doc_id')
+                        if not isinstance(pid, str):
+                            raise ValueError('invalid parent document ID')
+                        body,source_id,work_id,pipeline = parent_body(pid)
+                        offsets = metadata.get('prepared_offsets')
+                        if (not isinstance(offsets, list) or len(offsets) != 2 or
+                                any(type(x) is not int for x in offsets)):
+                            raise ValueError('invalid paragraph prepared offsets')
+                        start,end = offsets
+                        if (not 0 <= start < end <= len(body) or original != body[start:end] or
+                                source_id != d['source_id'] or work_id != d['work_id'] or
+                                pipeline != d['pipeline_version']):
                             raise ValueError('paragraph provenance mismatch: '+did)
                     if not d['source_id'] in registry:
                         raise ValueError("validation failed: d['source_id'] in registry")

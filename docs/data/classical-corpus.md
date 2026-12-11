@@ -1,8 +1,30 @@
-# 古典语料研究管线（0.10.6）
+# 古典语料研究管线（0.10.7）
 
 ## 定位
 
 本管线为用户授权的有界古典语料研究管线，属 0.10.0 新增，**非主训练 CLI 替换**。它不启动 `src.run` 主训练入口，不提交模型权重和语料数据，不把 loss 下降等同可用语言能力。保留已有归档历史定位，归档验收条件不变。扩充后的研究数据库不替换冻结 v2 训练数据，v1/v2 历史事实保留。
+
+## Kanripo 分页感知摄入（0.10.7）
+
+`--kanripo-page-aware` 仅对 `ingest --kind kanripo --paragraphs` 有效，其他组合失败退出。示例使用全新的独立研究库和已有固定版本来源；命令不下载来源、不创建训练阶段：
+
+```bash
+python -m src.corpus --db ./research-page-aware.sqlite ingest \
+  --kind kanripo --root ./pinned-kanripo-book --status review \
+  --paragraphs --kanripo-page-aware
+```
+
+legacy 仍为默认模式，保留旧 metadata、`classical-clean-v2+kanripo-paragraph-v1` 和 v1 prepared/hash。显式模式使用 `classical-clean-v2+kanripo-paragraph-page-aware-v2`，parent 的 `metadata.source_preparation_version` 为 `kanripo-page-aware-v2`。同一已有来源不能悄悄改解析策略；已有库或快照须按其存储的 pipeline 与 metadata 重建父文及偏移，仅接受完整的两种既定 pipeline，未知前缀、非字符串或互相冲突的声明失败退出，不用仅后缀匹配或新算法猜测旧 hash。
+
+新模式沿用既有 header、页标/行标和标题标记清理；针对分页，额外移除独立 `pb` 标记的整行及该行自身行结束符，避免移除页标后遗留双 LF 被当作段落。标题标记后的空白处理也不再吞并随后的真实空行。正文原有单 LF、真实空段、诗/公式布局和 gaiji 标记保留，不执行通用软换行拼接、不猜加标点。parent 原文保留；未移除部分的 CRLF 在 prepared 身份中保留，后续通用清洗仍按既有版本记录 CRLF/LF 归一等操作。子片偏移始终指向对应策略的 prepared parent，不能直接套到 raw 或另一版本正文；数据库与封存快照审计共用 `rebuild_kanripo_prepared` 重建，要求父子 pipeline 相同。派生记录按 record_id/pipeline 识别，不因 metadata 的父指针被删除而绕过父链校验；prepared_offsets 必须是两个非 bool 整数且满足 `0 <= start < end <= len(body)`，负数、越界或缺失偏移失败退出。
+
+本轮只读诊断核477个 parent，覆盖 stage1 新 TRAIN 9550 条与剔原15条 primary holds 后的候选856条；实际阅读64条/16作品及前后文，未人工通读全856。9550片头与9547片尾紧邻原 `pb`，候选856片头尾亦如此，证明印刷分页来源，不等于这些边界全部语义错误。原始 `長短廣狭不¶\n<pb:…>¶\n齊然` 显示“不|齊”被拆，另有切词、跨片数值与《食經》题名落在前片而配方落在后片的归属风险。目录、诗、算题/答/术与古注仍须分辨；消除假空段不能自动解决来源准入或引文范围。
+
+同 T4 设置的5个固定 prompt/seed 真实输出中，去 LF 的额外重复4gram占比7.57%→20.95%、8gram0.86%→12.00%；v2 本来已有短句换行，个别 prompt 也有改善。这里只是小样本退化信号，不是换行因果对照，不能声称此补丁提升生成质量。新模式模型效果 **NOT_RUN**。
+
+只允许在未来明确的新数据快照和新阶段使用该模式。当前 source `e29dcd0b` 与 stage2 冻结输入继续保持原身份，不改旧库、快照、清洗结果、已保存检查点或指纹，不自动摄入全部 review、批准、打包或训练。即使同 parent，也不得跨被排除的实质 gap 合并；将来的额外软行合并须保留原文、offset 与变换见证，另行验证。
+
+最终新增分页/审计用例72项。主代理最终整仓离线门禁（`tests test`）实际 **805 passed / 1既有CUDA-only skipped**，61.14秒、退出0；日志为外部实验产物 `work/v3-stage-20261211/page_aware_final_gate.log`。覆盖完整 pipeline 身份、bool/负数/越界偏移与删父指针绕审计的拒绝路径；版本契约定向另1 passed、1.46秒、退出0。这些验证 CPU 摄入/重建/兼容行为，不是模型或 GPU 质量门禁。
 
 ## 检查点恢复与网络分块（0.10.6）
 
