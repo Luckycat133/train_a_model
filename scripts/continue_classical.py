@@ -25,6 +25,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pretrain_classical import data_identity, digest, native_precision, optimizer_update, write_json
+from classical_runtime_policy import POLICY, configure_runtime_policy
+
+
+def cpu_resume_evidence_sources():
+    """Source identities required alongside an actually executed CPU receipt."""
+    return dict(script_sha256=digest(__file__), determinism_policy=POLICY,
+        runtime_policy_sha256=digest(ROOT / 'scripts/classical_runtime_policy.py'),
+        test_source_hashes={name: digest(ROOT / name) for name in
+            ('tests/test_classical_runtime_policy.py', 'tests/test_classical_continuation_cpu.py')})
 
 
 def checked_evidence(packed, approval, gate, *, fingerprint=None, config=None):
@@ -42,9 +51,14 @@ def checked_evidence(packed, approval, gate, *, fingerprint=None, config=None):
     if gate == 'corpus_audit' and report.get('data_identity') != approval['data_identity']:
         raise ValueError('corpus audit evidence belongs to different data')
     if gate == 'cpu_resume':
-        if (report.get('script_sha256') != digest(__file__) or report.get('exit_code') != 0
+        sources = cpu_resume_evidence_sources()
+        if (any(report.get(k) != sources[k] for k in
+                ('script_sha256', 'determinism_policy', 'runtime_policy_sha256')) or
+                not isinstance(report.get('test_source_hashes'), dict) or
+                any(report['test_source_hashes'].get(name) != value for name, value in sources['test_source_hashes'].items()) or
+                report.get('exit_code') != 0
                 or not isinstance(report.get('command'), str) or not report['command'].strip()):
-            raise ValueError('CPU resume evidence must bind current source and executed test command')
+            raise ValueError('CPU resume evidence must bind current source, strict runtime policy, tests and executed command')
     if gate in ('gpu_resume', 'gpu_pilot'):
         checkpoint = report.get('cloud_checkpoint', {})
         if (report.get('fingerprint') != fingerprint or report.get('data_identity') != config['data_identity']
@@ -66,6 +80,7 @@ def checked_evidence(packed, approval, gate, *, fingerprint=None, config=None):
 
 
 def prepare(args):
+    runtime_policy = configure_runtime_policy(args.device)
     import numpy as np
     import torch
     for name, module in list(sys.modules.items()):
@@ -131,10 +146,7 @@ def prepare(args):
             raise ValueError('invalid packed token range/length: ' + split)
     if meta['counts']['train']['unknown_fraction'] >= .01:
         raise ValueError('training OOV exceeds one percent')
-    device = torch.device('cuda' if args.device == 'auto' and torch.cuda.is_available()
-                          else 'cpu' if args.device == 'auto' else args.device)
-    if device.type == 'cuda' and not torch.cuda.is_available():
-        raise ValueError('CUDA unavailable')
+    device = torch.device(runtime_policy['device'])
     dtype = native_precision(torch, device)
     sampler = TokenWindowSampler(len(data['train']), plan['context'], plan['batch'], plan['seed'])
     per_epoch = math.ceil(sampler.n_windows / (plan['batch'] * plan['accumulation']))
@@ -150,7 +162,9 @@ def prepare(args):
                                   generation_tokens=args.generation_tokens, seed=8675309),
                   source_hashes={str(p.relative_to(ROOT)): digest(p) for p in
                       [ROOT / 'scripts/continue_classical.py', ROOT / 'scripts/pretrain_classical.py',
-                       ROOT / 'scripts/drive_checkpointing.py', *sorted((ROOT / 'src').rglob('*.py'))]},
+                       ROOT / 'scripts/drive_checkpointing.py', ROOT / 'scripts/classical_runtime_policy.py',
+                       *sorted((ROOT / 'src').rglob('*.py'))]},
+                  runtime_policy=runtime_policy,
                   torch_version=str(torch.__version__), device=device.type, precision=str(dtype),
                   data_identity=plan['data_identity'], tokenizer_sha256=meta['tokenizer_sha256'])
     fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
@@ -161,22 +175,18 @@ def prepare(args):
 
 
 def train(args, *, store=None):
-    os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
+    plan, config, fingerprint, vocab, data, device, dtype = prepare(args)
     import numpy as np
     import torch
     import torch.nn.functional as F
     from src.model import SimpleTransformer
     from src.corpus.sampling import TokenWindowSampler
     from drive_checkpointing import checkpoint_guard
-    plan, config, fingerprint, vocab, data, device, dtype = prepare(args)
     if store is not None and store.run_id != plan['run_id']:
         raise ValueError('Drive store run identity mismatch')
     cuda = device.type == 'cuda'
     torch.set_num_threads(2)
     torch.manual_seed(plan['seed']); random.seed(plan['seed']); np.random.seed(plan['seed'])
-    if cuda:
-        torch.backends.cudnn.benchmark = False
-        torch.backends.cudnn.deterministic = True
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     if (out / 'config.json').exists() and json.loads((out / 'config.json').read_text()) != config:
         raise ValueError('output directory belongs to a different stage/config')

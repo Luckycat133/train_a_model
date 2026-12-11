@@ -67,6 +67,11 @@ def test_real_cross_epoch_exact_resume_and_explicit_migration(tmp_path):
     assert a['tokens'] == full_result['total_targets'] == resumed_result['total_targets']
     assert a['updates'] == a['config']['planned_updates'] == 8
     assert a['config']['migration'].startswith('model_weights_only')
+    policy = a['config']['runtime_policy']
+    assert policy['policy'] == 'classical-strict-determinism-v1'
+    assert policy['device'] == 'cpu' and policy['deterministic_algorithms'] is True
+    assert policy['warn_only'] is False and policy['cublas_workspace_config'] is None
+    assert a['config']['source_hashes']['scripts/classical_runtime_policy.py'] == runner.digest(ROOT / 'scripts/classical_runtime_policy.py')
     parent = torch.load(fx[1], weights_only=True)
     assert a['fingerprint'] != parent['fingerprint']
     # Parent first update is provenance, not added to new-stage update/token counts.
@@ -185,7 +190,7 @@ def test_full_stage_cannot_promote_arbitrary_passed_receipts(tmp_path):
     approval_path = fx[0] / 'training_approval.json'
     approval = json.loads(approval_path.read_text())
     report = fx[0] / 'cpu_receipt.json'
-    report.write_text(json.dumps(dict(passed=True, script_sha256=runner.digest(runner.__file__),
+    report.write_text(json.dumps(dict(passed=True, **runner.cpu_resume_evidence_sources(),
                                      command='pytest tests/test_classical_continuation_cpu.py', exit_code=0)))
     approval['evidence']['cpu_resume'] = dict(file=report.name, sha256=runner.digest(report))
     approval_path.write_text(json.dumps(approval))
@@ -216,3 +221,43 @@ def test_gpu_evidence_binds_stage_runtime_and_actual_resume_counters(tmp_path):
     report['fingerprint'] = 'f'*64; write_report()
     with pytest.raises(ValueError, match='this stage/runtime'):
         runner.checked_evidence(fx[0], approval, 'gpu_resume', fingerprint=fingerprint, config=config)
+
+
+def test_prepare_cpu_preserves_cuda_environment_and_fingerprints_policy(tmp_path, monkeypatch):
+    fx = fixture(tmp_path)
+    monkeypatch.setenv('CUBLAS_WORKSPACE_CONFIG', 'unrelated-cpu-only-setting')
+    _, config, fingerprint, *_ = runner.prepare(args(fx, tmp_path / 'prepared', '--pilot-updates', '1'))
+    import os
+    assert os.environ['CUBLAS_WORKSPACE_CONFIG'] == 'unrelated-cpu-only-setting'
+    assert config['runtime_policy']['policy'] == 'classical-strict-determinism-v1'
+    assert config['source_hashes']['scripts/classical_runtime_policy.py'] == runner.digest(ROOT / 'scripts/classical_runtime_policy.py')
+    assert fingerprint == __import__('hashlib').sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
+@pytest.mark.parametrize('field', ['determinism_policy', 'runtime_policy_sha256', 'test_source_hashes'])
+def test_cpu_resume_receipt_must_bind_policy_and_executed_test_sources(tmp_path, field):
+    fx = fixture(tmp_path)
+    approval = json.loads((fx[0] / 'training_approval.json').read_text())
+    report = dict(passed=True, **runner.cpu_resume_evidence_sources(),
+                  command='pytest tests/test_classical_runtime_policy.py tests/test_classical_continuation_cpu.py', exit_code=0)
+    path = fx[0] / 'cpu_policy_receipt.json'
+    def write_report():
+        path.write_text(json.dumps(report))
+        approval['evidence']['cpu_resume'] = dict(file=path.name, sha256=runner.digest(path))
+    write_report()
+    runner.checked_evidence(fx[0], approval, 'cpu_resume')
+    report[field] = {} if field == 'test_source_hashes' else 'old-policy'
+    write_report()
+    with pytest.raises(ValueError, match='strict runtime policy'):
+        runner.checked_evidence(fx[0], approval, 'cpu_resume')
+
+
+def test_checkpoint_without_current_policy_is_not_exact_resume(tmp_path):
+    fx = fixture(tmp_path); part = tmp_path / 'part'
+    runner.train(args(fx, part, '--pilot-updates', '1'))
+    state = torch.load(cpu.latest(part), weights_only=True)
+    del state['config']['runtime_policy']
+    state['fingerprint'] = __import__('hashlib').sha256(json.dumps(state['config'], sort_keys=True).encode()).hexdigest()
+    legacy = tmp_path / 'old-runtime-policy.pt'; torch.save(state, legacy)
+    with pytest.raises(ValueError, match='stage/data/source/runtime mismatch'):
+        runner.train(args(fx, tmp_path / 'denied', '--resume', legacy, '--pilot-updates', '1'))

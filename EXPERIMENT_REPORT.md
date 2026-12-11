@@ -2,6 +2,12 @@
 
 Status: **Experimental — Preparing for Archive**  
 
+## Strict continuation runtime policy — 2026-12-11 (0.10.5)
+
+The new continuation path configures `torch.use_deterministic_algorithms(True, warn_only=False)` in `prepare()`, before model execution. CUDA requires canonical `CUBLAS_WORKSPACE_CONFIG=:4096:8` before initialization; conflicting workspace values, late first application, or later deterministic/precision flag drift fail closed. CPU does not require or alter CUDA environment settings. Actual policy/backend settings and the policy module SHA are bound to the stage fingerprint. CPU gate receipts also bind the policy identity and both related test-source hashes; old policy checkpoints are not exact resumes under this new identity. The frozen v2 runner and historical stage artifacts are unchanged.
+
+Focused local verification: `python -m pytest -q tests/test_classical_runtime_policy.py tests/test_classical_continuation_cpu.py tests/test_round2_convergence_and_audit.py` — **40 passed**, exit 0, 22.26 seconds, macOS CPU / Torch 2.15.0. Includes real tiny-model cross-epoch and Drive-transport-double full-state equality. Control-plane CUDA doubles are not GPU numerical evidence. Actual CUDA/Drive all-state `torch.equal` acceptance for the new source remains a separate gate; no operator-level root cause or performance claim is made here.
+
 ## Continued-pretraining scope — 2026-12-09 (0.10.4)
 
 The separately authorized next task is v3 corpus admission and continued **base** pretraining from the verified, completed v2 model. The new [stage entry point](scripts/continue_classical.py) makes an explicit weights-only warm start: optimizer, scheduler, scaler, data cursor, counters and RNG reset, with a new run/plan/data/source/parent identity. Exact full-state restoration applies within that new stage, including deterministic epoch transitions; historical v2 source, fingerprint and completed one-pass evidence remain unchanged. Newly collected `review` sources are not automatically admitted. New-stage CUDA, live Drive restoration, held-out quality and resource measurements require separate receipts; no new GPU or language-quality pass is inferred here.

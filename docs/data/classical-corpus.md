@@ -1,8 +1,18 @@
-# 古典语料研究管线（0.10.4）
+# 古典语料研究管线（0.10.5）
 
 ## 定位
 
 本管线为用户授权的有界古典语料研究管线，属 0.10.0 新增，**非主训练 CLI 替换**。它不启动 `src.run` 主训练入口，不提交模型权重和语料数据，不把 loss 下降等同可用语言能力。保留已有归档历史定位，归档验收条件不变。扩充后的研究数据库不替换冻结 v2 训练数据，v1/v2 历史事实保留。
+
+## 严格确定性（0.10.5）
+
+新阶段在 `prepare()` 首先应用 `classical-strict-determinism-v1`：启用 `torch.use_deterministic_algorithms(True, warn_only=False)` 和确定性 cuDNN 设置。CUDA 固定 `CUBLAS_WORKSPACE_CONFIG=:4096:8`；已有其他值不覆盖，首次应用时 CUDA 已初始化则要求新进程。已经成功配置的进程可以重复 prepare，但算法模式、warn-only、cuDNN、填充未初始化内存及精度标志漂移会拒绝继续。CPU 不要求或更改 CUDA 环境。
+
+配置 `runtime_policy` 保存实际生效策略及 GPU/后端/精度信息，`source_hashes` 包含 `scripts/classical_runtime_policy.py`。这些内容共同进入指纹，因此旧策略阶段不能直接作为同指纹恢复；不得修改检查点指纹来绕过。父模型权重迁移仍按显式新阶段计划处理，不改旧 runner 或历史检查点。
+
+新的 `cpu_resume` 报告除实际 `passed`、`exit_code=0` 和执行命令外，须包含 `runner.cpu_resume_evidence_sources()` 返回的 `script_sha256`、`determinism_policy`、`runtime_policy_sha256`、`test_source_hashes`。后者绑定 `tests/test_classical_runtime_policy.py` 与 `tests/test_classical_continuation_cpu.py`，部署时也须包含这两个文件。40 项策略、阶段恢复与版本契约 CPU 回归通过；新源码真实 CUDA/Drive 全状态逐 Tensor 相等仍须独立实测回执。
+
+仅设置 `cudnn.deterministic` 不覆盖全部 CUDA 算子；严格模式会选择确定性实现或报错。参考 [PyTorch 确定性算法](https://docs.pytorch.org/docs/stable/generated/torch.use_deterministic_algorithms.html) 和 [可复现性说明](https://docs.pytorch.org/docs/stable/notes/randomness.html)。该策略不保证跨 PyTorch 版本、GPU 或未验证后端的位级一致，也不把 CPU 通过外推成 GPU 通过。
 
 ## 阶段续训（0.10.4）
 

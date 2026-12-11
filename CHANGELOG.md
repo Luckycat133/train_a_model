@@ -6,6 +6,12 @@
 
 - 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
 
+## [0.10.5] - 2026-12-11
+
+- 新阶段 `continue_classical.py` 在 `prepare()` 即启用严格确定性策略：`torch.use_deterministic_algorithms(True, warn_only=False)`，固定 cuDNN deterministic/benchmark，并在 CUDA 初始化前设置唯一的 `CUBLAS_WORKSPACE_CONFIG=:4096:8`；冲突值、过晚首次设置或配置后运行时标志漂移均报错。CPU 不更改或要求 CUDA 环境配置。
+- 实际策略、GPU/后端/精度标志与策略模块 SHA 纳入阶段配置和恢复指纹。CPU 恢复门禁还绑定策略版本、策略源码及两条相关测试源码 SHA；旧阶段检查点及旧门禁不能冒充新策略精确恢复。冻结 v2 runner 与已有阶段产物不改写。
+- 新策略控制流程、真实 CPU 连续/分段恢复及版本契约回归 40 项通过（22.26 秒）。这些控制流程替身与 CPU 结果不等于新源码 CUDA/Drive 数值验收；真实 GPU 全状态 `torch.equal` 门禁仍需独立回执，不放宽误差容限。
+
 ## [0.10.4] - 2026-12-09
 
 - 新增独立的 `scripts/continue_classical.py` 阶段续训入口：固定计划记录父检查点 SHA/指纹、兼容模型与词表、准入报告、数据身份及新训练计划；仅迁移父模型权重，明确重置优化器、调度器、scaler、数据游标及 RNG。旧 `pretrain_classical.py` 单遍历史不改写，新阶段不冒充同指纹精确恢复。
