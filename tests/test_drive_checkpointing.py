@@ -119,6 +119,47 @@ def store(tmp_path):
     return value, fake
 
 
+def test_default_network_chunk_is_64mib_but_hash_reads_stay_small(tmp_path):
+    publisher = DriveCheckpointStore(FakeDrive(), 'folder', 'run', tmp_path / 'journal')
+    path = tmp_path / 'small.bin'; path.write_bytes(b'network chunk configuration')
+    media = publisher._media(path)
+    assert media.chunksize() == 64 * 1024 * 1024 and media.resumable()
+    assert media.has_stream() is False  # Retries replay a bounded bytes chunk.
+    assert module.CHUNK_BYTES == 8 * 1024 * 1024
+
+
+@pytest.mark.parametrize('chunk_bytes', [256 * 1024, 1024 * 1024, 8 * 1024 * 1024, 64 * 1024 * 1024])
+def test_network_chunk_size_can_be_explicitly_selected(tmp_path, chunk_bytes):
+    publisher = DriveCheckpointStore(FakeDrive(), 'folder', 'run', tmp_path / 'journal', chunk_bytes=chunk_bytes)
+    path = tmp_path / 'small.bin'; path.write_bytes(b'chunk configuration')
+    assert publisher._media(path).chunksize() == chunk_bytes
+
+
+@pytest.mark.parametrize('chunk_bytes', [True, False, 0, -1, 256 * 1024 - 1,
+    256 * 1024 + 1, 64 * 1024 * 1024 + 256 * 1024, 1.0, '67108864'])
+def test_invalid_network_chunks_rejected_before_cloud_calls(tmp_path, chunk_bytes):
+    fake = FakeDrive()
+    with pytest.raises(ValueError, match='chunk'):
+        DriveCheckpointStore(fake, 'folder', 'run', tmp_path / 'journal', chunk_bytes=chunk_bytes)
+    assert fake.generated == 0 and not fake.objects
+
+
+def test_download_uses_configured_network_chunks_and_preserves_integrity(tmp_path, monkeypatch):
+    publisher, fake = store(tmp_path)
+    path, state = checkpoint(tmp_path)
+    receipt = publisher.publish(path, state)
+    publisher.downloader_factory = None
+    publisher.chunk_bytes = 32 * 1024 * 1024
+    observed = []
+    def downloader(output, request, *, chunksize):
+        observed.append(chunksize)
+        return fake.downloader(output, request)
+    monkeypatch.setattr('googleapiclient.http.MediaIoBaseDownload', downloader)
+    destination = tmp_path / 'restored.pt'
+    publisher.download(receipt, destination)
+    assert observed == [32 * 1024 * 1024] and destination.read_bytes() == path.read_bytes()
+
+
 def equal(a, b):
     if torch.is_tensor(a):
         return torch.equal(a, b)

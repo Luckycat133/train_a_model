@@ -24,13 +24,24 @@ import tempfile
 import threading
 
 
-CHUNK_BYTES = 8 * 1024 * 1024
+CHUNK_BYTES = 8 * 1024 * 1024  # Bounded hashing I/O, independent of network chunks.
+TRANSFER_CHUNK_BYTES = 64 * 1024 * 1024
+MIN_TRANSFER_CHUNK_BYTES = 256 * 1024
+MAX_TRANSFER_CHUNK_BYTES = 64 * 1024 * 1024
 FIELDS = 'id,name,size,md5Checksum,appProperties,parents,trashed'
 STATE_KEYS = frozenset(('fingerprint', 'config', 'model_state_dict',
     'optimizer_state_dict', 'scheduler_state_dict', 'scaler_state_dict',
     'updates', 'attempts', 'tokens', 'sampler_state', 'python_rng_state',
     'numpy_rng_state', 'cpu_rng_state', 'cuda_rng_state'))
 _guard_lock = threading.Lock()
+
+
+def checked_chunk_bytes(value):
+    """Drive chunks are 256 KiB multiples; cap buffering at 64 MiB/request."""
+    if (type(value) is not int or not MIN_TRANSFER_CHUNK_BYTES <= value <= MAX_TRANSFER_CHUNK_BYTES
+            or value % MIN_TRANSFER_CHUNK_BYTES):
+        raise ValueError('chunk_bytes must be an integer 256 KiB multiple between 256 KiB and 64 MiB')
+    return value
 
 
 def build_drive_service(credentials, timeout=120):
@@ -89,7 +100,8 @@ class DriveCheckpointStore:
     """
 
     def __init__(self, service, folder_id, run_id, journal_dir, *,
-                 media_factory=None, downloader_factory=None):
+                 media_factory=None, downloader_factory=None, chunk_bytes=TRANSFER_CHUNK_BYTES):
+        self.chunk_bytes = checked_chunk_bytes(chunk_bytes)
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', run_id):
             raise ValueError('run_id must be 1..80 ASCII letters/digits/_/-')
         if not re.fullmatch(r'[A-Za-z0-9_-]+', folder_id):
@@ -116,8 +128,15 @@ class DriveCheckpointStore:
         if self.media_factory is not None:
             return self.media_factory(path)
         from googleapiclient.http import MediaFileUpload
-        return MediaFileUpload(str(path), mimetype='application/octet-stream',
-                               chunksize=CHUNK_BYTES, resumable=True)
+        class ReplayableChunkUpload(MediaFileUpload):
+            # The pinned SDK retries the same consumed _StreamSlice after 503
+            # without rewinding it. Its public non-stream interface instead
+            # reads getbytes(offset, chunk_size) once and retries immutable
+            # bytes. The file is still read in bounded chunks, never in full.
+            def has_stream(self):
+                return False
+        return ReplayableChunkUpload(str(path), mimetype='application/octet-stream',
+                                     chunksize=checked_chunk_bytes(self.chunk_bytes), resumable=True)
 
     def _receipt(self, metadata, fingerprint, *, require_complete=True):
         if metadata is None or metadata.get('trashed'):
@@ -291,7 +310,11 @@ class DriveCheckpointStore:
                 excluded.add(receipt['file_id'])
                 continue
             self.last_rejections = rejected
-            return {**receipt, 'rejected': rejected}
+            restored = {**receipt, 'rejected': rejected,
+                        'fresh_download_sha256_verified': True,
+                        'downloaded_path': str(Path(destination).resolve())}
+            self.last_receipt = restored
+            return restored
 
     def download(self, receipt, destination):
         """Download one verified object and atomically publish without overwrite."""
@@ -309,7 +332,7 @@ class DriveCheckpointStore:
                 request = self.service.files().get_media(fileId=receipt['file_id'])
                 if self.downloader_factory is None:
                     from googleapiclient.http import MediaIoBaseDownload
-                    downloader = MediaIoBaseDownload(output, request, chunksize=CHUNK_BYTES)
+                    downloader = MediaIoBaseDownload(output, request, chunksize=checked_chunk_bytes(self.chunk_bytes))
                 else:
                     downloader = self.downloader_factory(output, request)
                 done = False

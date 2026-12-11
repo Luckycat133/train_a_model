@@ -91,6 +91,146 @@ def test_cloud_save_restore_preserves_training_rng(tmp_path):
         assert cpu.equal(a[key], b[key]), key
 
 
+def test_cloud_resume_does_not_republish_initial_verified_point(tmp_path):
+    fx = fixture(tmp_path); store, fake = protocol.store(tmp_path); fake.jitter = True
+    runner.train(args(fx, tmp_path / 'first', '--pilot-updates', '2'), store=store)
+    published = []
+    publish = store.publish
+    def capture(path, state):
+        published.append(state['updates']); return publish(path, state)
+    store.publish = capture
+    out = tmp_path / 'resumed'
+    result = runner.train(args(fx, out, '--pilot-updates', '1'), store=store)
+    assert published == [3]  # New optimization must still cross the save barrier.
+    assert result['updates_this_run'] == 1 and result['last_cloud_receipt']['updates'] == 3
+    assert cpu.latest(out).is_file()
+
+
+def test_cloud_resume_initial_signal_keeps_restored_checkpoint_without_upload(tmp_path, monkeypatch):
+    fx = fixture(tmp_path); store, _ = protocol.store(tmp_path)
+    first = runner.train(args(fx, tmp_path / 'first', '--pilot-updates', '1'), store=store)
+    from src.model import SimpleTransformer
+    forward = SimpleTransformer.forward
+    sent = False
+    def signal_at_baseline(self, *a, **kw):
+        nonlocal sent
+        if not sent:
+            sent = True
+            signal.raise_signal(signal.SIGTERM)
+        return forward(self, *a, **kw)
+    monkeypatch.setattr(SimpleTransformer, 'forward', signal_at_baseline)
+    def unexpected_publish(*a, **kw):
+        raise AssertionError('restored point must not be published again')
+    store.publish = unexpected_publish
+    out = tmp_path / 'signal'
+    result = runner.train(args(fx, out, '--pilot-updates', '1'), store=store)
+    assert result['stop_reason'] == 'signal' and result['updates_this_run'] == 0
+    checkpoint = Path(result['checkpoint'])
+    assert checkpoint.is_file() and cpu.latest(out) == checkpoint
+    assert runner.digest(checkpoint) == result['checkpoint_sha256'] == first['last_cloud_receipt']['sha256']
+    assert result['last_cloud_receipt']['file_id'] == first['last_cloud_receipt']['file_id']
+    assert result['last_cloud_receipt']['fresh_download_sha256_verified'] is True
+
+
+def test_cloud_resume_time_boundary_does_not_save_same_step_before_update(tmp_path):
+    fx = fixture(tmp_path); store, _ = protocol.store(tmp_path)
+    runner.train(args(fx, tmp_path / 'first', '--pilot-updates', '1'), store=store)
+    published = []
+    publish = store.publish
+    def capture(path, state):
+        published.append(state['updates']); return publish(path, state)
+    store.publish = capture
+    result = runner.train(args(fx, tmp_path / 'resumed', '--pilot-updates', '1',
+                               '--save-every', '250', '--save-seconds', '.000001'), store=store)
+    assert published == [2]
+    assert result['updates'] == 2 and result['last_cloud_receipt']['updates'] == 2
+
+
+def test_metadata_only_cloud_receipt_keeps_conservative_initial_save(tmp_path):
+    fx = fixture(tmp_path); store, _ = protocol.store(tmp_path)
+    runner.train(args(fx, tmp_path / 'first', '--pilot-updates', '1'), store=store)
+    restore = store.restore_latest
+    def metadata_only(*a, **kw):
+        receipt = restore(*a, **kw)
+        receipt.pop('fresh_download_sha256_verified', None)
+        receipt.pop('downloaded_path', None)
+        return receipt
+    store.restore_latest = metadata_only
+    published = []
+    publish = store.publish
+    def capture(path, state):
+        published.append(state['updates']); return publish(path, state)
+    store.publish = capture
+    runner.train(args(fx, tmp_path / 'resumed', '--pilot-updates', '1'), store=store)
+    assert published == [1, 2]
+
+
+@pytest.mark.parametrize('changed', ['downloaded_path', 'sha256', 'bytes', 'complete'])
+def test_cloud_reuse_rejects_inconsistent_receipt_without_initial_upload(tmp_path, changed):
+    fx = fixture(tmp_path); store, _ = protocol.store(tmp_path)
+    runner.train(args(fx, tmp_path / 'first', '--pilot-updates', '1'), store=store)
+    restore = store.restore_latest
+    def inconsistent_receipt(*a, **kw):
+        receipt = restore(*a, **kw)
+        receipt[changed] = {'downloaded_path': str(tmp_path / 'different.pt'), 'sha256': '0' * 64,
+                            'bytes': 1, 'complete': False}[changed]
+        return receipt
+    store.restore_latest = inconsistent_receipt
+    def unexpected_publish(*a, **kw):
+        raise AssertionError('inconsistent verified receipt cannot trigger an upload')
+    store.publish = unexpected_publish
+    out = tmp_path / 'denied'
+    with pytest.raises(ValueError, match='restored cloud checkpoint'):
+        runner.train(args(fx, out, '--pilot-updates', '1'), store=store)
+    assert not list(out.glob('checkpoint*.pt')) and not (out / 'latest.json').exists()
+    assert not (out / 'result.json').exists()
+
+
+def test_cloud_resume_corrupt_all_candidates_does_not_fall_back_to_warm_start(tmp_path):
+    fx = fixture(tmp_path); store, fake = protocol.store(tmp_path)
+    runner.train(args(fx, tmp_path / 'first', '--pilot-updates', '1'), store=store)
+    fake.download_tamper.update(fake.objects)
+    def unexpected_publish(*a, **kw):
+        raise AssertionError('unrestorable cloud state cannot silently restart')
+    store.publish = unexpected_publish
+    out = tmp_path / 'denied'
+    with pytest.raises(ValueError, match='no intact verified checkpoint'):
+        runner.train(args(fx, out, '--pilot-updates', '1'), store=store)
+    assert not (out / 'latest.json').exists() and not (out / 'result.json').exists()
+
+
+@pytest.mark.parametrize('conflict', ['different_bytes', 'symlink'])
+def test_cloud_reuse_never_replaces_conflicting_canonical_checkpoint(tmp_path, conflict):
+    # File adoption is separate from torch.load/state validation in train().
+    resume = tmp_path / 'download.pt'; resume.write_bytes(b'verified download')
+    out = tmp_path / 'out'; out.mkdir()
+    canonical = out / 'checkpoint_step_000002_attempt_000002.pt'
+    if conflict == 'symlink':
+        canonical.symlink_to(resume)
+    else:
+        canonical.write_bytes(b'other local checkpoint')
+    before = canonical.lstat()
+    receipt = dict(complete=True, fresh_download_sha256_verified=True,
+                   fingerprint='same-stage', updates=2, attempts=2, tokens=32,
+                   downloaded_path=str(resume.resolve()), bytes=resume.stat().st_size,
+                   sha256=runner.digest(resume))
+    with pytest.raises(ValueError, match='symlink|existing local checkpoint'):
+        runner.reused_cloud_checkpoint(resume, receipt, out, fingerprint='same-stage',
+                                       updates=2, attempts=2, tokens=32)
+    assert canonical.lstat() == before and not (out / 'latest.json').exists()
+
+
+def test_network_chunk_cli_bounds_are_separate_from_training_identity(tmp_path):
+    fx = fixture(tmp_path)
+    first = args(fx, tmp_path / 'default', '--pilot-updates', '1')
+    second = args(fx, tmp_path / 'smaller', '--pilot-updates', '1', '--drive-chunk-mib', '8')
+    assert first.drive_chunk_mib == 64 and second.drive_chunk_mib == 8
+    assert runner.prepare(first)[2] == runner.prepare(second)[2]
+    for value in ('0', '65', '-1', '.25', 'True'):
+        with pytest.raises(SystemExit):
+            args(fx, tmp_path / 'bad', '--pilot-updates', '1', '--drive-chunk-mib', value)
+
+
 def test_upload_failure_stops_before_next_update(tmp_path):
     fx = fixture(tmp_path); store, fake = protocol.store(tmp_path)
     publish = store.publish

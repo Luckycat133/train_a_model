@@ -1,8 +1,18 @@
-# 古典语料研究管线（0.10.5）
+# 古典语料研究管线（0.10.6）
 
 ## 定位
 
 本管线为用户授权的有界古典语料研究管线，属 0.10.0 新增，**非主训练 CLI 替换**。它不启动 `src.run` 主训练入口，不提交模型权重和语料数据，不把 loss 下降等同可用语言能力。保留已有归档历史定位，归档验收条件不变。扩充后的研究数据库不替换冻结 v2 训练数据，v1/v2 历史事实保留。
+
+## 检查点恢复与网络分块（0.10.6）
+
+`restore_latest` 仅在同运行、同指纹、服务端完整元数据核验及实际下载 SHA-256 核验通过后返回 `fresh_download_sha256_verified=true` 和实际 `downloaded_path`。阶段入口再核对收据完成标记、fingerprint、updates/attempts/tokens、路径、文件大小和 SHA，将原始下载文件硬链接为规范本地检查点后更新 `latest.json`，不重新序列化或上传同一步。既有目标必须为 SHA 一致的普通文件；软链或字节冲突直接失败。恢复目录位于输出目录内，要求本地文件系统支持硬链接，失败时停止，不虚构已保存点。
+
+本地 `--resume`、新阶段 warm start、没有新鲜下载证明的收据仍走原初始保存屏障。初始阶段收到可处理信号，结果仍引用已有完整检查点及云端收据；下一次实际优化器更新后按最多 250 步或 300 秒在更新边界同步保存，服务端 size/MD5/complete 通过后才继续。恢复至首次新更新前不会因时间边界再上传原点。强制回收仍可能损失最后未保存间隔。
+
+Drive Store 的 `chunk_bytes` 默认 64 MiB，接受 256 KiB..64 MiB 且必须是 256 KiB 倍数；阶段 CLI `--drive-chunk-mib` 接受整数 1..64。Google 官方要求除末块外为 [256 KiB 倍数](https://developers.google.com/workspace/drive/api/guides/manage-uploads#http---multiple-requests)；64 MiB 上限是本项目有界缓冲策略，并非 Google 硬限制。上传经官方 SDK 公开非流式 `getbytes` 接口按块读取，可重放有界字节块，避免 503 重试同一已耗尽 stream；中间 308、有限重试、预生成 ID 幂等与完整校验仍保留。哈希读取保持 8 MiB，网络块不参与学习计划，但修改过的 adapter/runner/source 仍绑定新阶段指纹和 CPU 测试证据。
+
+本地定向回归 67 项通过，另有两个冲突文件/软链回归通过，覆盖 tiny CPU 精确恢复、故障协议替身和真实官方 SDK 本地 HTTP 308/503；最终整仓离线回归 733 passed / 1 CUDA-only skipped，80.65 秒、退出 0，保留两条已有 SyntaxWarning。这些不是实际 Google Drive 或 CUDA 证明。该补丁只用于将来新阶段，已部署 source58 阶段与旧 runner/指纹不改写；新源码的 GPU/Drive 数值门禁及网络传输实测速率仍须独立验收。
 
 ## 严格确定性（0.10.5）
 

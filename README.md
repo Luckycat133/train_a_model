@@ -8,6 +8,10 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 新阶段检查点效率（0.10.6）
+
+完整云端下载通过 SHA-256 校验后，阶段入口复用该点为本地初始检查点，避免同一步再次序列化与上传。Drive 网络分块默认 64 MiB，可用 `--drive-chunk-mib 8` 等整数 1..64 调整；哈希仍用 8 MiB 读块。新优化器更新继续受同步服务端校验屏障保护。本地回归不代表实际传输提速，新源码须独立新阶段和 GPU/Drive 门禁；详见 [阶段指南](docs/data/classical-corpus.md#检查点恢复与网络分块0106)。
+
 ## 新阶段严格确定性（0.10.5）
 
 新 `continue_classical.py` 在准备阶段启用 PyTorch 严格确定性；CUDA 首次配置必须早于初始化，固定 cuBLAS workspace，已初始化或标志漂移的进程会拒绝继续。策略与源码进入阶段指纹，旧阶段不得直接当作同指纹恢复。冻结 v2 路径保持原身份。CPU 精确恢复回归已通过；新源码的 GPU/Drive 精确恢复结果需单独实测，见 [阶段指南](docs/data/classical-corpus.md)。

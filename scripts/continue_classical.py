@@ -28,6 +28,42 @@ from pretrain_classical import data_identity, digest, native_precision, optimize
 from classical_runtime_policy import POLICY, configure_runtime_policy
 
 
+def reused_cloud_checkpoint(resume, receipt, out, *, fingerprint, updates, attempts, tokens):
+    """Adopt exact downloaded bytes as the initial point without serializing.
+
+    This is only for a complete Drive receipt whose download was independently
+    SHA-256 checked. Link on the local filesystem and publish latest.json only
+    after file/receipt/state checks; never overwrite a different local point.
+    """
+    if (receipt.get('complete') is not True or
+            receipt.get('fresh_download_sha256_verified') is not True or
+            receipt.get('fingerprint') != fingerprint or
+            any(receipt.get(k) != v for k, v in
+                [('updates', updates), ('attempts', attempts), ('tokens', tokens)]) or
+            Path(receipt.get('downloaded_path', '')).resolve() != resume.resolve()):
+        raise ValueError('restored cloud checkpoint receipt/path/state mismatch')
+    if (type(receipt.get('bytes')) is not int or receipt['bytes'] < 1 or
+            resume.stat().st_size != receipt['bytes'] or digest(resume) != receipt.get('sha256')):
+        raise ValueError('restored cloud checkpoint file differs from verified SHA-256/size')
+    path = out / f'checkpoint_step_{updates:06d}_attempt_{attempts:06d}.pt'
+    if path.is_symlink():
+        raise ValueError('refusing a symlink checkpoint destination')
+    if path.exists():
+        if not path.is_file() or digest(path) != receipt['sha256']:
+            raise ValueError('existing local checkpoint differs from verified cloud point')
+    else:
+        os.link(resume, path)
+    write_json(out / 'latest.json', {'checkpoint': path.name, 'updates': updates, 'sha256': receipt['sha256']})
+    return path
+
+
+def drive_chunk_mib(value):
+    from drive_checkpointing import checked_chunk_bytes
+    chunk_mib = int(value)
+    checked_chunk_bytes(chunk_mib * 1024 * 1024)
+    return chunk_mib
+
+
 def cpu_resume_evidence_sources():
     """Source identities required alongside an actually executed CPU receipt."""
     return dict(script_sha256=digest(__file__), determinism_policy=POLICY,
@@ -251,6 +287,8 @@ def train(args, *, store=None):
         if any(not torch.isfinite(v).all().item() for v in model.state_dict().values() if v.is_floating_point()):
             raise ValueError('nonfinite parent model weights')
         del parent
+    reuse_restored_point = (receipt is not None and
+        receipt.get('fresh_download_sha256_verified') is True and initial_validation is not None)
     write_json(out / 'config.json', config)
     stopped = []
     def request_stop(signum, _frame):
@@ -321,7 +359,12 @@ def train(args, *, store=None):
             baseline = evaluate()
             if initial_validation is None:
                 initial_validation = baseline
-            checkpoint = save()
+            if reuse_restored_point:
+                checkpoint = reused_cloud_checkpoint(resume, receipt, out,
+                    fingerprint=fingerprint, updates=updates, attempts=attempts, tokens=tokens)
+                last_save_time = time.monotonic()
+            else:
+                checkpoint = save()
             write_json(out / 'resumed_baseline.json', {'validation': baseline, 'samples': generate(), 'resume_from': str(resume) if resume else None})
             if cuda:
                 torch.cuda.reset_peak_memory_stats()
@@ -330,7 +373,7 @@ def train(args, *, store=None):
             while updates < config['planned_updates'] and not stopped and not quality_guard:
                 if args.pilot_updates is not None and updates - start_updates >= args.pilot_updates:
                     break
-                if time.monotonic() - last_save_time >= args.save_seconds:
+                if updates != last_saved_updates and time.monotonic() - last_save_time >= args.save_seconds:
                     checkpoint = save()
                 if stopped:
                     break
@@ -431,6 +474,8 @@ def parser():
     p.add_argument('--generation-tokens', type=int, default=120)
     p.add_argument('--folder-id')
     p.add_argument('--journal-dir', type=Path)
+    p.add_argument('--drive-chunk-mib', type=drive_chunk_mib, default=64,
+                   help='Drive transfer chunk size in whole MiB, 1..64 (default: 64); hashing stays at 8 MiB')
     return p
 
 
@@ -446,7 +491,8 @@ def main():
             raise ValueError('--journal-dir is required with Drive')
         credentials, _ = google.auth.default()
         plan = json.loads(args.plan.read_text())
-        store = DriveCheckpointStore(build_drive_service(credentials), args.folder_id, plan['run_id'], args.journal_dir)
+        store = DriveCheckpointStore(build_drive_service(credentials), args.folder_id, plan['run_id'], args.journal_dir,
+                                     chunk_bytes=args.drive_chunk_mib * 1024 * 1024)
     train(args, store=store)
 
 

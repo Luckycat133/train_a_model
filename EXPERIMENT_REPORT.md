@@ -2,6 +2,14 @@
 
 Status: **Experimental — Preparing for Archive**  
 
+## Checkpoint efficiency candidate — 2026-12-11 (0.10.6)
+
+Fresh, complete Drive restoration now carries an explicit downloaded-SHA verification receipt. After matching file size/SHA, fingerprint, path and counters, the stage runner adopts those exact bytes as the canonical local initial checkpoint and writes `latest.json`, without serializing or publishing the same point again. Conflicting destinations fail closed; metadata-only receipts, local resume and warm starts retain the initial save. Initial signal handling retains a valid point and receipt. Subsequent updates still use the synchronous size/MD5/complete barrier at no more than 250 updates or 300 seconds; hard reclamation can still lose the unsaved interval.
+
+Network chunks default to 64 MiB, configurable in aligned 256 KiB..64 MiB bounds (CLI: whole MiB, 1..64); streaming hash reads remain 8 MiB. The 64 MiB cap is a project buffering policy. The official SDK public non-stream upload interface reads a bounded byte chunk for replay, avoiding retries of an exhausted stream after HTTP 503. Local loopback tests exercise actual SDK 308 progress, 503 replay and exact received bytes; they do not contact Google. Three regression tests first failed on the old implementation. The repaired transport/storage/stage suite passed **67 tests in 48.70 seconds**, exit 0, with two additional conflicting-file/symlink checks passing in 0.64 seconds. Tiny-model CPU exact-state restoration and fault-injecting storage doubles are separate from live GPU/Drive evidence. This candidate requires a new stage fingerprint and matching evidence; the deployed source58 stage remains unchanged. Real-cloud numerical validation and transfer timings remain open; no measured speedup is claimed.
+
+Final whole-repository offline gate: `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests test` — **733 passed, 1 CUDA-only skipped**, exit 0, 80.65 seconds, macOS CPU / Torch 2.15.0. The two pre-existing `prepare_data.py` invalid-escape SyntaxWarnings remain unchanged. No public large-model CPU training or real-cloud benchmark was run.
+
 ## Strict continuation runtime policy — 2026-12-11 (0.10.5)
 
 The new continuation path configures `torch.use_deterministic_algorithms(True, warn_only=False)` in `prepare()`, before model execution. CUDA requires canonical `CUBLAS_WORKSPACE_CONFIG=:4096:8` before initialization; conflicting workspace values, late first application, or later deterministic/precision flag drift fail closed. CPU does not require or alter CUDA environment settings. Actual policy/backend settings and the policy module SHA are bound to the stage fingerprint. CPU gate receipts also bind the policy identity and both related test-source hashes; old policy checkpoints are not exact resumes under this new identity. The frozen v2 runner and historical stage artifacts are unchanged.
