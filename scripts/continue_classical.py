@@ -24,7 +24,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pretrain_classical import data_identity, digest, native_precision, optimizer_update, write_json
+from pretrain_classical import (DEFAULT_MAX_UPDATE_ATTEMPTS, data_identity, digest,
+                                native_precision, optimizer_update, write_json)
 from classical_runtime_policy import POLICY, configure_runtime_policy
 from src.corpus.repetition import (  # noqa: E402
     DEFAULT_REPETITION_NGRAM,
@@ -256,7 +257,7 @@ def prepare(args):
         raise ValueError('training OOV exceeds one percent')
     device = torch.device(runtime_policy['device'])
     dtype = native_precision(torch, device)
-    sampler = TokenWindowSampler(len(data['train']), plan['context'], plan['batch'], plan['seed'])
+    sampler = TokenWindowSampler.for_epoch(len(data['train']), plan, 0)
     per_epoch = math.ceil(sampler.n_windows / (plan['batch'] * plan['accumulation']))
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     if args.revision and revision != args.revision:
@@ -343,7 +344,7 @@ def train(args, *, store=None):
     scaler = torch.amp.GradScaler('cuda', enabled=cuda and dtype == torch.float16, init_scale=1024)
     epoch = updates = attempts = tokens = 0
     initial_validation = None
-    sampler = TokenWindowSampler(len(data['train']), plan['context'], plan['batch'], plan['seed'])
+    sampler = TokenWindowSampler.for_epoch(len(data['train']), plan, epoch)
     if resume is not None:
         state = torch.load(resume, map_location='cpu', weights_only=True)
         if state.get('fingerprint') != fingerprint or state.get('config') != config:
@@ -354,8 +355,11 @@ def train(args, *, store=None):
         initial_validation = state['initial_validation']
         if not 0 <= epoch < plan['epochs'] or not 0 <= updates <= config['planned_updates']:
             raise ValueError('invalid restored stage progress')
-        sampler = TokenWindowSampler(len(data['train']), plan['context'], plan['batch'], plan['seed'] + epoch)
-        sampler.load_state_dict(state['sampler_state'])
+        if attempts > updates * DEFAULT_MAX_UPDATE_ATTEMPTS:
+            raise ValueError('restored optimizer attempts exceed retry budget')
+        sampler = TokenWindowSampler.for_epoch(len(data['train']), plan, epoch)
+        sampler.restore_progress(state['sampler_state'], epoch=epoch, updates=updates,
+                                 attempts=attempts, tokens=tokens, accumulation=plan['accumulation'])
         model.load_state_dict(state['model_state_dict'], strict=True)
         optimizer.load_state_dict(state['optimizer_state_dict'])
         scheduler.load_state_dict(state['scheduler_state_dict']); scaler.load_state_dict(state['scaler_state_dict'])
@@ -389,6 +393,8 @@ def train(args, *, store=None):
     step_times = []
     log = (out / 'metrics.jsonl').open('a', encoding='utf-8', buffering=1)
     def record(value):
+        if 'epoch_window_shifts' in plan:
+            value['window_shift'] = sampler.window_shift
         value.update(updates=updates, attempts=attempts, tokens=tokens, epoch=epoch,
                      remaining_windows=sampler.remaining, fingerprint=fingerprint,
                      elapsed_seconds=time.monotonic() - started)
@@ -473,7 +479,7 @@ def train(args, *, store=None):
                     # A completed epoch checkpoint retains the exhausted sampler.
                     # The next one is rebuilt from its own deterministic epoch seed.
                     epoch += 1
-                    sampler = TokenWindowSampler(len(data['train']), plan['context'], plan['batch'], plan['seed'] + epoch)
+                    sampler = TokenWindowSampler.for_epoch(len(data['train']), plan, epoch)
                 model.train(); window = []; nvalid = 0
                 for _ in range(plan['accumulation']):
                     try:

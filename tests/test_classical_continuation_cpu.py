@@ -533,3 +533,40 @@ def test_logged_cross_entropy_excludes_auxiliary_loss(tmp_path, monkeypatch):
     assert skipped and (row['updates'], row['attempts'], row['tokens']) == (25, 26, 1103)
     assert row['weighted_repetition_per_target'] == pytest.approx(.125)
     assert row['train_objective'] == pytest.approx(row['train_nll'] + .125)
+
+
+def test_shifted_epochs_match_continuous_state_and_reject_wrong_cursor(tmp_path):
+    fx = fixture(tmp_path)
+    plan = json.loads(fx[2].read_text())
+    plan.update(epochs=3, epoch_window_shifts=[0, 3, 7])
+    fx[2].write_text(json.dumps(plan))
+    x, y, z = (tmp_path / name for name in ('one', 'two', 'all'))
+    runner.train(args(fx, x, '--pilot-updates', 5))
+    mid = cpu.latest(x)
+    state = torch.load(mid, weights_only=True)
+    assert state['epoch'] == 1 and state['sampler_state']['window_shift'] == 3
+    assert state['config']['plan']['epoch_window_shifts'] == [0, 3, 7]
+    for i, patch in enumerate([
+        dict(tokens=state['tokens'] + 1),
+        dict(attempts=state['updates'] * runner.DEFAULT_MAX_UPDATE_ATTEMPTS + 1),
+        dict(sampler_state=dict(state['sampler_state'], window_shift=0)),
+        dict(sampler_state=dict(state['sampler_state'], cursor=0)),
+    ]):
+        corrupt = tmp_path / f'bad-{i}.pt'
+        torch.save({**state, **patch}, corrupt)
+        with pytest.raises(ValueError, match='restored|config does not match'):
+            runner.train(args(fx, tmp_path / f'wrong-{i}', '--pilot-updates', 1, '--resume', corrupt))
+    fx[2].write_text(json.dumps(dict(plan, epoch_window_shifts=[0, 3, 4])))
+    with pytest.raises(ValueError, match='mismatch'):
+        runner.train(args(fx, tmp_path/'other-plan', '--pilot-updates', 1, '--resume', mid))
+    fx[2].write_text(json.dumps(plan))
+    runner.train(args(fx, y, '--pilot-updates', 3, '--resume', mid))
+    boundary = cpu.latest(y)
+    exhausted = torch.load(boundary, weights_only=True)
+    assert exhausted['epoch'] == 1 and exhausted['tokens'] == 2 * 177
+    result = runner.train(args(fx, y, '--pilot-updates', 5, '--resume', boundary))
+    runner.train(args(fx, z, '--pilot-updates', 12))
+    assert result['stage_complete'] and result['window_shift'] == 7
+    assert result['tokens'] == 3 * 177 and result['updates'] == 12
+    assert cpu.equal(torch.load(cpu.latest(y), weights_only=True),
+                     torch.load(cpu.latest(z), weights_only=True))

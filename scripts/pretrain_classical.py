@@ -93,7 +93,11 @@ def native_precision(torch, device):
         native = torch.cuda.is_bf16_supported()
     return torch.bfloat16 if native else torch.float16
 
-def optimizer_update(model, optimizer, scheduler, scaler, window, nvalid, loss_fn, *, cuda=False, max_retries=8):
+DEFAULT_MAX_UPDATE_ATTEMPTS = 8
+
+
+def optimizer_update(model, optimizer, scheduler, scaler, window, nvalid, loss_fn, *, cuda=False,
+                     max_retries=DEFAULT_MAX_UPDATE_ATTEMPTS):
     """Retry an AMP-skipped update with the same tokens and dropout RNG.
 
     Only successful updates consume the data window or advance the scheduler.

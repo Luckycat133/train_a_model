@@ -8,6 +8,20 @@ Read-only diagnosis covered all 9550 stage1-new TRAIN records and 856 remaining 
 
 The explicit `--kanripo-page-aware` path is restricted to Kanripo paragraph ingestion. It removes only standalone page-marker lines and their own terminators, retains ordinary single line breaks and true blank paragraphs, and binds a new page-aware-v2 pipeline/parent policy. Legacy defaults and historical prepared identities remain intact; audit reconstruction accepts only the two complete supported pipeline identities and rejects unknown prefixes, non-string identities or conflicting policies. Derived record identity still requires its parent chain when the metadata pointer is deleted. Offsets must be two non-bool integers satisfying `0 <= start < end <= len(body)`; missing, negative and out-of-range offsets fail closed. See the [corpus guide](docs/data/classical-corpus.md#kanripo-分页感知摄入0107) for exact scope. New parsing does not approve data or train a model. Current source `e29dcd0b` and stage2 frozen inputs/checkpoints remain unchanged. Model-quality effects for this parsing policy: **NOT_RUN**. Focused version-contract check: `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q tests/test_round2_convergence_and_audit.py::test_adversarial_url_angle_brackets_alias_guards_formatters_and_python_optimize` — **1 passed**, exit 0, 1.46 seconds, macOS CPU / corpus-venv. Final whole-repository offline gate (`tests test`): **805 passed, 1 existing CUDA-only skipped**, exit 0, 61.14 seconds, including **72 new page-aware/audit cases**. Main's retained log is the external experiment artifact `work/v3-stage-20261211/page_aware_final_gate.log`; it supersedes the initial 110-test focused receipt. Coverage includes literal page breaks, unchanged legacy identity, raw CRLF/offsets, valid/invalid CLI combinations, retained verse/formula/blank-line structure, full pipeline identity, and rejection of bool/negative/out-of-range offsets or missing parent pointers. These CPU engineering checks do not establish model-quality improvement or new GPU/Drive acceptance.
 
+## Same-document prefix exposure — 2026-12-12 (0.10.13)
+
+The [coverage audit](scripts/audit_classical_windows.py) compares three hypothetical passes over a fixed stream of 75,003,133 tokens in 395,703 documents. A target qualifies for a given history length if that many tokens precede it in the same document. The audit excludes EOS targets. Shuffling alone preserves internal cuts. Moving those cuts by 0, 130 and 260 slots in successive passes redistributes which targets lose context. Each pass still covers 75,003,132 prediction targets in 146,491 windows of width 512, including EOS targets.
+
+| History | Eligible non-EOS targets | Never enough history, fixed | Never enough history, shifted |
+|---|---:|---:|---:|
+| 64 | 54,878,225 | 6,756,397 | 0 |
+| 128 | 49,110,176 | 12,184,466 | 0 |
+| 256 | 44,297,362 | 22,058,113 | 0 |
+| 320 | 43,179,831 | 26,899,720 | 4,977,829 |
+| 512 | 40,701,387 | 40,621,912 | 40,462,931 |
+
+The 256-token shortfall **summed across passes** increased slightly from 66,174,339 to 66,185,595. The change gives more distinct positions at least one adequate view. It does not increase the total context budget. The audit measures opportunities in the data, without estimating semantic coherence or model quality. The live training plan remains unchanged.
+
 ## Drive restore identity and loss stability — 2026-12-12 (0.10.12)
 
 The updated controller binds a selected checkpoint to the worker's verified download, first counters and final report. Synthetic tests exercise incomplete listings, conflicting content at the same progress, a changed selection and stale output. A separate loss regression compares the gradient on a wrong, nearly certain token with the old clamped formula. The optional loss remains disabled by default. A skipped optimizer attempt must contribute neither to logged cross-entropy nor to the weighted penalty.
