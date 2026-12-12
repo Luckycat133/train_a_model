@@ -29,6 +29,8 @@ PYTHONPATH="$TOOLS" python -B -m scripts.classical_eval.infer \
 
 补字先根据左文取 32 个汉字，同时记录未限制的首选字。再对每个候选加上右侧 16 字的条件对数概率之和，题目答案不会补进候选池。异文直接比较两个选项。长段续写采用增量 KV 缓存、温度 0.8、top-k 40、无 BOS、逐题固定随机流。屏蔽 pad、unk、bos，保留 EOS，不加重复惩罚。应保持批大小和题序一致。
 
+独立开发集推理可选 `--verify-variant-order`，在正常推理完成后仅对异文题交换两候选的批次位置并重新调用模型。开启时输出新增 `variant_reversal`（含交换后的 `items` 与独立耗时 `seconds`），原 `eval_seconds` 仍只记录主推理耗时，原始输入保持排序且默认行为不变。
+
 ## 私下评分与复核
 
 从独立记录取得题目、答案、预测和检查点摘要以及预期步数与指纹。不可用待验文件自己的声明替代。可在不安装模型依赖的机器上评分。
@@ -43,6 +45,8 @@ python -B -m scripts.classical_eval.protocol \
 ```
 
 评分拒绝缺题、候选数量或概率非法、排序矛盾和身份不匹配。落盘采用同目录临时文件、同步、独占链接，不覆盖历史结果。保留每组的题数、作品数和按作品平均的准确率，避免单一大部头决定结论。最终测试在开发与选点期间保持封存。
+
+若预测包含 `variant_reversal`，评分额外输出 `variant_order`，按候选字对齐得分。仅用左文的 `left` 和结合右文的 `joint` 分别统计排名反转（`strict_flips`）、仅一次平局（`tie_changes`）、两次均平局（`both_tied`）和逐字得分变化（`score_changes`、`max_abs_logp_delta`）。两次都能分出高低的题数为 `strict_pairs`。一致率 `agreement_when_strict` 仅以这些题为分母，分母为零时返回 `null`。另查未限制的下一字是否改变（`raw_next_changes`）。缺少复测的旧结果不输出该字段，也不计为通过。
 
 ## 单独复核旧的五题样本
 

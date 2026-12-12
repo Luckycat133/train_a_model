@@ -212,6 +212,85 @@ def _check_scores(item, p):
         _need(p["raw_next"] == expected_pool[0], "raw next character mismatch")
 
 
+def variant_order_report(rows, predictions, repeat):
+    """Match probabilities by character. A stable tie can change positions without a flip."""
+    second = _by_id(repeat, "classical-variant-reversal-v1")
+    keys = [key for key, row in rows.items() if row["task"] == "variant"]
+    _need(list(second) == keys, "missing or reordered reversed variants")
+    seconds = repeat.get("seconds")
+    _need(
+        type(seconds) in (int, float) and math.isfinite(seconds) and seconds > 0,
+        "invalid second pass duration",
+    )
+    groups = {
+        name: {
+            "max_abs_logp_delta": 0,
+            "score_changes": [],
+            "both_tied": [],
+            "tie_changes": [],
+            "strict_flips": [],
+        }
+        for name in ("left", "joint")
+    }
+    raw_changes = []
+    for key in keys:
+        item, normal, swapped = rows[key], predictions[key], second[key]
+        _need(
+            set(swapped)
+            == {
+                "pool",
+                "id",
+                "raw_next",
+                "joint_rank",
+                "joint_logp",
+                "left_rank",
+                "left_logp",
+            },
+            "unexpected reversed fields",
+        )
+        _need(
+            isinstance(swapped["raw_next"], str)
+            and (
+                len(swapped["raw_next"]) == 1
+                or swapped["raw_next"] in ("<eos>", "<pad>", "<unk>", "<bos>")
+            ),
+            "invalid reversed raw prediction",
+        )
+        _check_scores({**item, "options": item["options"][::-1]}, swapped)
+        if normal["raw_next"] != swapped["raw_next"]:
+            raw_changes.append(key)
+        for name, group in groups.items():
+            a = normal[name + "_logp"]
+            b = swapped[name + "_logp"][::-1]
+            delta = max(abs(i - j) for i, j in zip(a, b))
+            if delta:
+                group["score_changes"].append(key)
+                group["max_abs_logp_delta"] = max(group["max_abs_logp_delta"], delta)
+            tied_a, tied_b = a[0] == a[1], b[0] == b[1]
+            if tied_a and tied_b:
+                group["both_tied"].append(key)
+            elif tied_a != tied_b:
+                group["tie_changes"].append(key)
+            elif (a[0] > a[1]) != (b[0] > b[1]):
+                group["strict_flips"].append(key)
+    for group in groups.values():
+        n = len(keys) - len(group["both_tied"]) - len(group["tie_changes"])
+        group["strict_pairs"] = n
+        group["agreement_when_strict"] = (
+            (n - len(group["strict_flips"])) / n if n else None
+        )
+    return {
+        "items": len(keys),
+        "seconds": seconds,
+        "raw_next_changes": raw_changes,
+        "strict_order_consistent": not raw_changes
+        and all(
+            not g["tie_changes"] and not g["strict_flips"] for g in groups.values()
+        ),
+        **groups,
+    }
+
+
 def validate_answers(x, k, y, input_sha):
     rows = verify_inputs(x)
     labels = _by_id(k, "classical-eval-label-v1")
@@ -273,6 +352,8 @@ def validate_answers(x, k, y, input_sha):
                 and a.get("group") in VARIANT_GROUPS,
                 "invalid reading pair",
             )
+    if "variant_reversal" in y:
+        variant_order_report(rows, predictions, y["variant_reversal"])
     return rows, labels, predictions
 
 
@@ -361,7 +442,7 @@ def summarize(x, k, y, input_sha):
     fill["non_han_raw_next_rate"] = mean(
         int(not _han(p["raw_next"])) for _, _, p in tasks["fill"]
     )
-    return {
+    result = {
         "format": "classical-eval-report-v1",
         "quality_passed": False,
         "split": x["split"],
@@ -373,6 +454,11 @@ def summarize(x, k, y, input_sha):
         "variant": {g: _ranks(v) for g, v in variants.items()},
         "continuation": _continuation(tasks["continuation"]),
     }
+    if "variant_reversal" in y:
+        result["variant_order"] = variant_order_report(
+            items, predictions, y["variant_reversal"]
+        )
+    return result
 
 
 def main(argv=None):

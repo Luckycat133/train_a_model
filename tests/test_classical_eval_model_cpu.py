@@ -5,7 +5,12 @@ from copy import deepcopy
 import pytest
 import torch
 
-from scripts.classical_eval.infer import _forward, check_cache, predict
+from scripts.classical_eval.infer import (
+    _forward,
+    check_cache,
+    predict,
+    reverse_variants,
+)
 from scripts.classical_eval.protocol import POLICY, summarize
 from src.model import SimpleTransformer
 
@@ -124,6 +129,34 @@ def test_tiny_likelihood_and_inference_state():
     model.train()
     with pytest.raises(ValueError):
         predict(model, items, vocab, "cpu")
+
+
+def test_exchange_recomputes_only_variant_rows_in_opposite_positions():
+    model, items, vocab = example()
+    before = deepcopy(items)
+    q = items[1]
+    original = predict(model, [q], vocab, "cpu")[0]
+    calls = []
+    hook = model.register_forward_pre_hook(
+        lambda _, args: calls.append(args[0].clone())
+    )
+    try:
+        repeated = reverse_variants(model, items, vocab, "cpu")
+    finally:
+        hook.remove()
+    assert len(calls) == 2 and [len(t) for t in calls] == [1, 2]
+    assert calls[1][:, len(q["left"])].tolist() == [
+        vocab[c] for c in q["options"][::-1]
+    ]
+    assert items == before and len(repeated["items"]) == 1
+    swapped = repeated["items"][0]
+    assert swapped["pool"] == original["pool"][::-1]
+    for name in ("joint", "left"):
+        assert swapped[name + "_logp"] == pytest.approx(
+            original[name + "_logp"][::-1], abs=1e-4
+        )
+    with pytest.raises(ValueError, match="no variant"):
+        reverse_variants(model, items[:1], vocab, "cpu")
 
 
 @torch.inference_mode()

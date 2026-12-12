@@ -280,6 +280,21 @@ def predict(model, items, vocab, device, *, batch_size=4):
     return [result[r["id"]] for r in items]
 
 
+def reverse_variants(model, items, vocab, device):
+    """Recompute both candidate rows in opposite order after the primary pass."""
+    queries = [
+        {**row, "options": row["options"][::-1]}
+        for row in items
+        if row["task"] == "variant"
+    ]
+    if not queries:
+        raise ValueError("no variant questions")
+    return {
+        "format": "classical-variant-reversal-v1",
+        "items": predict(model, queries, vocab, device),
+    }
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     for key in ("inputs", "checkpoint", "tokenizer", "out"):
@@ -287,6 +302,11 @@ def main(argv=None):
     for key in ("inputs-sha256", "checkpoint-sha256", "fingerprint"):
         ap.add_argument("--" + key, required=True)
     ap.add_argument("--updates", required=True, type=int)
+    ap.add_argument(
+        "--verify-variant-order",
+        action="store_true",
+        help="rerun only variant items with exchanged candidate positions",
+    )
     args = ap.parse_args(argv)
     if args.out.exists():
         raise FileExistsError(args.out)
@@ -351,6 +371,14 @@ def main(argv=None):
     predictions = predict(model, inputs["items"], vocab, "cuda")
     torch.cuda.synchronize()
     elapsed = time.monotonic() - start
+    extra = {}
+    if args.verify_variant_order:
+        start = time.monotonic()
+        extra["variant_reversal"] = reverse_variants(
+            model, inputs["items"], vocab, "cuda"
+        )
+        torch.cuda.synchronize()
+        extra["variant_reversal"]["seconds"] = time.monotonic() - start
     check_loaded_sources(root, sources, sys.modules)
     write_once(
         args.out,
@@ -372,6 +400,7 @@ def main(argv=None):
                 p.name: digest(p) for p in sorted(Path(__file__).parent.glob("*.py"))
             },
             "cache_probe": probe,
+            **extra,
         },
     )
     print(

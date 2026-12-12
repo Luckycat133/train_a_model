@@ -104,11 +104,93 @@ def fixtures():
     return x, k, y
 
 
+def reversal_fixture():
+    x, k, y = fixtures()
+    other = copy.deepcopy(y["items"][1])
+    for field in ("pool", "left_logp", "joint_logp"):
+        other[field].reverse()
+    y["variant_reversal"] = {
+        "format": "classical-variant-reversal-v1",
+        "items": [other],
+        "seconds": 0.5,
+    }
+    return x, k, y, other
+
+
+def test_repeat_distinguishes_ties_flips_and_score_changes():
+    x, k, y, other = reversal_fixture()
+    v = y["items"][1]
+
+    def report():
+        return summarize(x, k, y, "7" * 64)["variant_order"]
+
+    same = report()
+    assert same["strict_order_consistent"] and same["items"] == 1
+    assert (
+        same["joint"]["agreement_when_strict"] == 1
+        and same["joint"]["strict_pairs"] == 1
+    )
+    assert not same["left"]["score_changes"] and not same["joint"]["score_changes"]
+    other["joint_logp"][0] -= 0.125
+    drift = report()
+    assert drift["strict_order_consistent"]
+    assert drift["joint"]["max_abs_logp_delta"] == 0.125
+    assert drift["joint"]["score_changes"] == ["v"]
+    other["joint_logp"] = [-42, -41]
+    other["joint_rank"] = other["pool"][::-1]
+    assert report()["joint"]["strict_flips"] == ["v"]
+    assert report()["joint"]["agreement_when_strict"] == 0
+    assert not report()["strict_order_consistent"]
+    other["joint_logp"] = [-41, -41]
+    other["joint_rank"] = other["pool"].copy()
+    assert report()["joint"]["tie_changes"] == ["v"]
+    v["joint_logp"] = [-41, -41]
+    v["joint_rank"] = v["pool"].copy()
+    both = report()
+    assert both["strict_order_consistent"] and both["joint"]["both_tied"] == ["v"]
+    assert not both["joint"]["strict_flips"]
+    assert (
+        both["joint"]["agreement_when_strict"] is None
+        and both["joint"]["strict_pairs"] == 0
+    )
+    other["raw_next"] = "天"
+    assert report()["raw_next_changes"] == ["v"]
+    assert not report()["strict_order_consistent"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["missing", "duplicate", "extra", "unswapped", "rank", "identity", "time", "nan"],
+)
+def test_bad_second_pass_is_never_ignored(case):
+    x, k, y, other = reversal_fixture()
+    r = y["variant_reversal"]
+    if case == "missing":
+        r["items"].clear()
+    if case == "duplicate":
+        r["items"].append(other)
+    if case == "extra":
+        r["items"].append(y["items"][0])
+    if case == "unswapped":
+        r["items"] = [y["items"][1]]
+    if case == "rank":
+        other["joint_rank"].reverse()
+    if case == "identity":
+        other["id"] = "wrong"
+    if case == "time":
+        r["seconds"] = True
+    if case == "nan":
+        other["joint_logp"][0] = math.nan
+    with pytest.raises(ValueError):
+        validate_answers(x, k, y, "7" * 64)
+
+
 def test_accept_separate_labels(tmp_path):
     x, k, y = fixtures()
     verify_inputs(x)
     validate_answers(x, k, y, "7" * 64)
     r = summarize(x, k, y, "7" * 64)
+    assert "variant_order" not in r
     assert r["fill"]["joint"]["top1"] == 1 and r["fill"]["left"]["top1"] == 0
     assert r["fill"]["baseline"]["top1"] == 0
     assert r["fill"]["joint"]["mrr"] == 1 and r["fill"]["left"]["mrr"] == pytest.approx(
