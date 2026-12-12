@@ -1,18 +1,29 @@
 """Synthetic-only regressions for URL/email replacement in data preparation."""
 import importlib.util
+import warnings
 from pathlib import Path
 
 import pytest
 
 
+def test_cleaner_compiles_with_strict_literal_escape_checks():
+    # Python 3.12 promoted invalid escapes from DeprecationWarning to SyntaxWarning.
+    script = Path(__file__).resolve().parents[1] / "scripts" / "prepare_data.py"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        warnings.simplefilter("error", SyntaxWarning)
+        compile(script.read_bytes(), str(script), "exec", dont_inherit=True)
+
+
 @pytest.fixture
 def cleaner(monkeypatch, tmp_path):
-    # prepare_data creates a log when imported; keep that side effect in pytest's tmpdir.
+    # Importing the cleaner must not open an unused CLI log in the caller's directory.
     monkeypatch.chdir(tmp_path)
     script = Path(__file__).resolve().parents[1] / "scripts" / "prepare_data.py"
     spec = importlib.util.spec_from_file_location("prepare_data_cleaner_test", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    assert not (tmp_path / "prepare_data.log").exists()
     return module.DataCleaner()
 
 

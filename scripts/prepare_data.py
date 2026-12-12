@@ -27,7 +27,8 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('prepare_data.log', encoding='utf-8'),
+        # basicConfig ignores its handlers when the caller already configured logging.
+        logging.FileHandler('prepare_data.log', encoding='utf-8', delay=True),
         logging.StreamHandler(sys.stdout)
     ]
 )
@@ -54,7 +55,8 @@ class DataCleaner:
         self.unicode_pattern = re.compile(
             '[^\u4e00-\u9fff\u3400-\u4dbf\uff00-\uffef'
             '\u3000-\u303f\u2000-\u206f'
-            'a-zA-Z0-9\s,.!?;:\'\"。，！？；：""''【】《》（）\(\)\[\]\{\}'
+            'a-zA-Z0-9\\s,.!?;:\'\"。，！？；：""'
+            r'【】《》（）\(\)\[\]\{\}'
             '\u2014\u2018\u2019\u201c\u201d\u3001\u3002\uff0c\uff0e]+'
         )
         self.whitespace_pattern = re.compile(r'\s+')

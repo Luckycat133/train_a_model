@@ -149,7 +149,9 @@ v1 历史与逐项证据见 [CHANGELOG.md](CHANGELOG.md) 和 [docs/data/classica
 
 所有文件格式化入口拒绝输入和输出指向同一个文件（包含软链、硬链接），请指定独立的输出文件。已有的其他输出文件会被覆盖，保留权限并继续跟随输出软链；失败不提供原子回滚，并发操作期间不要替换输入/输出路径。
 
-`scripts/prepare_data.py` 的 `DataCleaner` 在 0.9.6 中修复 URL 字符范围和邮箱后缀误匹配，保留 `[URL]` / `[EMAIL]` 占位符及现有清洗选项。仅验证合成文本：`python -m pytest -q tests/test_prepare_data_cleaner.py`（需要 pytest、tqdm）。这不是完整 URL/邮箱校验，也不改变语料授权或模型质量验收结论。
+`scripts/prepare_data.py` 的 `DataCleaner` 在 0.9.6 修复 URL 字符范围和邮箱后缀误匹配，保留 `[URL]` / `[EMAIL]` 占位符及原有清洗选项。0.10.18 修复正则字符串的转义警告，筛选范围不变。导入脚本不再打开空日志，命令行首次写入时才创建 `prepare_data.log`。通用筛选规则会移除部分扩展区汉字，需要保留原字的古籍请使用古文专用流程。
+
+用 `python -m pytest -q tests/test_prepare_data_cleaner.py` 运行合成样本回归，需要 pytest 和 tqdm。测试仅覆盖列明的替换规则，无法验证所有 URL 或邮箱格式，也不改变语料授权或模型质量验收结论。
 
 ## 数据与权重边界
 
