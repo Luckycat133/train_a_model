@@ -59,3 +59,14 @@ logs/**/*.log
 
 # 大型词汇表和分词器文件
 tokenizer_backup_*.json
+
+# Private experiments and serialized weights
+*.safetensors
+*.safetensors.part*
+.venv/
+step-[0-9]*/
+.partial-*/
+R4-inputs.zip
+experiments/classical_mlx/packed/
+experiments/classical_mlx/*.json
+scripts/colab_r4/deployment*.json
