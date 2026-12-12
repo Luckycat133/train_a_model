@@ -93,17 +93,37 @@ def test_cloud_save_restore_preserves_training_rng(tmp_path):
 
 def test_cloud_resume_does_not_republish_initial_verified_point(tmp_path):
     fx = fixture(tmp_path); store, fake = protocol.store(tmp_path); fake.jitter = True
-    runner.train(args(fx, tmp_path / 'first', '--pilot-updates', '2'), store=store)
+    first = runner.train(args(fx, tmp_path / 'first', '--pilot-updates', '2'), store=store)
+    src = first['last_cloud_receipt']
+    pin = runner.resume_pin(src)
     published = []
     publish = store.publish
     def capture(path, state):
         published.append(state['updates']); return publish(path, state)
     store.publish = capture
     out = tmp_path / 'resumed'
-    result = runner.train(args(fx, out, '--pilot-updates', '1'), store=store)
+    wrong = runner.resume_pin({**src, 'file_id': src['file_id'] + 'other'})
+    refused = tmp_path / 'refused'
+    with pytest.raises(ValueError, match='expected Drive checkpoint'):
+        runner.train(args(fx, refused, '--pilot-updates', '1', '--expected-cloud-point', wrong), store=store)
+    assert not (refused / 'metrics.jsonl').exists()
+    assert not list(refused.glob('restore-*.json')) and not published
+    result = runner.train(args(fx, out, '--pilot-updates', '1', '--expected-cloud-point', pin), store=store)
     assert published == [3]  # New optimization must still cross the save barrier.
     assert result['updates_this_run'] == 1 and result['last_cloud_receipt']['updates'] == 3
     assert cpu.latest(out).is_file()
+    stored, = out.glob('restore-*.json')
+    actual = json.loads(stored.read_text())
+    assert actual['file_id'] == src['file_id'] != result['last_cloud_receipt']['file_id']
+    assert actual['updates'] == 2 and actual['fresh_download_sha256_verified'] is True
+    assert runner.resume_pin(actual) == pin
+    assert stored.name == 'restore-' + runner.digest(stored) + '.json'
+    assert runner.digest(Path(actual['downloaded_path'])) == actual['sha256']
+    assert runner.record_restore(out, actual) == stored
+    stored.write_text('corrupt')
+    with pytest.raises(ValueError, match='conflicting restore receipt'):
+        runner.record_restore(out, actual)
+    assert stored.read_text() == 'corrupt'
 
 
 def test_cloud_resume_initial_signal_keeps_restored_checkpoint_without_upload(tmp_path, monkeypatch):
@@ -163,6 +183,7 @@ def test_metadata_only_cloud_receipt_keeps_conservative_initial_save(tmp_path):
     store.publish = capture
     runner.train(args(fx, tmp_path / 'resumed', '--pilot-updates', '1'), store=store)
     assert published == [1, 2]
+    assert not list((tmp_path / 'resumed').glob('restore-*.json'))
 
 
 @pytest.mark.parametrize('changed', ['downloaded_path', 'sha256', 'bytes', 'complete'])
@@ -468,3 +489,47 @@ def test_isolated_resume_rejects_attention_switch(tmp_path):
     runner.train(args(fx, b, '--pilot-updates', 5, '--resume', mid))
     assert cpu.equal(torch.load(cpu.latest(a), weights_only=True),
                      torch.load(cpu.latest(b), weights_only=True))
+
+
+def test_logged_cross_entropy_excludes_auxiliary_loss(tmp_path, monkeypatch):
+    fx = fixture(tmp_path)
+    plan = json.loads(fx[2].read_text())
+    # Epoch 6 places the single-target tail in update 25, alongside five full windows.
+    plan.update(epochs=10, seed=1731, repetition_weight=.125, repetition_ngram=1)
+    fx[2].write_text(json.dumps(plan))
+    out = tmp_path/'loss-parts'
+    # Exercise the actual retry loop using a deterministic skip at the logging boundary.
+    real_update = runner.optimizer_update
+    skipped = False
+    calls = 0
+
+    def update(model, optimizer, scheduler, scaler, window, nvalid, loss_fn, **options):
+        nonlocal calls, skipped
+        calls += 1
+        if calls == 25:
+            assert nvalid == 41
+            original_step = scaler.step
+
+            def step(opt):
+                nonlocal skipped
+                if not skipped:
+                    skipped = True
+                    return None
+                return original_step(opt)
+
+            monkeypatch.setattr(scaler, 'get_scale', lambda: 1.0 if skipped else 2.0)
+            monkeypatch.setattr(scaler, 'step', step)
+        return real_update(model, optimizer, scheduler, scaler, window, nvalid, loss_fn, **options)
+
+    def auxiliary(logits, x, y, **options):
+        assert x.device.type == y.device.type == 'cpu'
+        # If an abandoned attempt leaks into the log, this multiplies the penalty by 10.
+        scale = 10 if calls == 25 and not skipped else 1
+        return logits.new_tensor(scale * float((y != -100).sum()))
+    monkeypatch.setattr(runner, 'optimizer_update', update)
+    monkeypatch.setattr(runner, 'repetition_loss', auxiliary)
+    runner.train(args(fx, out, '--pilot-updates', 25, '--eval-every', 30, '--save-every', 30))
+    row, = [r for r in map(json.loads, (out/'metrics.jsonl').read_text().splitlines()) if 'train_nll' in r]
+    assert skipped and (row['updates'], row['attempts'], row['tokens']) == (25, 26, 1103)
+    assert row['weighted_repetition_per_target'] == pytest.approx(.125)
+    assert row['train_objective'] == pytest.approx(row['train_nll'] + .125)

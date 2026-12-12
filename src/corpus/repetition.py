@@ -36,8 +36,8 @@ def repetition_candidates(input_ids,target_ids,*,ngram,window):
 
     Window counts historical tail positions: t-window < j <= t. The history
     never includes a token after t; gold exclusion uses only the current label.
-    No full-vocabulary mask is constructed. CUDA inputs incur one host copy;
-    this optional implementation has no claimed GPU speed improvement.
+    No full-vocabulary mask is constructed to generate candidates. The stage
+    runner supplies the CPU copies from its data window to avoid a CUDA readback.
     """
     validate_repetition_config(0,ngram,window)
     if input_ids.ndim!=2 or target_ids.shape!=input_ids.shape:raise ValueError('matching B,T token arrays required')
@@ -60,13 +60,32 @@ def repetition_loss(logits,input_ids,target_ids,*,ngram,window):
     if logits.ndim!=3 or logits.shape[:2]!=input_ids.shape:raise ValueError('logits B,T,V must match inputs')
     pairs=repetition_candidates(input_ids,target_ids,ngram=ngram,window=window)
     if not pairs:return logits.reshape(-1)[0].float()*0
-    indices=torch.tensor(pairs,device=logits.device,dtype=torch.long)
-    b,t,c,counts=indices.unbind(1)
-    if bool((c>=logits.shape[-1]).any()):raise ValueError('candidate outside vocabulary')
-    # Normalize only rows with actual candidates. Multiple possible tails
-    # at a position share one denominator and one gathered vocabulary row.
-    positions, inverse = torch.unique(b * logits.size(1) + t, return_inverse=True)
-    selected = logits.flatten(0, 1).index_select(0, positions).float()
-    logp = selected[inverse, c] - torch.logsumexp(selected, dim=-1)[inverse]
-    terms=-torch.log1p(-logp.exp().clamp(max=1.0-1e-7))
-    return (terms/counts).sum()
+    # Candidate rows are emitted in batch/position order. Group them before
+    # transfer, without synchronizing a device-side unique or bounds check.
+    positions, triples = [], []
+    for batch, time, candidate, count in pairs:
+        if candidate >= logits.size(-1):
+            raise ValueError('candidate outside vocabulary')
+        pos = batch * logits.size(1) + time
+        if not positions or positions[-1] != pos:
+            positions.append(pos)
+        triples.append((len(positions) - 1, candidate, count))
+    indices = torch.tensor(positions, device=logits.device, dtype=torch.long)
+    row, token, counts = torch.tensor(triples, device=logits.device, dtype=torch.long).unbind(1)
+    selected = logits.flatten(0, 1).index_select(0, indices).float()
+
+    # -log(1-p) saturates and loses its gradient if p rounds to 1. Split off
+    # one maximum per selected row. Only that token can exceed probability 1/2.
+    # For it, use softplus(logit - logsumexp(other logits)). For the rest,
+    # log1p retains small probabilities even when 1-p would round to 1.
+    maximum, argmax = selected.max(dim=1, keepdim=True)
+    shifted = selected - maximum.detach()
+    top = shifted.gather(1, argmax).squeeze(1)
+    mask = torch.arange(logits.size(-1), device=logits.device) == argmax
+    rest = shifted.masked_fill(mask, -torch.inf).logsumexp(-1)
+    peak_loss = torch.nn.functional.softplus(top - rest)
+    is_peak = token == argmax.squeeze(1)[row]
+    logp = shifted[row, token] - torch.logaddexp(top, rest)[row]
+    # Mask BEFORE log1p so the unused branch also has a finite backward pass.
+    other_loss = -torch.log1p(-logp.masked_fill(is_peak, -torch.inf).exp())
+    return (torch.where(is_peak, peak_loss[row], other_loss) / counts).sum()

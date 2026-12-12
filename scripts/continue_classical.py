@@ -35,6 +35,50 @@ from src.corpus.repetition import (  # noqa: E402
 )
 
 
+def resume_pin(receipt):
+    """Bind the approved cloud identity, independently of where it will download."""
+    if not isinstance(receipt, dict) or receipt.get('complete') is not True:
+        raise ValueError('expected a complete Drive receipt')
+    keys = ('file_id', 'folder_id', 'name', 'run_id', 'fingerprint', 'sha256', 'md5',
+            'updates', 'attempts', 'tokens', 'bytes')
+    if any(k not in receipt for k in keys):
+        raise ValueError('incomplete Drive resume identity')
+    identity = {k: receipt[k] for k in keys}
+    if (not all(isinstance(identity[k], str) and identity[k] for k in keys[:7])
+            or not all(type(identity[k]) is int and identity[k] >= 0 for k in keys[7:])
+            or identity['bytes'] == 0 or identity['attempts'] < identity['updates']
+            or not re.fullmatch('[a-f0-9]{64}', identity['sha256'])
+            or not re.fullmatch('[a-f0-9]{32}', identity['md5'])):
+        raise ValueError('invalid Drive resume identity')
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def check_resume_pin(pin, receipt):
+    if pin is None:
+        return
+    if (not receipt or receipt.get('fresh_download_sha256_verified') is not True
+            or pin != resume_pin(receipt)):
+        raise ValueError('expected Drive checkpoint changed or was not restored; reconcile before updating')
+
+
+def record_restore(out, receipt):
+    """Persist only the receipt from an actual restore after local adoption."""
+    payload = (json.dumps(receipt, sort_keys=True, ensure_ascii=False, allow_nan=False) + '\n').encode()
+    name = 'restore-' + hashlib.sha256(payload).hexdigest() + '.json'
+    path = out / name
+    with tempfile.NamedTemporaryFile(dir=out, prefix='.restore-') as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+        try:
+            os.link(f.name, path)
+        except FileExistsError:
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != payload:
+                raise ValueError('conflicting restore receipt') from None
+    print('DRIVE_CHECKPOINT_RESTORED', payload.decode().rstrip('\n'), flush=True)
+    return path
+
+
 def reused_cloud_checkpoint(resume, receipt, out, *, fingerprint, updates, attempts, tokens):
     """Adopt exact downloaded bytes as the initial point without serializing.
 
@@ -259,6 +303,9 @@ def train(args, *, store=None):
     from drive_checkpointing import checkpoint_guard
     if store is not None and store.run_id != plan['run_id']:
         raise ValueError('Drive store run identity mismatch')
+    expected_resume = getattr(args, 'expected_cloud_point', None)
+    if expected_resume is not None and (store is None or not re.fullmatch('[a-f0-9]{64}', expected_resume)):
+        raise ValueError('--expected-cloud-point requires a Drive store and a lowercase SHA-256 pin')
     isolate = plan.get('isolate_documents', False)
     cuda = device.type == 'cuda'
     torch.set_num_threads(2)
@@ -275,6 +322,7 @@ def train(args, *, store=None):
         receipt = store.restore_latest(fingerprint, restore)
         if receipt is not None:
             resume = restore
+    check_resume_pin(expected_resume, receipt)
     if resume is None and list(out.glob('checkpoint*.pt')):
         raise ValueError('existing local checkpoint requires explicit resume')
     # Network retry jitter during cloud discovery cannot change stage-zero RNG.
@@ -329,6 +377,8 @@ def train(args, *, store=None):
         del parent
     reuse_restored_point = (receipt is not None and
         receipt.get('fresh_download_sha256_verified') is True and initial_validation is not None)
+    if expected_resume is not None and not reuse_restored_point:
+        raise ValueError('pinned Drive checkpoint has no reusable validation baseline')
     write_json(out / 'config.json', config)
     stopped = []
     def request_stop(signum, _frame):
@@ -403,6 +453,7 @@ def train(args, *, store=None):
             if reuse_restored_point:
                 checkpoint = reused_cloud_checkpoint(resume, receipt, out,
                     fingerprint=fingerprint, updates=updates, attempts=attempts, tokens=tokens)
+                record_restore(out, receipt)
                 last_save_time = time.monotonic()
             else:
                 checkpoint = save()
@@ -438,17 +489,23 @@ def train(args, *, store=None):
                 rep_weight = float(config.get('repetition_weight', DEFAULT_REPETITION_WEIGHT))
                 rep_ngram = int(config.get('repetition_ngram', DEFAULT_REPETITION_NGRAM))
                 rep_window = int(config.get('repetition_window', DEFAULT_REPETITION_WINDOW))
+                log_components = rep_weight > 0 and (updates + 1) % 25 == 0
+                loss_parts = []
 
                 def loss_fn(x, y):
-                    x_t = torch.from_numpy(x).to(device)
-                    y_t = torch.from_numpy(y).to(device)
+                    x_cpu, y_cpu = torch.from_numpy(x), torch.from_numpy(y)
+                    x_t = x_cpu.to(device)
+                    y_t = y_cpu.to(device)
                     with autocast():
                         logits = stage_logits(model, x_t, isolate).float()
                     loss = F.cross_entropy(logits.flatten(0, 1), y_t.flatten(),
                                            ignore_index=-100, reduction='sum')
                     if rep_weight > 0:
-                        loss = loss + rep_weight * repetition_loss(
-                            logits, x_t, y_t, ngram=rep_ngram, window=rep_window)
+                        penalty = rep_weight * repetition_loss(
+                            logits, x_cpu, y_cpu, ngram=rep_ngram, window=rep_window)
+                        if log_components:
+                            loss_parts.append((loss.detach(), penalty.detach()))
+                        loss = loss + penalty
                     return loss
                 loss, retries = optimizer_update(model, optimizer, scheduler, scaler, window, nvalid, loss_fn, cuda=cuda)
                 updates += 1; attempts += retries; tokens += nvalid
@@ -460,7 +517,14 @@ def train(args, *, store=None):
                         or not sampler.remaining):
                     checkpoint = save()
                 if updates % 25 == 0:
-                    record(dict(state='running', train_nll=loss, learning_rate=scheduler.get_last_lr()[0],
+                    objective = {'train_nll': loss}
+                    if log_components:
+                        # AMP may retry the same window. Count the last successful pass only.
+                        ce, penalties = zip(*loss_parts[-len(window):])
+                        nll = sum(v.item() for v in ce) / nvalid
+                        objective = dict(train_nll=nll, train_objective=loss,
+                                         weighted_repetition_per_target=sum(v.item() for v in penalties) / nvalid)
+                    record(dict(state='running', **objective, learning_rate=scheduler.get_last_lr()[0],
                                 tokens_per_second=(tokens - start_tokens) / (time.monotonic() - started),
                                 peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30 if cuda else 0))
                 if updates % args.eval_every == 0:
@@ -525,6 +589,7 @@ def parser():
     p.add_argument('--eval-every', type=int, default=500)
     p.add_argument('--generation-tokens', type=int, default=120)
     p.add_argument('--folder-id')
+    p.add_argument('--expected-cloud-point', help='Require the pinned Drive receipt identity before any update')
     p.add_argument('--journal-dir', type=Path)
     p.add_argument('--drive-chunk-mib', type=drive_chunk_mib, default=64,
                    help='Drive transfer chunk size in whole MiB, 1..64 (default: 64); hashing stays at 8 MiB')

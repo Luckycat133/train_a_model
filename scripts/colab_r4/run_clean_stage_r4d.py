@@ -87,28 +87,46 @@ def sample_health(rows):
     }
 
 
-def choose(results):
+def check_common_validation(val, receipt):
+    if (
+        val["receipt"] != receipt
+        or val["context"] != 256
+        or val["attention"] != "causal"
+        or val.get("batch") != 4
+        or val.get("precision") != "fp16 autocast"
+    ):
+        raise ValueError("common validation identity mismatch")
+    for key, count in (("old", 727369), ("new", 60847)):
+        split = val["splits"][key]
+        nll, ppl = split["nll"], split.get("ppl")
+        if (
+            split["targets"] != count
+            or type(nll) not in (int, float)
+            or type(ppl) not in (int, float)
+            or not (math.isfinite(nll) and math.isfinite(ppl))
+            or nll < 0
+            or ppl < 1
+            or not math.isclose(math.log(ppl), nll, rel_tol=1e-9, abs_tol=1e-12)
+        ):
+            raise ValueError("invalid common validation")
+
+
+def choose(results, *, repetition_weight=0.0):
     if set(results) != {"shared", "isolated"}:
         raise ValueError("both matched pilot results required")
     health = {}
     splits = {}
     for arm, r in results.items():
         val = r["common_validation"]
-        if (
-            val["receipt"] != r["last_cloud_receipt"]
-            or val["context"] != 256
-            or val["attention"] != "causal"
-            or r.get("quality_guard_triggered")
-        ):
-            raise ValueError("common validation identity mismatch")
+        check_common_validation(val, r["last_cloud_receipt"])
+        if r.get("quality_guard_triggered"):
+            raise ValueError("pilot quality guard triggered")
         sp = splits[arm] = val["splits"]
         health[arm] = sample_health(r["samples_after"])
-        for k, n, limit in [
-            ("old", 727369, math.log(49.01814) + 0.10),
-            ("new", 60847, math.log(254.73106) + 0.05),
+        for k, limit in [
+            ("old", math.log(49.01814) + 0.10),
+            ("new", math.log(254.73106) + 0.05),
         ]:
-            if sp[k]["targets"] != n or not math.isfinite(sp[k]["nll"]):
-                raise ValueError("invalid common validation")
             if sp[k]["nll"] > limit:
                 health[arm]["healthy"] = False
     if results["shared"]["tokens"] != results["isolated"]["tokens"] or any(
@@ -142,7 +160,8 @@ def choose(results):
         "health": health,
         "common_validation": splits,
         "quality_passed": False,
-        "unlikelihood_enabled": False,
+        "unlikelihood_enabled": repetition_weight > 0,
+        "repetition_weight": repetition_weight,
         "selection_scope": "Provisional only. Matched historical causal validation, fixed seed raw samples. No claim of semantic gain.",
     }
 
@@ -256,6 +275,98 @@ def verify_remote(r, read_meta):
         )
     ):
         raise ValueError("Drive checkpoint properties mismatch")
+
+
+def check_same_cloud_point(receipt, expected):
+    """No silent fallback or forward jump between discovery and worker launch."""
+    keys = (
+        "file_id",
+        "folder_id",
+        "name",
+        "run_id",
+        "fingerprint",
+        "md5",
+        "sha256",
+        "bytes",
+        "updates",
+        "attempts",
+        "tokens",
+    )
+    if (
+        not isinstance(receipt, dict)
+        or not isinstance(expected, dict)
+        or receipt.get("complete") is not True
+        or expected.get("complete") is not True
+        or any(k not in expected or receipt.get(k) != expected[k] for k in keys)
+    ):
+        raise ValueError("actual Drive restore does not match the selected checkpoint")
+
+
+def checked_restore_record(out, receipt, expected, read_meta):
+    """Check a fresh restore before archiving its distinct receipt, never as a new step."""
+    check_same_cloud_point(receipt, expected)
+    if receipt.get("fresh_download_sha256_verified") is not True:
+        raise ValueError("restore does not match a freshly verified download")
+    local = Path(receipt.get("downloaded_path") or "")
+    if (
+        not isinstance(receipt.get("rejected"), list)
+        or not local.is_absolute()
+        or local.name != "checkpoint.pt"
+        or not local.parent.name.startswith("restore-")
+        or local != local.resolve()
+        or local.parent.parent != Path(out).resolve()
+        or not local.is_file()
+        or local.stat().st_size != expected["bytes"]
+    ):
+        raise ValueError("missing restore file or rejection history for this worker")
+    payload = (
+        json.dumps(receipt, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+    ).encode()
+    path = Path(out) / ("restore-" + hashlib.sha256(payload).hexdigest() + ".json")
+    if not path.is_file() or path.is_symlink() or path.read_bytes() != payload:
+        raise ValueError("missing or inconsistent on-disk restore receipt")
+    verify_remote(receipt, read_meta)
+    return path
+
+
+def check_resumed_baseline(metric, expected):
+    if (
+        metric.get("state") != "running"
+        or metric.get("migration") is not False
+        or any(
+            metric.get(k) != expected[k]
+            for k in ("updates", "tokens", "attempts", "fingerprint")
+        )
+    ):
+        raise ValueError("first worker metric does not match selected checkpoint")
+
+
+def check_worker_exit(result, last_metric, downloaded_path, baseline_seen):
+    if (
+        not baseline_seen
+        or not downloaded_path
+        or not result
+        or result != last_metric
+        or result.get("state") not in ("paused", "stage_complete")
+        or not result.get("resume_from")
+        or str(Path(result["resume_from"]).resolve()) != downloaded_path
+    ):
+        raise ValueError("missing or stale worker result after Drive restore")
+
+
+def single_artifact(page, label, *, required=False):
+    """Never treat an incomplete Drive search as absence or a unique match."""
+    entries = page.get("files") if isinstance(page, dict) else None
+    if (
+        not isinstance(entries, list)
+        or page.get("nextPageToken") is not None
+        or page.get("incompleteSearch", False) is not False
+        or len(entries) > 1
+        or (required and not entries)
+        or (entries and (not isinstance(entries[0], dict) or not entries[0].get("id")))
+    ):
+        raise RuntimeError("missing, ambiguous or incomplete Drive result for " + label)
+    return entries[0] if entries else None
 
 
 def trim_cache(out, history, read_meta):
@@ -688,15 +799,14 @@ def main():
         )
         found = (
             api.files()
-            .list(q=q, fields="files(id),nextPageToken", pageSize=100)
+            .list(q=q, fields="files(id),nextPageToken,incompleteSearch", pageSize=100)
             .execute(num_retries=3)
         )
-        if found.get("nextPageToken") or len(found.get("files", [])) > 1:
-            raise RuntimeError("ambiguous driver artifact: " + name)
+        existing = single_artifact(found, name)
         media = MediaFileUpload(str(snapshot), resumable=True, chunksize=8 << 20)
-        if found.get("files"):
+        if existing:
             req = api.files().update(
-                fileId=found["files"][0]["id"],
+                fileId=existing["id"],
                 media_body=media,
                 fields="id,size,md5Checksum",
             )
@@ -827,6 +937,10 @@ def main():
             raise RuntimeError("insufficient local space for " + name)
         history = []
         previous_step = start_step if name.endswith("-continuation") else 0
+        expected = None
+        if not name.endswith("-proof") and hasattr(runner, "resume_pin"):
+            expected = state["arms"][name.split("-")[0]]["cloud_checkpoint"]
+            command = [*command, "--expected-cloud-point", runner.resume_pin(expected)]
         path = root / (name + ".log")
         out = command[command.index("--out") + 1]
         with path.open("a", buffering=1) as log:
@@ -841,9 +955,12 @@ def main():
             lines = stream_lines(process.stdout)
             prev = None
             prev_panel = None
+            downloaded_path = last_metric = None
+            baseline_seen = False
             try:
                 state.pop("worker_exit", None)
                 state.pop("last_rate", None)
+                state.pop("worker_restore", None)
                 state.update(
                     state="running",
                     worker_pid=process.pid,
@@ -854,8 +971,38 @@ def main():
                 for line in lines:
                     log.write(line)
                     print(line, end="", flush=True)
+                    if line.startswith(
+                        "DRIVE_CHECKPOINT_RESTORED "
+                    ) and not name.endswith("-proof"):
+                        if expected is None or "worker_restore" in state:
+                            raise ValueError(
+                                "unexpected or duplicate Drive restore event"
+                            )
+                        restored = json.loads(line.split(" ", 1)[1])
+                        path_restore = checked_restore_record(
+                            out, restored, expected, read_meta
+                        )
+                        downloaded_path = restored["downloaded_path"]
+                        archive = publish(path_restore, name + "-" + path_restore.name)
+                        state["worker_restore"] = {
+                            "updates": restored["updates"],
+                            "source_file_id": restored["file_id"],
+                            "source_sha256": restored["sha256"],
+                            "receipt": archive,
+                            "rejected_count": len(restored.get("rejected", [])),
+                        }
+                        report()
                     if line.startswith("METRIC ") and not name.endswith("-proof"):
-                        metric = json.loads(line.split(" ", 1)[1])
+                        if expected is not None and "worker_restore" not in state:
+                            raise ValueError(
+                                "missing Drive restore receipt before first metric"
+                            )
+                        last_metric = metric = json.loads(line.split(" ", 1)[1])
+                        if expected is not None and not baseline_seen:
+                            check_resumed_baseline(metric, expected)
+                            baseline_seen = True
+                            state["worker_restore"]["baseline_verified"] = True
+                            report()
                         current = name.split("-")[0]
                         arm_state = state["arms"][current]
                         panel = quality_observation(
@@ -894,6 +1041,8 @@ def main():
                             )
                             report()
                     if line.startswith("DRIVE_CHECKPOINT_VERIFIED "):
+                        if expected is not None and not baseline_seen:
+                            raise ValueError("cloud commit before verified restore baseline")
                         r = json.loads(line.split(" ", 1)[1])
                         current = name.split("-")[0]
                         if (
@@ -1027,15 +1176,19 @@ def main():
                     candidate = Path(out) / last
                     if candidate.is_file():
                         publish(candidate, name + "-" + last)
-        return (
+        result = (
             json.loads((Path(out) / "result.json").read_text())
             if (Path(out) / "result.json").exists()
             else None
         )
+        if expected is not None:
+            check_worker_exit(result, last_metric, downloaded_path, baseline_seen)
+        return result
 
     results = {}
     budgets = {}
     plans = {}
+    weights = {}
     for arm in ["shared", "isolated"]:
         packed = data / arm / "packed"
         planpath = data / arm / "stage-plan.json"
@@ -1078,6 +1231,7 @@ def main():
         ]
         probe = runner.parser().parse_args(base[2:] + ["--pilot-updates", "1"])
         _, config, fp, *_ = runner.prepare(probe)
+        weights[arm] = float(config.get("repetition_weight", 0.0))
         store = DriveCheckpointStore(
             api, d["arm_folders"][arm], plan["run_id"], out / "discovery"
         )
@@ -1094,14 +1248,14 @@ def main():
             cloud = (
                 api.files()
                 .list(
-                    q=q, fields="files(id,sha256Checksum),nextPageToken", pageSize=100
+                    q=q,
+                    fields="files(id,sha256Checksum),nextPageToken,incompleteSearch",
+                    pageSize=100,
                 )
                 .execute(num_retries=3)
             )
-            if cloud.get("nextPageToken") or len(cloud.get("files", [])) > 1:
-                raise RuntimeError("ambiguous GPU proof")
-            if cloud.get("files"):
-                f = cloud["files"][0]
+            f = single_artifact(cloud, arm + " GPU proof")
+            if f:
                 proof = download(
                     f["id"], out / "cloud-gpu-proof.json", f["sha256Checksum"]
                 )
@@ -1186,24 +1340,32 @@ def main():
                 + arm
                 + "-pilot-result.json'"
             )
-            f = (
+            f = single_artifact(
                 api.files()
-                .list(q=q, fields="files(id,sha256Checksum)", pageSize=100)
-                .execute(num_retries=3)["files"]
-            )
-            if len(f) != 1:
-                raise RuntimeError(
-                    "pilot boundary already reached; reconcile saved result before further training"
+                .list(
+                    q=q,
+                    fields="files(id,sha256Checksum),nextPageToken,incompleteSearch",
+                    pageSize=100,
                 )
+                .execute(num_retries=3),
+                arm + " pilot result",
+                required=True,
+            )
             results[arm] = json.loads(
                 download(
-                    f[0]["id"], out / "pilot-result.json", f[0]["sha256Checksum"]
+                    f["id"], out / "pilot-result.json", f["sha256Checksum"]
                 ).read_text()
             )
             pilot_ok(results[arm], fp, plan, d["arm_folders"][arm], read_meta)
-        state["arms"][arm]["cloud_checkpoint"] = store.latest_verified(fp)
         # Compare the two pilots only under the same full historical evaluation protocol.
         receipt = results[arm]["last_cloud_receipt"]
+        # Only our own completed pilot may have advanced this arm since discovery.
+        selected = receipt if latest["updates"] < 68 else latest
+        refreshed = store.latest_verified(fp)
+        check_same_cloud_point(refreshed, selected)
+        if selected["updates"] == 68:
+            check_same_cloud_point(selected, receipt)
+        state["arms"][arm]["cloud_checkpoint"] = refreshed
         name = arm + "-pilot-common-validation.json"
         q = (
             "'"
@@ -1214,13 +1376,15 @@ def main():
         )
         existing = (
             api.files()
-            .list(q=q, fields="files(id,sha256Checksum),nextPageToken", pageSize=100)
+            .list(
+                q=q,
+                fields="files(id,sha256Checksum),nextPageToken,incompleteSearch",
+                pageSize=100,
+            )
             .execute(num_retries=3)
         )
-        if existing.get("nextPageToken") or len(existing["files"]) > 1:
-            raise RuntimeError("ambiguous common validation")
-        if existing["files"]:
-            f = existing["files"][0]
+        f = single_artifact(existing, name)
+        if f:
             val = json.loads(
                 download(f["id"], out / name, f["sha256Checksum"]).read_text()
             )
@@ -1234,8 +1398,10 @@ def main():
                 )
             val = full_validation(point, receipt, data, arm, d, runtime)
             torch.cuda.empty_cache()
+            check_common_validation(val, receipt)
             write(out / name, val)
             publish(out / name, name)
+        check_common_validation(val, receipt)
         for k, key in [
             ("old", "/packed/validation.bin"),
             ("new", "/evaluation/stage1/packed/validation.bin"),
@@ -1247,7 +1413,9 @@ def main():
         report()
     if results["shared"]["tokens"] != results["isolated"]["tokens"]:
         raise ValueError("unequal pilot targets")
-    decision = choose(results)
+    if weights["shared"] != weights["isolated"]:
+        raise ValueError("unmatched repetition weights")
+    decision = choose(results, repetition_weight=weights["shared"])
     write(root / "pilot-selection.json", decision)
     publish(root / "pilot-selection.json", "pilot-selection.json")
     state["selection"] = decision

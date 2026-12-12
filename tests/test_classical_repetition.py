@@ -154,3 +154,47 @@ def test_sparse_normalization_matches_dense_loss_and_gradients():
     torch.testing.assert_close(sparse, dense)
     torch.testing.assert_close(torch.autograd.grad(sparse, logits)[0],
                                torch.autograd.grad(dense, logits)[0])
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_high_probability_negative_keeps_its_corrective_gradient(dtype):
+    """A logit gap of 200 used to hit the probability clamp and zero the gradient."""
+    x = torch.tensor([[4, 5, 6, 7, 4, 5, 6]])
+    y = torch.tensor([[5, 6, 7, 4, 5, 6, 8]])
+    z = torch.full((1, 7, 10), -100.0, dtype=dtype)
+    z[0, 6, 7] = 100
+    z.requires_grad_(True)
+    # Reproduce the old formulation on exactly the same logits for comparison.
+    old = -torch.log1p(-z[0, 6].float().softmax(0)[7].clamp(max=1.0 - 1e-7))
+    old_grad = torch.autograd.grad(old, z)[0]
+    loss = repetition_loss(z, x, y, ngram=4, window=64)
+    grad = torch.autograd.grad(loss, z)[0]
+    expected = 200.0 - torch.log(torch.tensor(9.0))
+    assert old_grad[0, 6, 7].item() == 0
+    torch.testing.assert_close(loss, expected)
+    assert grad[0, 6, 7].item() == pytest.approx(1.0)
+    assert grad[0, 6, 8].item() == pytest.approx(-1/9, abs=0.001)
+    assert torch.isfinite(grad).all() and grad[0, :6].abs().sum().item() == 0
+
+
+def test_unlikelihood_matches_independent_one_vs_rest_reference_at_ties():
+    x = torch.tensor([[4, 5, 6, 7, 4, 5, 6, 8, 4, 5, 6]])
+    y = torch.cat([x[:, 1:], torch.tensor([[9]])], dim=1)
+    logits = torch.full((1, 11, 10), -50.0)
+    logits[0, 10, 7:9] = 50.0
+    logits.requires_grad_(True)
+    ref = torch.zeros((), dtype=torch.float64)
+    for b, t, c, count in oracle(x, y, 4, 64):
+        row = logits[b, t].double()
+        others = torch.cat([row[:c], row[c+1:]])
+        ref = ref + torch.nn.functional.softplus(row[c] - others.logsumexp(0)) / count
+    actual = repetition_loss(logits, x, y, ngram=4, window=64)
+    torch.testing.assert_close(actual, ref.float())
+    torch.testing.assert_close(torch.autograd.grad(actual, logits)[0], torch.autograd.grad(ref, logits)[0])
+
+
+def test_candidate_out_of_bounds():
+    x = torch.tensor([[4, 5, 6, 12, 4, 5, 6]])
+    y = torch.tensor([[5, 6, 12, 4, 5, 6, 8]])
+    with pytest.raises(ValueError, match="candidate outside vocabulary"):
+        repetition_loss(torch.zeros(1, 7, 10), x, y, ngram=4, window=64)

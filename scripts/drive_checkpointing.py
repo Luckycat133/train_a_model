@@ -90,6 +90,18 @@ def _status(error):
     return getattr(getattr(error, 'resp', None), 'status', None)
 
 
+class _InvalidCheckpoint(ValueError):
+    """An individual object failed verification and may be skipped."""
+
+
+def _check_snapshot(before, after):
+    # A verified ID is immutable. A second valid identity is a conflict,
+    # distinct from an object that failed a size, checksum or metadata check.
+    if any(before[key] != after[key] for key in
+           ('file_id', 'fingerprint', 'sha256', 'md5', 'bytes', 'updates', 'attempts', 'tokens')):
+        raise ValueError('checkpoint changed since discovery: ' + before['file_id'])
+
+
 class DriveCheckpointStore:
     """Drive v3 store; ``service`` is an authenticated discovery client.
 
@@ -243,46 +255,104 @@ class DriveCheckpointStore:
         self.last_receipt = receipt
         return receipt
 
-    def latest_verified(self, fingerprint, *, exclude_ids=()):
-        """Return the newest verified receipt, recording rejected candidates.
-
-        A bad newest metadata record falls back to a previous good checkpoint.
-        Download still performs an independent SHA-256 check before loading.
-        Network/authorization failures propagate instead of pretending stale
-        state is current. Complete files are discovered without a mutable
-        ``latest.json`` pointer.
-        """
+    def _listed_files(self):
         query = (f"'{self.folder_id}' in parents and trashed = false and "
             f"appProperties has {{ key='run_id' and value='{self.run_id}' }} and "
             "appProperties has { key='complete' and value='true' }")
-        candidates = []
+        seen = set()
         page_token = None
         while True:
-            args = dict(q=query, fields='nextPageToken,files(' + FIELDS + ')', pageSize=1000)
+            args = dict(q=query, fields='nextPageToken,incompleteSearch,files(' + FIELDS + ')', pageSize=1000)
             if page_token:
                 args['pageToken'] = page_token
             page = self.service.files().list(**args).execute(num_retries=3)
-            candidates.extend(page.get('files', []))
+            if (not isinstance(page, dict) or page.get('incompleteSearch', False) is not False
+                    or not isinstance(page.get('files'), list)):
+                raise ValueError('incomplete or invalid Drive checkpoint search')
+            yield from page['files']
             page_token = page.get('nextPageToken')
-            if not page_token:
-                break
+            if page_token is None:
+                return
+            if not isinstance(page_token, str) or not page_token.strip() or page_token in seen:
+                raise ValueError('invalid or repeated Drive checkpoint page token')
+            seen.add(page_token)
+
+    def _fresh_receipt(self, file_id, fingerprint):
+        metadata = self._get(file_id)  # Transport errors must propagate unchanged.
+        try:
+            receipt = self._receipt(metadata, fingerprint)
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise _InvalidCheckpoint(str(error)) from error
+        if receipt['file_id'] != file_id:
+            raise ValueError('checkpoint ID changed since discovery: ' + file_id)
+        return receipt
+
+    def latest_verified(self, fingerprint, *, exclude_ids=()):
+        """Select the highest intact (update, attempt) from a complete listing.
+
+        Refresh unknown ranks and all peers at the winning rank. Normally only
+        the newest file needs a GET. No eligible objects returns None, whereas
+        an all-rejected listing, ambiguous commit or failed search raises.
+        """
         self.last_rejections = []
-        def order(item):
+        candidates = {}
+        excluded = set(exclude_ids)
+        for item in self._listed_files():
+            file_id = item.get('id') if isinstance(item, dict) else None
+            if not isinstance(file_id, str) or not file_id:
+                self.last_rejections.append(dict(file_id=None, reason='missing Drive file ID'))
+                continue
+            if file_id in excluded:
+                continue
+            # Partial list projections have no trustworthy rank. Fetch them
+            # first, even if their advertised step appears far behind.
             try:
-                props = item.get('appProperties', {})
-                return int(props.get('step', -1)), int(props.get('attempts', -1)), item.get('id', '')
-            except (ValueError, TypeError):
-                return -1, -1, item.get('id', '')
-        for item in sorted(candidates, key=order, reverse=True):
-            if item.get('id') in exclude_ids:
+                advertised = item['appProperties']['fingerprint']
+                listed = self._receipt(item, advertised) if advertised else None
+            except (ValueError, KeyError, TypeError, AttributeError):
+                listed = None
+            previous = candidates.get(file_id)
+            if previous and listed:
+                _check_snapshot(previous, listed)
+            candidates[file_id] = previous or listed
+
+        def rank(receipt):
+            return receipt['updates'], receipt['attempts']
+
+        def priority(file_id):
+            listed = candidates[file_id]
+            return listed is None, rank(listed) if listed else (), file_id
+
+        best = []
+        for file_id in sorted(candidates, key=priority, reverse=True):
+            listed = candidates[file_id]
+            if best and listed and rank(listed) < rank(best[0]):
+                break
+            if listed and listed['fingerprint'] != fingerprint:
+                # A fully listed foreign run cannot qualify. Avoid one GET
+                # per foreign object when an earlier stage shares the folder.
+                self.last_rejections.append(dict(file_id=file_id, reason='checkpoint fingerprint mismatch'))
                 continue
             try:
-                receipt = self._receipt(self._get(item['id']), fingerprint)
-            except (ValueError, KeyError, TypeError) as error:
-                self.last_rejections.append(dict(file_id=item.get('id'), reason=str(error)))
+                receipt = self._fresh_receipt(file_id, fingerprint)
+            except _InvalidCheckpoint as error:
+                self.last_rejections.append(dict(file_id=file_id, reason=str(error)))
                 continue
-            return {**receipt, 'rejected': list(self.last_rejections)}
-        return None
+            if listed:
+                _check_snapshot(listed, receipt)
+            if not best or rank(receipt) > rank(best[0]):
+                best = [receipt]
+            elif rank(receipt) == rank(best[0]):
+                best.append(receipt)
+        if not best:
+            if self.last_rejections:
+                raise ValueError('no intact verified checkpoint for this fingerprint')
+            return None
+        if len({(r['sha256'], r['md5'], r['bytes'], r['tokens']) for r in best}) != 1:
+            raise ValueError(f"conflicting checkpoints at {rank(best[0])}: " +
+                             ', '.join(r['file_id'] for r in best))
+        winner = max(best, key=lambda r: r['file_id'])
+        return {**winner, 'rejected': list(self.last_rejections)}
 
     def restore_latest(self, fingerprint, destination):
         """Restore newest intact content, explicitly reporting bad candidates.
@@ -296,8 +366,13 @@ class DriveCheckpointStore:
         rejected = []
         excluded = set()
         while True:
-            receipt = self.latest_verified(fingerprint, exclude_ids=excluded)
+            try:
+                receipt = self.latest_verified(fingerprint, exclude_ids=excluded)
+            except ValueError:
+                self.last_rejections = rejected + self.last_rejections
+                raise
             rejected.extend(self.last_rejections)
+            excluded.update(r['file_id'] for r in self.last_rejections)
             if receipt is None:
                 self.last_rejections = rejected
                 if rejected:
@@ -305,7 +380,7 @@ class DriveCheckpointStore:
                 return None
             try:
                 self.download(receipt, destination)
-            except ValueError as error:
+            except _InvalidCheckpoint as error:
                 rejected.append(dict(file_id=receipt['file_id'], reason=str(error)))
                 excluded.add(receipt['file_id'])
                 continue
@@ -318,10 +393,8 @@ class DriveCheckpointStore:
 
     def download(self, receipt, destination):
         """Download one verified object and atomically publish without overwrite."""
-        fresh = self._receipt(self._get(receipt['file_id']), receipt['fingerprint'])
-        for key in ('sha256', 'md5', 'bytes', 'updates', 'attempts', 'tokens'):
-            if fresh[key] != receipt[key]:
-                raise ValueError('checkpoint changed since discovery')
+        fresh = self._fresh_receipt(receipt['file_id'], receipt['fingerprint'])
+        _check_snapshot(receipt, fresh)
         destination = Path(destination)
         if destination.exists():
             raise FileExistsError(destination)
@@ -341,7 +414,7 @@ class DriveCheckpointStore:
                 output.flush()
                 os.fsync(output.fileno())
             if _hashes(temporary) != {k: fresh[k] for k in ('sha256', 'md5', 'bytes')}:
-                raise ValueError('downloaded checkpoint SHA-256/MD5/size mismatch')
+                raise _InvalidCheckpoint('downloaded checkpoint SHA-256/MD5/size mismatch')
             os.link(temporary, destination)
         finally:
             Path(temporary).unlink(missing_ok=True)
