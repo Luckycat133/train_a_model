@@ -22,9 +22,12 @@ jobs:
       - name: Install lightweight CI dependencies
         run: python -m pip install -r requirements-ci.txt
       - name: Compile sources
-        run: python -m compileall -q src
+        run: python -m compileall -q src scripts/colab_r4 experiments/classical_mlx
       - name: Test CLI and JSONL merge contracts
         run: pytest -q tests/test_cli_contract.py tests/test_data_merge.py
+
+      - name: Verify checkpoint transport and Colab policy without model dependencies
+        run: python -m pytest -q tests/test_classical_mlx_checkpoint.py tests/test_colab_r4.py
 
       - name: Exercise the offline data pipeline
         run: |
