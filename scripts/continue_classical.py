@@ -26,6 +26,13 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pretrain_classical import data_identity, digest, native_precision, optimizer_update, write_json
 from classical_runtime_policy import POLICY, configure_runtime_policy
+from src.corpus.repetition import (  # noqa: E402
+    DEFAULT_REPETITION_NGRAM,
+    DEFAULT_REPETITION_WINDOW,
+    DEFAULT_REPETITION_WEIGHT,
+    repetition_loss,
+    validate_repetition_config,
+)
 
 
 def reused_cloud_checkpoint(resume, receipt, out, *, fingerprint, updates, attempts, tokens):
@@ -203,6 +210,15 @@ def prepare(args):
                   runtime_policy=runtime_policy,
                   torch_version=str(torch.__version__), device=device.type, precision=str(dtype),
                   data_identity=plan['data_identity'], tokenizer_sha256=meta['tokenizer_sha256'])
+    rep_weight, rep_ngram, rep_window = validate_repetition_config(
+        plan.get('repetition_weight', DEFAULT_REPETITION_WEIGHT),
+        plan.get('repetition_ngram', DEFAULT_REPETITION_NGRAM),
+        plan.get('repetition_window', DEFAULT_REPETITION_WINDOW),
+    )
+    if rep_weight > 0:
+        config['repetition_weight'] = rep_weight
+        config['repetition_ngram'] = rep_ngram
+        config['repetition_window'] = rep_window
     fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
     if args.full_stage:
         for gate in ('cpu_resume', 'gpu_resume', 'gpu_pilot'):
@@ -394,10 +410,21 @@ def train(args, *, store=None):
                 if cuda:
                     torch.cuda.synchronize()
                 step_start = time.monotonic()
+                rep_weight = float(config.get('repetition_weight', DEFAULT_REPETITION_WEIGHT))
+                rep_ngram = int(config.get('repetition_ngram', DEFAULT_REPETITION_NGRAM))
+                rep_window = int(config.get('repetition_window', DEFAULT_REPETITION_WINDOW))
+
                 def loss_fn(x, y):
+                    x_t = torch.from_numpy(x).to(device)
+                    y_t = torch.from_numpy(y).to(device)
                     with autocast():
-                        return F.cross_entropy(model(torch.from_numpy(x).to(device)).float().flatten(0, 1),
-                                               torch.from_numpy(y).to(device).flatten(), ignore_index=-100, reduction='sum')
+                        logits = model(x_t).float()
+                    loss = F.cross_entropy(logits.flatten(0, 1), y_t.flatten(),
+                                           ignore_index=-100, reduction='sum')
+                    if rep_weight > 0:
+                        loss = loss + rep_weight * repetition_loss(
+                            logits, x_t, y_t, ngram=rep_ngram, window=rep_window)
+                    return loss
                 loss, retries = optimizer_update(model, optimizer, scheduler, scaler, window, nvalid, loss_fn, cuda=cuda)
                 updates += 1; attempts += retries; tokens += nvalid
                 if cuda:

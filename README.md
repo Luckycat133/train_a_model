@@ -16,6 +16,14 @@
 
 新 `continue_classical.py` 在准备阶段启用 PyTorch 严格确定性；CUDA 首次配置必须早于初始化，固定 cuBLAS workspace，已初始化或标志漂移的进程会拒绝继续。策略与源码进入阶段指纹，旧阶段不得直接当作同指纹恢复。冻结 v2 路径保持原身份。CPU 精确恢复回归已通过；新源码的 GPU/Drive 精确恢复结果需单独实测，见 [阶段指南](docs/data/classical-corpus.md)。
 
+## 0.10.8 可选 plan 字段与重复 n-gram 辅助边界（2026-12-12）
+
+继续阶段续训入口 `scripts/continue_classical.py` 使用可选 `--plan <stage-plan.json>`，格式为 `classical-continuation-plan-v1`：`run_id`，父检查点的 `sha256`/`fingerprint` 与 `model` 配置、`tokenizer_sha256`，以及 `data_identity`、`admission_report_sha256`、`diagnosis`、`epochs`、`context`、`batch`、`accumulation`、`seed`、`learning_rate`、`warmup_updates`、`checkpoint_ratio`，可选 `max_validation_nll_increase`（默认 0.35）与 `repetition_weight`/`repetition_ngram`/`repetition_window`（默认 0.0/4/64，weight=0 时关闭且 config 不携带 repetition 字段，两次 prepare 指纹稳定、可精确恢复；非零设置写入 config 并绑定指纹，即新 stage 身份）。首次初始化仅载入父模型权重（warm start），优化器、调度器、scaler、采样器游标和 RNG 重新初始化；同阶段中断再恢复完整状态。`--resume` 与 Drive 自动发现互斥；`--revision` 可额外锁定源码 commit。完整参数见 `python scripts/continue_classical.py --help`，计划格式与门禁见 [阶段续训](docs/data/classical-corpus.md#阶段续训0104)。
+
+重复 n-gram 辅助 unlikelihood（`src/corpus/repetition.py`）：默认关闭；位置 t 时 x[t] 已可见、y[t] 为下一 token，N-gram 用当前最后 N-1 个输入 token 匹配历史已完成 N-gram 前缀，历史尾 token（j<=t）作负样本；ID 0..3 特殊 token 重置候选历史，真实 target 被排除，候经过去重，ignored target 不加 loss；aux 返回各位置 mean negative loss 总和（`-log1p(-p)`），与 SUM CE 及 optimizer 有效 token 归约一致，weight=0 时训练数值与原交叉熵完全一致；不是语义判断，也不是序列级采样 unlikelihood。
+
+边界（2026-12-12，仅记录计划与边界，不记录训练结果）：2026-12-12 Colab 明确 usage limit，GPU 尚未启动、质量未验；拟在 cleaned v2（316 已处置 / 50+26 重复处理后）数据上从第 7004 步权重建立新 stage，**不得**以旧 exact-resume 标识换数据；context 512 / batch 8 / accum 2 / lr 1e-5 是待 T4 实测计划，非已测显存；分页 EOS→LF 对照只限有原 pb 证据且连续、同 parent/source/work/split，保留行内 LF 与终 EOS，不跨排除 gap。主代理正运行重复/恢复/runtime 测试及 cleaned-v2 真实子样本 tiny CPU 训练（不是 126M GPU 成果），不编造训练结果或 pytest 通过数。
+
 ## 快速验证
 
 安装完整训练依赖后运行：
