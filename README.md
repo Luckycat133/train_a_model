@@ -8,6 +8,12 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 0.10.16 隔离 Kanripo 独立标题行（2026-12-13）
+
+使用 `--kind kanripo --paragraphs` 导入时可加 `--kanripo-quarantine-headings`，兼容 `--kanripo-page-aware`。只有整段来自原卷明确标出的 Org 题行时才会隔离。独立题行仍保留原文和出处，同文的正文段和标题后紧接正文的段落会留下。
+
+无星号卷名、表格和混合段需要另审。切换策略时建议用新库重新导入，同一文档 ID 的来源记录不可覆盖。默认导入和已有训练阶段保持不变。操作示例及审计方法见[独立标题行隔离](docs/data/classical-corpus.md#kanripo-独立标题行隔离01016)。
+
 ## 0.10.15 只对汉字重复候选施加惩罚（2026-12-13）
 
 续训计划可设 `repetition_scope=han_content`。在当前前缀含至少两个汉字时，程序按原始字符精确匹配上下文，保留标点，只把汉字列为负例。该选项要求正权重且 `3 <= repetition_ngram <= context`。默认范围仍为 `all`，默认权重为零。

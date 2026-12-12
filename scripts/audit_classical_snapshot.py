@@ -14,6 +14,7 @@ from opencc import OpenCC
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.corpus.sources import (rebuild_kanripo_prepared, is_kanripo_paragraph_child,
+                                kanripo_heading_index, check_kanripo_heading,
                                 kanripo_paragraph_preparation_version)
 
 def sha(path):
@@ -36,13 +37,14 @@ def audit(database, snapshot):
     conn = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)
     @lru_cache(maxsize=128)
     def parent_body(parent_id):
-        parent = conn.execute('SELECT original_text,metadata,source_id,work_id,flags,pipeline_version FROM documents WHERE doc_id=?',(parent_id,)).fetchone()
+        parent = conn.execute('SELECT original_text,metadata,source_id,work_id,flags,pipeline_version,record_id FROM documents WHERE doc_id=?',(parent_id,)).fetchone()
         if parent is None or json.loads(parent[4]) != ['provenance_only']:
             raise ValueError('missing provenance parent')
         body = rebuild_kanripo_prepared(parent[0],parent[5],json.loads(parent[1]))
         if hashlib.sha256(body.encode()).hexdigest()!=json.loads(parent[1])['prepared_sha256']:
             raise ValueError('parent prepared-body hash mismatch')
-        return body,parent[2],parent[3],parent[5]
+        layout = kanripo_heading_index(parent[0], body, parent[5], json.loads(parent[1]))
+        return body,parent[2],parent[3],parent[5],layout,parent[6]
     try:
         if not conn.execute('PRAGMA quick_check').fetchone()[0] == 'ok':
             raise ValueError("validation failed: conn.execute('PRAGMA quick_check').fetchone()[0] == 'ok'")
@@ -76,7 +78,7 @@ def audit(database, snapshot):
                         pid = metadata.get('parent_doc_id')
                         if not isinstance(pid, str):
                             raise ValueError('invalid parent document ID')
-                        body,source_id,work_id,pipeline = parent_body(pid)
+                        body,source_id,work_id,pipeline,layout,parent_record = parent_body(pid)
                         offsets = metadata.get('prepared_offsets')
                         if (not isinstance(offsets, list) or len(offsets) != 2 or
                                 any(type(x) is not int for x in offsets)):
@@ -86,6 +88,8 @@ def audit(database, snapshot):
                                 source_id != d['source_id'] or work_id != d['work_id'] or
                                 pipeline != d['pipeline_version']):
                             raise ValueError('paragraph provenance mismatch: '+did)
+                        # A sealed sample must always be admissible under the recorded policy.
+                        check_kanripo_heading(layout, parent_record, record_id, metadata, (), start, end)
                     if not d['source_id'] in registry:
                         raise ValueError("validation failed: d['source_id'] in registry")
                     if not hashlib.sha256(text.encode()).hexdigest() == d['clean_sha256']:

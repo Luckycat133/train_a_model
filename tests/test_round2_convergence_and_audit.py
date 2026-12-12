@@ -304,6 +304,6 @@ def test_adversarial_url_angle_brackets_alias_guards_formatters_and_python_optim
         mla(x, past_key_values=(torch.randn(1, 2, 2, 4),))
     # Keep the package and shared defaults in sync.
     from src.config._defaults import VERSION as _defaults_version
-    assert VERSION == "0.10.15"
-    assert _defaults_version == "0.10.15"
+    assert VERSION == "0.10.16"
+    assert _defaults_version == "0.10.16"
     assert VERSION == _defaults_version

@@ -15,6 +15,7 @@ import sqlite3
 
 from .snapshot import _OpenCC, _canonical_for_exact
 from .sources import (rebuild_kanripo_prepared, is_kanripo_paragraph_child,
+                      kanripo_heading_index, check_kanripo_heading,
                       kanripo_paragraph_preparation_version)
 
 
@@ -111,7 +112,8 @@ def _audit(conn):
         body = rebuild_kanripo_prepared(row['original_text'], row['pipeline_version'], metadata)
         if hashlib.sha256(body.encode()).hexdigest() != metadata.get('prepared_sha256'):
             raise ValueError('parent prepared-body hash mismatch: ' + parent_id)
-        return body, row['source_id'], row['work_id'], row['pipeline_version']
+        layout = kanripo_heading_index(row['original_text'], body, row['pipeline_version'], metadata)
+        return body, row['source_id'], row['work_id'], row['pipeline_version'], layout, row['record_id']
 
     rows = parents = paragraphs = 0
     # Keep normal source-file paragraph records adjacent so the bounded parent
@@ -148,7 +150,7 @@ def _audit(conn):
             pid = metadata.get('parent_doc_id')
             if not isinstance(pid, str):
                 raise ValueError('invalid parent document ID')
-            body, source_id, work_id, pipeline = parent_body(pid)
+            body, source_id, work_id, pipeline, layout, parent_record = parent_body(pid)
             offsets = metadata.get('prepared_offsets')
             if (not isinstance(offsets, list) or len(offsets) != 2 or
                     any(type(x) is not int for x in offsets)):
@@ -158,6 +160,7 @@ def _audit(conn):
                     source_id != row['source_id'] or work_id != row['work_id'] or
                     pipeline != row['pipeline_version']):
                 raise ValueError('paragraph provenance mismatch: ' + row['doc_id'])
+            check_kanripo_heading(layout, parent_record, row['record_id'], metadata, flags, start, end)
     return dict(passed=True, documents=rows, original_parents=parents,
         derived_paragraphs=paragraphs, sources=len(source_ids), sources_by_status=statuses,
         source_identity=source_identity, all_text_hashes_verified=True,

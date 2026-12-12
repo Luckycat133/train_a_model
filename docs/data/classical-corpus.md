@@ -1,4 +1,20 @@
-# 古典语料研究管线（0.10.15）
+# 古典语料研究管线（0.10.16）
+
+## Kanripo 独立标题行隔离（0.10.16）
+
+`--kanripo-quarantine-headings` 要求 `--kind kanripo --paragraphs`，可与 `--kanripo-page-aware` 同用。以下示例假定已在本地固定 `KR4h0001` 版本并使用独立的研究库。来源保持待审状态，命令不会启动训练。
+
+```bash
+python -m src.corpus --db ./research-headings.sqlite ingest \
+  --kind kanripo --root ./KR4h0001 --status review \
+  --paragraphs --kanripo-page-aware --kanripo-quarantine-headings
+```
+
+程序只识别行首一个或多个 `*` 后接空格或制表符的题行。允许末尾有一个 `¶`。含其他 `¶`、小于号或半角及全角竖线的行留待单独审核。按原文位置回放分段后，某段的所有可见字符都来自这类题行时，才写入 `kanripo_heading_only` 并隔离该段。数据库仍保留原卷、清洗文本、出处、`prepared_offsets` 与 `kanripo_heading_policy=kanripo-org-standalone-v1`。
+
+没有星号的卷名、表格和标题后紧接正文的混合段需要另行审阅。正文中重现的同字句不会因题名同文而被排除，规则也不依据段落长短。
+
+相同来源、记录和处理版本对应相同的文档 ID。更改隔离策略后元数据发生变化，复用已有记录会触发不可覆盖检查。建议另建库重新导入，复核后再决定训练准入。`audit` 根据父文核对题行位置、段落标识和隔离标记。`scripts/audit_classical_snapshot.py` 还会核对已收入快照的段落是否符合所记录的策略。默认摄入行为和已有快照保持不变。
 
 ## 汉字负例
 
