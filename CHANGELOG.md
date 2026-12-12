@@ -18,6 +18,12 @@
 - `scripts/continue_classical.py` plan 可选字段 `repetition_weight`/`repetition_ngram`/`repetition_window` 已绑定：weight=0 时 config 不携带 repetition 字段，两次 prepare 指纹相同且可精确恢复；非零设置写入 config 后指纹改变（新 stage），非法非零设置（如负 weight）被拒绝。`plan` 保留必填 `format=classical-continuation-plan-v1`、`run_id`、`parent`（`sha256`/`fingerprint`/`model`/`tokenizer_sha256`）、`data_identity`、`admission_report_sha256`、`diagnosis`、`epochs`、`context`、`batch`、`accumulation`、`seed`、`learning_rate`、`warmup_updates`、`checkpoint_ratio`，可选 `max_validation_nll_increase`（默认 0.35）。warm start 仅迁移父模型权重，优化器/调度器/scaler/数据游标/RNG 重新初始化；同阶段中断后恢复完整状态，旧 v2 指纹和历史检查点不改写；`--resume` 与 Drive 自动发现互斥，`--revision` 可额外锁定源码 commit。`source_revision` 与 `source_hashes` 绑定到 config，新源码 revision 会改变，不能声称新源码对旧 checkpoint 指纹不变。
 - 工程边界（2026-12-12，仅记录计划与边界，不记录训练结果）：2026-12-12 Colab 明确 usage limit，GPU 尚未启动、模型质量未验；拟在 cleaned v2（316 已处置 / 50+26 重复处理后）数据上从第 7004 步权重建立新 stage，**不得**以旧 exact-resume 标识换数据——数据身份变更须绑定新 stage 指纹与新准入。context 512 / batch 8 / accum 2 / lr 1e-5 是待 T4 实测计划，非已测显存，不得作为门禁证据。分页 EOS→LF 对照只限有原 pb 证据且连续、同 parent/source/work/split，保留行内 LF 与终 EOS，不跨排除 gap。主代理正运行重复/恢复/runtime 测试及 cleaned-v2 真实子样本 tiny CPU 训练（不是 126M GPU 成果），不编造训练结果或 pytest 通过数。
 
+## [0.10.7] - 2026-12-11
+
+- 新增显式 `--kanripo-page-aware`，仅允许 Kanripo 与 `--paragraphs` 同用；分页新增处理仅移除独立 `pb` 标记行及其自身换行，保留正文单 LF、真实空段、诗、公式和缺字标记，保留 parent 原文与 prepared 偏移。新 pipeline 为 `classical-clean-v2+kanripo-paragraph-page-aware-v2`；legacy 默认、旧 metadata 与 v1 prepared/hash 不变。
+- 按完整存储 pipeline/metadata 重建数据库与快照审计，未知前缀或冲突版本失败退出；派生记录缺父指针仍强制验父链，offset 拒绝 bool、负数和越界；新模式仅供未来独立数据/阶段，不重写当前 source `e29dcd0b`、stage2 冻结输入或旧恢复指纹，不自动批准或启动训练。
+- 只读诊断覆盖新 TRAIN 9550 与候选856，核477个 parent、实际阅读64条/16作品：印刷分页与部分切词/数值截断已有证据；5个固定真实生成的重复变化仅作信号，未证明分页是唯一原因。新模式的模型质量或生成改善 **NOT_RUN**。新增分页/审计回归最终72例；最终整仓离线门禁 **805 passed / 1既有CUDA-only skipped**，61.14秒、退出0。版本契约定向另1 passed、退出0；这些不是模型/GPU验收。
+
 ## [0.10.6] - 2026-12-11
 
 - 新阶段云端恢复仅在完整下载 SHA-256 已核验、服务端完成收据与状态/路径/大小一致时复用原检查点字节，原子硬链接为本地规范文件并写入 `latest.json`，避免重新上传同一步。本地恢复、新 warm start 和仅元数据收据仍保守保存；冲突文件拒绝覆盖。信号停止仍保留有效检查点与收据，新更新仍按最多 250 步或 300 秒同步保存。

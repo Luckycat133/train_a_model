@@ -11,10 +11,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 
 from .snapshot import _OpenCC, _canonical_for_exact
+from .sources import (rebuild_kanripo_prepared, is_kanripo_paragraph_child,
+                      kanripo_paragraph_preparation_version)
 
 
 SOURCES = ('source_id', 'url', 'revision', 'license_name', 'status', 'metadata', 'created_at')
@@ -107,12 +108,10 @@ def _audit(conn):
         metadata = _json(row['metadata'], dict, 'parent metadata')
         if row['clean_text'] is not None or 'parent_doc_id' in metadata:
             raise ValueError('invalid original provenance parent')
-        body = re.sub(r'^#.*(?:\n|$)', '', row['original_text'], flags=re.M)
-        body = re.sub(r'<pb:[^>]+>', '', body).replace('¶', '')
-        body = re.sub(r'^\*+\s*', '', body, flags=re.M)
+        body = rebuild_kanripo_prepared(row['original_text'], row['pipeline_version'], metadata)
         if hashlib.sha256(body.encode()).hexdigest() != metadata.get('prepared_sha256'):
             raise ValueError('parent prepared-body hash mismatch: ' + parent_id)
-        return body, row['source_id'], row['work_id']
+        return body, row['source_id'], row['work_id'], row['pipeline_version']
 
     rows = parents = paragraphs = 0
     # Keep normal source-file paragraph records adjacent so the bounded parent
@@ -141,19 +140,23 @@ def _audit(conn):
         if 'provenance_only' in flags:
             parents += 1
             parent_body(row['doc_id'])
-        if 'parent_doc_id' in metadata:
+        declared_child = is_kanripo_paragraph_child(row['record_id'], row['pipeline_version'], flags)
+        if declared_child:
+            kanripo_paragraph_preparation_version(row['pipeline_version'])
+        if declared_child or 'parent_doc_id' in metadata:
             paragraphs += 1
-            pid = metadata['parent_doc_id']
+            pid = metadata.get('parent_doc_id')
             if not isinstance(pid, str):
                 raise ValueError('invalid parent document ID')
-            body, source_id, work_id = parent_body(pid)
+            body, source_id, work_id, pipeline = parent_body(pid)
             offsets = metadata.get('prepared_offsets')
             if (not isinstance(offsets, list) or len(offsets) != 2 or
                     any(type(x) is not int for x in offsets)):
                 raise ValueError('invalid paragraph prepared offsets')
             start, end = offsets
             if (not 0 <= start < end <= len(body) or body[start:end] != row['original_text'] or
-                    source_id != row['source_id'] or work_id != row['work_id']):
+                    source_id != row['source_id'] or work_id != row['work_id'] or
+                    pipeline != row['pipeline_version']):
                 raise ValueError('paragraph provenance mismatch: ' + row['doc_id'])
     return dict(passed=True, documents=rows, original_parents=parents,
         derived_paragraphs=paragraphs, sources=len(source_ids), sources_by_status=statuses,
