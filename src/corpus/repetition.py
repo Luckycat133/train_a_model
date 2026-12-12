@@ -63,7 +63,10 @@ def repetition_loss(logits,input_ids,target_ids,*,ngram,window):
     indices=torch.tensor(pairs,device=logits.device,dtype=torch.long)
     b,t,c,counts=indices.unbind(1)
     if bool((c>=logits.shape[-1]).any()):raise ValueError('candidate outside vocabulary')
-    scores=logits.float()
-    logp=scores[b,t,c]-torch.logsumexp(scores,dim=-1)[b,t]
+    # Normalize only rows with actual candidates. Multiple possible tails
+    # at a position share one denominator and one gathered vocabulary row.
+    positions, inverse = torch.unique(b * logits.size(1) + t, return_inverse=True)
+    selected = logits.flatten(0, 1).index_select(0, positions).float()
+    logp = selected[inverse, c] - torch.logsumexp(selected, dim=-1)[inverse]
     terms=-torch.log1p(-logp.exp().clamp(max=1.0-1e-7))
     return (terms/counts).sum()

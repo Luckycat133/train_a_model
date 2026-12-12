@@ -12,6 +12,22 @@
 - `scripts/continue_classical.py` plan 可选字段 `repetition_weight`/`repetition_ngram`/`repetition_window` 已绑定：weight=0 时 config 不携带 repetition 字段，两次 prepare 指纹相同且可精确恢复；非零设置写入 config 后指纹改变（新 stage），非法非零设置被拒绝。`plan` 保留必填 `format=classical-continuation-plan-v1`、`run_id`、`parent`（`sha256`/`fingerprint`/`model`/`tokenizer_sha256`）、`data_identity`、`admission_report_sha256`、`diagnosis`、`epochs`、`context`、`batch`、`accumulation`、`seed`、`learning_rate`、`warmup_updates`、`checkpoint_ratio`，可选 `max_validation_nll_increase`（默认 0.35）。warm start 仅迁移父模型权重，优化器/调度器/scaler/数据游标/RNG 重新初始化；同阶段中断后恢复完整状态，旧 v2 指纹和历史检查点不改写；`--resume` 与 Drive 自动发现互斥，`--revision` 可额外锁定源码 commit。`source_revision` 与 `source_hashes` 绑定到 config，新源码 revision 会改变，不能声称新源码对旧 checkpoint 指纹不变。
 - 工程边界（2026-12-12）：2026-12-12 Colab 明确 usage limit，GPU 尚未启动、模型质量未验；拟在 cleaned v2（316 已处置 / 50+26 重复处理后）数据上从第 7004 步权重建立新 stage，**不得**以旧 exact-resume 标识换数据——数据身份变更须绑定新 stage 指纹与新准入。context 512 / batch 8 / accum 2 / lr 1e-5 是待 T4 实测计划，非已测显存，不得作为门禁证据。分页 EOS→LF 对照只限有原 pb 证据且连续、同 parent/source/work/split，保留行内 LF 与终 EOS，不跨排除 gap。主代理正运行重复/恢复/runtime 测试及 cleaned-v2 真实子样本 tiny CPU 训练（不是 126M GPU 成果），不编造训练结果或 pytest 通过数。
 
+## 0.10.9 文档隔离与重复损失稀疏计算（2026-12-12）
+
+本节只记录工程行为与计划边界，不记录训练结果；GPU 尚未启动（2026-12-12 Colab usage limit），模型质量未验。
+
+### 文档隔离 `isolate_documents`
+
+`scripts/continue_classical.py` plan 新增可选布尔字段 `isolate_documents`，默认 `false`：
+- 置 `true` 要求父模型 `mode` 为 `modern`，否则拒绝；EOS（id 3）作为下一文档的首输入，前一 token 仍预测 EOS，LF 与未知 token 保留在上下文中不截断；模型注意力在文档内掩码与因果掩码求交。
+- 训练与抽样验证走同一 `stage_logits` 策略；推理生成仍用原始采样，额外记录 `generated_tokens` 与 `ended_eos`。
+- 恢复时计划、源码、数据与运行时指纹须一致：切换 `isolate_documents` 后以 `--resume` 续训会被拒绝，需显式开启新阶段；config 绑定 `attention_policy=causal-eos-start-v1`。
+- 不改变冻结 v2 数据、词表或恢复指纹，不作为 GPU/质量门禁证据。
+
+### 重复损失稀疏计算
+
+`src/corpus/repetition.py` 的重复 n-gram 辅助 unlikelihood 采用稀疏归一化：仅对含实际候选的位置行做归一化，同位置多个可能尾部共享一个分母与一行词表；CPU 测试对照稠密计算检查损失和梯度。损失本身保持可选（`repetition_weight=0` 默认关闭，config 不携带 repetition 字段，两次 prepare 指纹相同且可精确恢复）。
+
 ## 检查点恢复与网络分块（0.10.6）
 
 `restore_latest` 仅在同运行、同指纹、服务端完整元数据核验及实际下载 SHA-256 核验通过后返回 `fresh_download_sha256_verified=true` 和实际 `downloaded_path`。阶段入口再核对收据完成标记、fingerprint、updates/attempts/tokens、路径、文件大小和 SHA，将原始下载文件硬链接为规范本地检查点后更新 `latest.json`，不重新序列化或上传同一步。既有目标必须为 SHA 一致的普通文件；软链或字节冲突直接失败。恢复目录位于输出目录内，要求本地文件系统支持硬链接，失败时停止，不虚构已保存点。

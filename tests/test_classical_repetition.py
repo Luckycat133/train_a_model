@@ -139,3 +139,18 @@ def test_repetition_on_binds_config_and_fingerprint(tmp_path):
     plan_path.write_text(json.dumps(plan2))
     with pytest.raises(ValueError, match='non-negative'):
         runner.prepare(_args(runner, packed, plan_path, tmp_path / 'out_bad'))
+
+
+def test_sparse_normalization_matches_dense_loss_and_gradients():
+    torch.manual_seed(71)
+    x = torch.tensor([[4,5,6,7,4,5,6,8,4,5,6], [4,5,6,7,3,4,5,6,7,8,9]])
+    y = torch.cat([x[:, 1:], torch.tensor([[9], [7]])], dim=1)
+    logits = torch.randn(2, 11, 15, requires_grad=True)
+    pairs = oracle(x, y, 4, 64)
+    assert any(k > 1 for _, _, _, k in pairs)
+    probs = logits.softmax(-1)
+    dense = sum(-torch.log1p(-probs[b, t, c]) / k for b, t, c, k in pairs)
+    sparse = repetition_loss(logits, x, y, ngram=4, window=64)
+    torch.testing.assert_close(sparse, dense)
+    torch.testing.assert_close(torch.autograd.grad(sparse, logits)[0],
+                               torch.autograd.grad(dense, logits)[0])

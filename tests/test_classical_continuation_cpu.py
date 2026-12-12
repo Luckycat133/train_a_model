@@ -401,3 +401,70 @@ def test_checkpoint_without_current_policy_is_not_exact_resume(tmp_path):
     legacy = tmp_path / 'old-runtime-policy.pt'; torch.save(state, legacy)
     with pytest.raises(ValueError, match='stage/data/source/runtime mismatch'):
         runner.train(args(fx, tmp_path / 'denied', '--resume', legacy, '--pilot-updates', '1'))
+
+
+@pytest.mark.parametrize("flash", [True, False])
+def test_document_attention_eos_isolates_but_lf_preserves_context(flash):
+    from src.model import SimpleTransformer
+    torch.manual_seed(17)
+    model = SimpleTransformer(vocab_size=24, d_model=32, nhead=4, num_layers=2,
+                              dim_feedforward=64, mode="modern", dropout=0.).eval()
+    for block in model.transformer_blocks:
+        block.attention.use_flash_attention = flash
+    ids = torch.tensor([[8, 9, 3, 10, 11, 6, 4, 3, 3, 5],
+                        [4, 5, 3, 10, 11, 6, 4, 3, 3, 5]])
+    logits = runner.stage_logits(model, ids, True)
+    torch.testing.assert_close(logits[0, 2:], logits[1, 2:], atol=0, rtol=0)
+    assert not torch.allclose(*runner.stage_logits(model, ids, False)[:, 4])
+    assert torch.isfinite(logits).all()
+    changed = ids.clone()
+    changed[:, 4] = 12
+    other = runner.stage_logits(model, changed, True)
+    torch.testing.assert_close(logits[:, :4], other[:, :4], atol=0, rtol=0)
+    assert not torch.allclose(logits[:, 6], other[:, 6])
+    # No gradient through prior document tokens. Use untied output.
+    model.untie_weights()
+    runner.stage_logits(model, ids[:1], True)[0, 6].sum().backward()
+    grad = model.embedding.weight.grad
+    assert grad[[8, 9]].abs().sum() == 0 and grad[11].abs().sum() > 0
+
+
+def test_isolated_resume_rejects_attention_switch(tmp_path):
+    import numpy as np
+    fx = fixture(tmp_path)
+    packed, _, path = fx
+    plan = json.loads(path.read_text())
+    with (packed / 'train.bin').open('r+b') as f:
+        ids = np.fromfile(f, dtype='<u2')
+        ids[2::5] = 3
+        f.seek(0)
+        ids.tofile(f)
+    manifest = json.loads((packed / 'manifest.json').read_text())
+    manifest['bin_hashes']['train'] = runner.digest(packed / 'train.bin')
+    (packed / 'manifest.json').write_text(json.dumps(manifest))
+    plan['data_identity'] = runner.data_identity(manifest)
+    report = packed / 'admission.json'
+    report.write_text(json.dumps(dict(passed=True, data_identity=plan['data_identity'])))
+    approval = json.loads((packed / 'training_approval.json').read_text())
+    approval['data_identity'] = plan['data_identity']
+    plan['admission_report_sha256'] = runner.digest(report)
+    approval['evidence']['corpus_audit']['sha256'] = runner.digest(report)
+    (packed / 'training_approval.json').write_text(json.dumps(approval))
+    def set_policy(value):
+        plan['isolate_documents'] = value
+        path.write_text(json.dumps(plan))
+    set_policy('false')
+    with pytest.raises(ValueError, match='boolean'):
+        runner.prepare(args(fx, tmp_path/'bad', '--pilot-updates', 1))
+    set_policy(True)
+    a, b = tmp_path/'full', tmp_path/'resumed'
+    runner.train(args(fx, a, '--pilot-updates', 8))
+    runner.train(args(fx, b, '--pilot-updates', 3))
+    mid = cpu.latest(b)
+    set_policy(False)
+    with pytest.raises(ValueError, match='mismatch'):
+        runner.train(args(fx, tmp_path/'wrong', '--pilot-updates', 5, '--resume', mid))
+    set_policy(True)
+    runner.train(args(fx, b, '--pilot-updates', 5, '--resume', mid))
+    assert cpu.equal(torch.load(cpu.latest(a), weights_only=True),
+                     torch.load(cpu.latest(b), weights_only=True))

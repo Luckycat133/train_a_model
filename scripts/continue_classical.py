@@ -122,6 +122,22 @@ def checked_evidence(packed, approval, gate, *, fingerprint=None, config=None):
     return item['sha256']
 
 
+def document_mask(ids):
+    """EOS is the first input for the next document, not its last target.
+
+    The preceding token still predicts EOS. Model attention intersects this
+    same-document mask with its causal mask. LF and unknowns stay in context.
+    """
+    segment = (ids == 3).cumsum(dim=1)
+    return segment[:, :, None] == segment[:, None, :]
+
+
+def stage_logits(model, ids, isolate):
+    if isolate:
+        return model(ids, attention_mask=document_mask(ids))
+    return model(ids)
+
+
 def prepare(args):
     runtime_policy = configure_runtime_policy(args.device)
     import numpy as np
@@ -170,6 +186,11 @@ def prepare(args):
     if digest(packed / 'tokenizer.json') != meta['tokenizer_sha256']:
         raise ValueError('tokenizer hash mismatch')
     parent = plan['parent']
+    isolate = plan.get('isolate_documents', False)
+    if type(isolate) is not bool:
+        raise ValueError('isolate_documents must be a boolean')
+    if isolate and parent['model'].get('mode') != 'modern':
+        raise ValueError('document isolation requires explicit modern attention')
     if plan['context'] > parent['model']['max_len']:
         raise ValueError('stage context exceeds parent model maximum length')
     if (meta['tokenizer_sha256'] != parent['tokenizer_sha256']
@@ -215,6 +236,8 @@ def prepare(args):
         plan.get('repetition_ngram', DEFAULT_REPETITION_NGRAM),
         plan.get('repetition_window', DEFAULT_REPETITION_WINDOW),
     )
+    if isolate:
+        config['attention_policy'] = 'causal-eos-start-v1'
     if rep_weight > 0:
         config['repetition_weight'] = rep_weight
         config['repetition_ngram'] = rep_ngram
@@ -236,6 +259,7 @@ def train(args, *, store=None):
     from drive_checkpointing import checkpoint_guard
     if store is not None and store.run_id != plan['run_id']:
         raise ValueError('Drive store run identity mismatch')
+    isolate = plan.get('isolate_documents', False)
     cuda = device.type == 'cuda'
     torch.set_num_threads(2)
     torch.manual_seed(plan['seed']); random.seed(plan['seed']); np.random.seed(plan['seed'])
@@ -348,7 +372,7 @@ def train(args, *, store=None):
                 starts = rng.integers(0, len(data['validation']) - plan['context'], size=plan['batch'])
                 x = torch.from_numpy(np.stack([data['validation'][i:i + plan['context']].astype(np.int64) for i in starts])).to(device)
                 y = torch.from_numpy(np.stack([data['validation'][i + 1:i + plan['context'] + 1].astype(np.int64) for i in starts])).to(device)
-                total += F.cross_entropy(model(x).float().flatten(0, 1), y.flatten(), reduction='sum').item()
+                total += F.cross_entropy(stage_logits(model, x, isolate).float().flatten(0, 1), y.flatten(), reduction='sum').item()
                 count += y.numel()
         if not math.isfinite(total):
             raise FloatingPointError('nonfinite validation loss')
@@ -367,7 +391,8 @@ def train(args, *, store=None):
                     if token == 3:
                         break
                     ids.append(token); new.append(inverse[token])
-                rows.append(dict(prompt=prompt, continuation=''.join(new)))
+                rows.append(dict(prompt=prompt, continuation=''.join(new),
+                                 generated_tokens=len(new), ended_eos=token == 3))
         return rows
     try:
         with checkpoint_guard(store, out) if store is not None else nullcontext():
@@ -418,7 +443,7 @@ def train(args, *, store=None):
                     x_t = torch.from_numpy(x).to(device)
                     y_t = torch.from_numpy(y).to(device)
                     with autocast():
-                        logits = model(x_t).float()
+                        logits = stage_logits(model, x_t, isolate).float()
                     loss = F.cross_entropy(logits.flatten(0, 1), y_t.flatten(),
                                            ignore_index=-100, reduction='sum')
                     if rep_weight > 0:

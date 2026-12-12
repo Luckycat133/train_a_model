@@ -24,6 +24,15 @@
 
 边界（2026-12-12，仅记录计划与边界，不记录训练结果）：2026-12-12 Colab 明确 usage limit，GPU 尚未启动、质量未验；拟在 cleaned v2（316 已处置 / 50+26 重复处理后）数据上从第 7004 步权重建立新 stage，**不得**以旧 exact-resume 标识换数据；context 512 / batch 8 / accum 2 / lr 1e-5 是待 T4 实测计划，非已测显存；分页 EOS→LF 对照只限有原 pb 证据且连续、同 parent/source/work/split，保留行内 LF 与终 EOS，不跨排除 gap。主代理正运行重复/恢复/runtime 测试及 cleaned-v2 真实子样本 tiny CPU 训练（不是 126M GPU 成果），不编造训练结果或 pytest 通过数。
 
+## 0.10.9 文档隔离与重复损失稀疏计算（2026-12-12）
+
+`scripts/continue_classical.py` plan 新增可选布尔字段 `isolate_documents`，默认 `false`，非布尔值拒绝：
+- 置 `true` 要求父模型 `mode` 为 `modern`：EOS（id 3）作为下一文档的首输入，前一 token 仍预测 EOS，LF 与未知 token 保留在上下文中不截断；注意力在同文档掩码与因果掩码间取交，config 写入 `attention_policy=causal-eos-start-v1` 并绑定指纹（新 stage 身份）。
+- 训练与抽样验证同策略；推理生成仍用原始采样，仅额外记录 `generated_tokens` / `ended_eos`；恢复时 `isolate_documents` 与计划/指纹须一致，切换后拒绝原指纹恢复。
+- `src/corpus/repetition.py` 重复 n-gram 辅助 loss 采用稀疏归一化：仅含实际候选的行做归一化，多尾共享分母与词表行，CPU 测试对照稠密计算检查损失和梯度；默认关闭，weight=0 时训练数值与原交叉熵完全一致。
+
+边界：2026-12-12 Colab usage limit，GPU 尚未启动、模型质量未验；不改变冻结 v2 数据、词表或指纹，不作为 GPU/质量门禁证据。
+
 ## 快速验证
 
 安装完整训练依赖后运行：

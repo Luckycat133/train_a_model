@@ -6,6 +6,12 @@
 
 - 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
 
+## [0.10.9] - 2026-12-12
+
+- `src/corpus/repetition.py` 优化 `repetition_loss` 的候选归一：按包含候选的唯一位置聚合 logit 行，同一位置的多个候选尾共享该位置词表行的 log-sum-exp 分母，负似然项（`-log1p(-p)`，FP32）仅在有候选位置上计算；`weight=0` 时训练数值与原交叉熵完全一致。
+- `scripts/continue_classical.py` 新增文档级因果隔离：`plan` 可选字段 `isolate_documents`（必须为布尔值；开启时要求父模型 `mode=modern`，否则拒绝），开启后按 EOS（token 3）将输入切为文档片段，训练与验证 logits 经 `stage_logits` 叠加同片段掩码，并把 `attention_policy=causal-eos-start-v1` 写入 stage config；EOS 仅作为下一文档首个输入，不作为上一文档的预测目标，LF 与未知 token 仍留在上下文；生成记录新增 `generated_tokens` 与 `ended_eos`。非零 `repetition_weight` 仍绑定 `repetition_ngram`/`repetition_window` 并改变 stage 指纹。
+- 工程边界：本条目仅记录上述代码改动，未进行 GPU 训练，GPU 数值与模型质量均未验证，不作为训练结果或质量门禁通过的证据。
+
 ## [0.10.8] - 2026-12-12
 
 - 重复 n-gram 辅助 unlikelihood 已实现（`src/corpus/repetition.py` + `tests/test_classical_repetition.py`）：默认 `repetition_weight=0.0` 关闭，开启时 `repetition_ngram`/`repetition_window` 与 weight 一并写入 stage config 并绑定到指纹（即新 stage 身份）。规则：位置 t 时 x[t] 已可见、y[t] 为下一 token；N-gram 用当前最后 N-1 个输入 token 去匹配历史已完成的 N-gram 前缀，其历史尾 token（j<=t）作负样本；ID 0..3 的特殊 token 重置候选历史；真实 target 被排除，不惩罚古文合法复现的金标；候经过去重；ignored target（-100）不加 loss；aux 返回各位置 mean negative loss 的总和（`-log1p(-p)`，FP32 数值稳定），与 SUM CE 及 optimizer 有效 token 归约一致，weight=0 时训练数值与原交叉熵完全一致。这是本地教师强制候选启发式，不是语义判断，也不是序列级采样 unlikelihood。
