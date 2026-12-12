@@ -8,6 +8,12 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 0.10.15 只对汉字重复候选施加惩罚（2026-12-13）
+
+续训计划可设 `repetition_scope=han_content`。在当前前缀含至少两个汉字时，程序按原始字符精确匹配上下文，保留标点，只把汉字列为负例。该选项要求正权重且 `3 <= repetition_ngram <= context`。默认范围仍为 `all`，默认权重为零。
+
+切换范围需开启独立阶段。旧阶段的恢复仍须沿用原计划、原源码和原数据。该选项对生成质量的影响待验证，详见[候选筛选与示例](docs/data/classical-corpus.md#汉字负例)。
+
 ## 0.10.14 异文候选顺序复测（2026-12-12）
 
 [古文独立评测](scripts/classical_eval/README.md)可用 `--verify-variant-order` 检查选项次序是否影响异文判断。程序交换每对候选字的位置并再次运行模型，分别报告平局、排名反转和逐字分数变化。旧结果仍可评分，未复测的结果不计为通过。
@@ -57,7 +63,9 @@ python -m scripts.audit_classical_windows --train-bin "$TRAIN_BIN" --sha256 "$TR
 
 ## 0.10.8 可选 plan 字段与重复 n-gram 辅助边界（2026-12-12）
 
-继续阶段续训入口 `scripts/continue_classical.py` 使用可选 `--plan <stage-plan.json>`，格式为 `classical-continuation-plan-v1`：`run_id`，父检查点的 `sha256`/`fingerprint` 与 `model` 配置、`tokenizer_sha256`，以及 `data_identity`、`admission_report_sha256`、`diagnosis`、`epochs`、`context`、`batch`、`accumulation`、`seed`、`learning_rate`、`warmup_updates`、`checkpoint_ratio`，可选 `max_validation_nll_increase`（默认 0.35）与 `repetition_weight`/`repetition_ngram`/`repetition_window`（默认 0.0/4/64，weight=0 时关闭且 config 不携带 repetition 字段，两次 prepare 指纹稳定、可精确恢复；非零设置写入 config 并绑定指纹，即新 stage 身份）。首次初始化仅载入父模型权重（warm start），优化器、调度器、scaler、采样器游标和 RNG 重新初始化；同阶段中断再恢复完整状态。`--resume` 与 Drive 自动发现互斥；`--revision` 可额外锁定源码 commit。完整参数见 `python scripts/continue_classical.py --help`，计划格式与门禁见 [阶段续训](docs/data/classical-corpus.md#阶段续训0104)。
+续训入口 `scripts/continue_classical.py` 必须提供 `--plan <stage-plan.json>`。计划采用 `classical-continuation-plan-v1`，写明 `run_id`、父检查点的 `sha256`、`fingerprint`、`model` 与 `tokenizer_sha256`，还须给出 `data_identity`、`admission_report_sha256`、`diagnosis`、`epochs`、`context`、`batch`、`accumulation`、`seed`、`learning_rate`、`warmup_updates`、`checkpoint_ratio`。可选的 `max_validation_nll_increase` 默认为 0.35。重复惩罚的权重、连续字符数和回看窗口分别由 `repetition_weight`、`repetition_ngram`、`repetition_window` 控制，默认值依次为 0.0、4、64。
+
+开启新阶段时仅迁移父模型权重，重置优化器、调度器、梯度缩放器、采样游标和随机状态。同阶段中断则恢复完整状态。`--resume` 与 Drive 自动发现互斥，`--revision` 可额外锁定源码提交。参数见 `python scripts/continue_classical.py --help`，计划与准入条件见[阶段续训](docs/data/classical-corpus.md#阶段续训0104)。
 
 重复 n-gram 辅助 unlikelihood（`src/corpus/repetition.py`）：默认关闭；位置 t 时 x[t] 已可见、y[t] 为下一 token，N-gram 用当前最后 N-1 个输入 token 匹配历史已完成 N-gram 前缀，历史尾 token（j<=t）作负样本；ID 0..3 特殊 token 重置候选历史，真实 target 被排除，候经过去重，ignored target 不加 loss；aux 返回各位置 mean negative loss 总和（`-log1p(-p)`），与 SUM CE 及 optimizer 有效 token 归约一致，weight=0 时训练数值与原交叉熵完全一致；不是语义判断，也不是序列级采样 unlikelihood。
 

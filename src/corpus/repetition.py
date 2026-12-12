@@ -11,13 +11,21 @@ an implementation of sequence-level sampled unlikelihood from the paper.
 """
 from __future__ import annotations
 import math
-import torch
+import re
 DEFAULT_REPETITION_WEIGHT=0.0
 DEFAULT_REPETITION_NGRAM=4
 DEFAULT_REPETITION_WINDOW=64
 EOS_TOKEN=3
 IGNORE_INDEX=-100
 SPECIAL_TOKENS=(0,1,2,3)
+
+# Same character inventory as scripts/classical_eval/panels.py. Do not strip
+# punctuation or normalize text before matching: we still need exact n-grams.
+_HAN = re.compile(
+    r"[〇\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    r"\U00020000-\U0002a6df\U0002a700-\U0002ee5f\U0002f800-\U0002fa1f"
+    r"\U00030000-\U0003347f]"
+)
 
 def repetition_defaults():
     return dict(repetition_weight=0.0,repetition_ngram=4,repetition_window=64)
@@ -31,13 +39,29 @@ def validate_repetition_config(weight,ngram,window):
     if type(window) is not int or window<1:raise ValueError('repetition_window must be a positive integer')
     return weight,ngram,window
 
-def repetition_candidates(input_ids,target_ids,*,ngram,window):
+def repetition_han_ids(vocab, *, scope, weight, ngram):
+    """Resolve the optional filter once, from the verified character vocabulary."""
+    if scope == 'all':
+        return None
+    if scope != 'han_content':
+        raise ValueError('repetition_scope must be all or han_content')
+    if not weight > 0 or ngram < 3:
+        raise ValueError('han_content requires positive repetition_weight and repetition_ngram >= 3')
+    ids = frozenset(i for char, i in vocab.items() if i > 3 and _HAN.fullmatch(char))
+    if not ids:
+        raise ValueError('han_content requires Han characters in the vocabulary')
+    return ids
+
+
+def repetition_candidates(input_ids,target_ids,*,ngram,window,han_ids=None):
     """Return (batch,position,unique negative,position candidate count) tuples.
 
     Window counts historical tail positions: t-window < j <= t. The history
     never includes a token after t; gold exclusion uses only the current label.
     No full-vocabulary mask is constructed to generate candidates. The stage
     runner supplies the CPU copies from its data window to avoid a CUDA readback.
+    Optional han_ids requires at least two Han tokens in the current prefix
+    and counts only distinct Han negatives in the per-position denominator.
     """
     validate_repetition_config(0,ngram,window)
     if input_ids.ndim!=2 or target_ids.shape!=input_ids.shape:raise ValueError('matching B,T token arrays required')
@@ -53,12 +77,18 @@ def repetition_candidates(input_ids,target_ids,*,ngram,window):
             if targets[t]<=3 or t-start+1<ngram-1:continue
             prefix=tuple(seq[t-ngram+2:t+1]) if ngram>1 else ()
             negatives=sorted(c for c,last in history.get(prefix,{}).items() if t-window<last<=t and c!=targets[t] and c>3)
+            if negatives and han_ids is not None:
+                if sum(c in han_ids for c in prefix) < 2:
+                    continue
+                negatives = [c for c in negatives if c in han_ids]
             pairs.extend((b,t,c,len(negatives)) for c in negatives)
     return pairs
 
-def repetition_loss(logits,input_ids,target_ids,*,ngram,window):
+def repetition_loss(logits,input_ids,target_ids,*,ngram,window,han_ids=None):
+    import torch
+
     if logits.ndim!=3 or logits.shape[:2]!=input_ids.shape:raise ValueError('logits B,T,V must match inputs')
-    pairs=repetition_candidates(input_ids,target_ids,ngram=ngram,window=window)
+    pairs=repetition_candidates(input_ids,target_ids,ngram=ngram,window=window,han_ids=han_ids)
     if not pairs:return logits.reshape(-1)[0].float()*0
     # Candidate rows are emitted in batch/position order. Group them before
     # transfer, without synchronizing a device-side unique or bounds check.

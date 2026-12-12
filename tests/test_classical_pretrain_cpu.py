@@ -17,10 +17,10 @@ def run(*args,success=True):
  else:assert r.returncode!=0,r.stdout
  return r
 
-def fixture(tmp):
+def fixture(tmp, *, pattern='天地玄黃宇宙洪荒日月盈昃辰宿列張'):
  corpus=tmp/'corpus';corpus.mkdir();files={}
  for split,n in [('train',177),('validation',51),('test',43)]:
-  p=corpus/(split+'.jsonl');p.write_text(json.dumps({'text':''.join('天地玄黃宇宙洪荒日月盈昃辰宿列張'[i%16] for i in range(n))},ensure_ascii=False)+'\n')
+  p=corpus/(split+'.jsonl');p.write_text(json.dumps({'text':''.join(pattern[i%len(pattern)] for i in range(n))},ensure_ascii=False)+'\n')
   files[split]={'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}
  (corpus/'manifest.json').write_text(json.dumps({'snapshot':'classical-training-snapshot-v1','files':files,'training_gate_ready':False}))
  run('pack','--corpus',corpus)

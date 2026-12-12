@@ -31,6 +31,7 @@ from src.corpus.repetition import (  # noqa: E402
     DEFAULT_REPETITION_NGRAM,
     DEFAULT_REPETITION_WINDOW,
     DEFAULT_REPETITION_WEIGHT,
+    repetition_han_ids,
     repetition_loss,
     validate_repetition_config,
 )
@@ -281,6 +282,12 @@ def prepare(args):
         plan.get('repetition_ngram', DEFAULT_REPETITION_NGRAM),
         plan.get('repetition_window', DEFAULT_REPETITION_WINDOW),
     )
+    scope = plan.get('repetition_scope', 'all')
+    han_ids = repetition_han_ids(vocab, scope=scope, weight=rep_weight, ngram=rep_ngram)
+    if han_ids is not None:
+        if rep_ngram > plan['context']:
+            raise ValueError('han_content requires repetition_ngram <= context')
+        config['repetition_scope'] = scope
     if isolate:
         config['attention_policy'] = 'causal-eos-start-v1'
     if rep_weight > 0:
@@ -308,6 +315,11 @@ def train(args, *, store=None):
     if expected_resume is not None and (store is None or not re.fullmatch('[a-f0-9]{64}', expected_resume)):
         raise ValueError('--expected-cloud-point requires a Drive store and a lowercase SHA-256 pin')
     isolate = plan.get('isolate_documents', False)
+    han_ids = repetition_han_ids(
+        vocab, scope=config.get('repetition_scope', 'all'),
+        weight=config.get('repetition_weight', DEFAULT_REPETITION_WEIGHT),
+        ngram=config.get('repetition_ngram', DEFAULT_REPETITION_NGRAM),
+    )
     cuda = device.type == 'cuda'
     torch.set_num_threads(2)
     torch.manual_seed(plan['seed']); random.seed(plan['seed']); np.random.seed(plan['seed'])
@@ -508,7 +520,7 @@ def train(args, *, store=None):
                                            ignore_index=-100, reduction='sum')
                     if rep_weight > 0:
                         penalty = rep_weight * repetition_loss(
-                            logits, x_cpu, y_cpu, ngram=rep_ngram, window=rep_window)
+                            logits, x_cpu, y_cpu, ngram=rep_ngram, window=rep_window, han_ids=han_ids)
                         if log_components:
                             loss_parts.append((loss.detach(), penalty.detach()))
                         loss = loss + penalty

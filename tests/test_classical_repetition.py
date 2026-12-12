@@ -66,8 +66,8 @@ cpu = _load_module('rep_cpu_fixture', ROOT / 'tests' / 'test_classical_pretrain_
 runner = _load_module('rep_continue_runner', ROOT / 'scripts' / 'continue_classical.py')
 
 
-def _continuation_fixture(tmp_path):
-    packed = cpu.fixture(tmp_path)
+def _continuation_fixture(tmp_path, **options):
+    packed = cpu.fixture(tmp_path, **options)
     parent_out = tmp_path / 'parent'
     cpu.run(*cpu.command(packed, parent_out, 1, '--checkpoint-ratio', '0'))
     parent = cpu.latest(parent_out)
@@ -198,3 +198,73 @@ def test_candidate_out_of_bounds():
     y = torch.tensor([[5, 6, 12, 4, 5, 6, 8]])
     with pytest.raises(ValueError, match="candidate outside vocabulary"):
         repetition_loss(torch.zeros(1, 7, 10), x, y, ngram=4, window=64)
+
+
+def test_han_loss_and_gradient_after_recounting_negatives():
+    x = torch.tensor([[4, 7, 5, 6, 4, 7, 5, 8, 4, 7, 5]])
+    y = torch.tensor([[-100] * 10 + [9]])
+    z = torch.zeros(1, 11, 10, requires_grad=True)
+    actual = repetition_loss(z, x, y, ngram=4, window=64, han_ids=frozenset((4, 5, 6, 9)))
+    # Only id 6 remains after removing punctuation id 8. Its weight is now one.
+    expected = -torch.log1p(-z[0, 10].softmax(dim=-1)[6])
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual, z)[0], torch.autograd.grad(expected, z)[0])
+    ignored = repetition_loss(z, x, y, ngram=4, window=64, han_ids=frozenset((4, 5, 9)))
+    assert ignored.item() == 0 and not torch.autograd.grad(ignored, z)[0].any()
+
+
+def test_han_scope_bound_to_stage_and_exact_resume(tmp_path, monkeypatch):
+    # Every complete 8-token window contains a Han negative and a punctuation
+    # alternative, so equality below also exercises nonzero auxiliary gradients.
+    packed, plan_path = _continuation_fixture(tmp_path, pattern='天地玄天地，天地')
+    plan = json.loads(plan_path.read_text())
+    plan['repetition_scope'] = 'han_content'
+    plan_path.write_text(json.dumps(plan))
+
+    def run_args(name, steps=1, resume=None):
+        args = _args(runner, packed, plan_path, tmp_path / name)
+        args.parent_checkpoint = cpu.latest(tmp_path / 'parent')
+        args.pilot_updates = steps
+        args.eval_batches, args.generation_tokens = 1, 2
+        args.resume = resume
+        return args
+
+    with pytest.raises(ValueError, match='han_content'):
+        runner.prepare(run_args('inert'))
+    plan.update(repetition_weight=.1, repetition_ngram=plan['context'] + 1)
+    plan_path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match='context'):
+        runner.prepare(run_args('oversized'))
+    plan.update(repetition_weight=.1, repetition_ngram=3)
+    plan_path.write_text(json.dumps(plan))
+    _, cfg, fp, vocab, *_ = runner.prepare(run_args('scoped'))
+    assert cfg['repetition_scope'] == 'han_content'
+    assert cfg['source_hashes']['src/corpus/repetition.py'] == runner.digest(ROOT / 'src/corpus/repetition.py')
+    ids = frozenset(vocab[c] for c in '天地玄')
+    observed = []
+
+    def probe(logits, x, y, **kwargs):
+        assert kwargs['han_ids'] == ids
+        raw = repetition_candidates(x, y, ngram=kwargs['ngram'], window=kwargs['window'])
+        filtered = repetition_candidates(x, y, **kwargs)
+        assert all(c in ids for _, _, c, _ in filtered)
+        loss = repetition_loss(logits, x, y, **kwargs)
+        observed.append((loss.item(), any(c == vocab['，'] for _, _, c, _ in raw)))
+        return loss
+
+    monkeypatch.setattr(runner, 'repetition_loss', probe)
+    runner.train(run_args('full', 3))
+    assert any(loss > 0 and dropped for loss, dropped in observed)
+    runner.train(run_args('part'))
+    first = cpu.latest(tmp_path / 'part')
+    observed.clear()
+    runner.train(run_args('split', 2, first))
+    assert any(loss > 0 and dropped for loss, dropped in observed)
+    assert cpu.equal(torch.load(cpu.latest(tmp_path / 'full'), weights_only=True),
+                     torch.load(cpu.latest(tmp_path / 'split'), weights_only=True))
+    del plan['repetition_scope']
+    plan_path.write_text(json.dumps(plan))
+    _, unfiltered, other, *_ = runner.prepare(run_args('other'))
+    assert 'repetition_scope' not in unfiltered and other != fp
+    with pytest.raises(ValueError, match='mismatch'):
+        runner.train(run_args('wrong', 2, first))
