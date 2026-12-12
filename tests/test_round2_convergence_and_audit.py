@@ -302,9 +302,8 @@ def test_adversarial_url_angle_brackets_alias_guards_formatters_and_python_optim
         attn(x, past_key_values=(torch.randn(1, 2, 4, 8),))
     with pytest.raises(ValueError, match="Invalid MLA cache"):
         mla(x, past_key_values=(torch.randn(1, 2, 2, 4),))
-    # 0.10.7：显式 Kanripo 分页感知摄入的当前版本；包入口 src.config 与独立入口 src.config._defaults
-    # 必须保持同一版本契约，不得分歧或被静默删除。
+    # Keep the package and shared defaults in sync.
     from src.config._defaults import VERSION as _defaults_version
-    assert VERSION == "0.10.7"
-    assert _defaults_version == "0.10.7"
+    assert VERSION == "0.10.10"
+    assert _defaults_version == "0.10.10"
     assert VERSION == _defaults_version

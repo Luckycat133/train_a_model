@@ -1,6 +1,12 @@
 # 灵猫墨韵：交付状态与路线图
 
-## 当前维护入口 — 2026-12-09
+## 当前维护入口 — 2026-12-12
+
+### 0.10.10 古文对照与检查点
+
+分页感知摄入、重复损失与文档隔离已经汇合。[Colab 续训控制](scripts/colab_r4/README.md)与[独立 MLX 试训](experiments/classical_mlx/README.md)分开保存，不互换权重。后续比较完整验证集、汉字预测、贪心复读及同量数据的二元基线。保留语料授权和分割审查，质量验收仍开放。
+
+### 历史维护入口 — 2026-12-09
 
 当前重构分支定位仍为 **Experimental — Preparing for Archive**。分支在 `2026-11-15` 审查后已完成两轮有界 CPU 工程收敛与职责解耦；下方 `2026-11-15` 矩阵及 `R0–R3` 条目作为历史审查快照保留，不再表示这些基础接口尚未实现。当前工程证据与分层边界统一见 [实验报告](EXPERIMENT_REPORT.md#current-engineering-evidence--2026-11-29)，执行门禁见 [VALIDATION](docs/development/VALIDATION.md)。
 

@@ -8,6 +8,12 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 0.10.10 古文训练和恢复
+
+- [Colab R4 续训控制](scripts/colab_r4/README.md)按受信清单核验上一阶段和 Drive 检查点，保留共享上下文与文档隔离两组试验。私有文件 ID 由部署者提供。
+- [独立 MLX 试训](experiments/classical_mlx/README.md)包含随机初始化、全参数更新、分片重组和汉字诊断。默认不启动训练。仅复核检查点文件时只需 Python 标准库。
+- [实验报告](EXPERIMENT_REPORT.md)区分历史实测和仓库版测试。0.10.8、0.10.9 下方的配额描述是当时的记录，后续 R4d 已在 T4 上启动。两项试验均未通过生成质量评估。
+
 ## 显式 Kanripo 分页感知摄入（0.10.7）
 
 `src.corpus ingest --kind kanripo --paragraphs --kanripo-page-aware` 为未来独立数据快照提供分页感知模式：移除独立 `pb` 标记整行及其行结束符，避免印刷分页留下假空段；保留正文单换行、真实空段、诗与公式结构，不自动把所有短行连成散文。默认 legacy 路径及旧身份保持不变，重建审计按已存储的 pipeline/metadata 区分版本，未知或冲突策略拒绝继续。
@@ -37,7 +43,7 @@
 - 训练与抽样验证同策略；推理生成仍用原始采样，仅额外记录 `generated_tokens` / `ended_eos`；恢复时 `isolate_documents` 与计划/指纹须一致，切换后拒绝原指纹恢复。
 - `src/corpus/repetition.py` 重复 n-gram 辅助 loss 采用稀疏归一化：仅含实际候选的行做归一化，多尾共享分母与词表行，CPU 测试对照稠密计算检查损失和梯度；默认关闭，weight=0 时训练数值与原交叉熵完全一致。
 
-边界：2026-12-12 Colab usage limit，GPU 尚未启动、模型质量未验；不改变冻结 v2 数据、词表或指纹，不作为 GPU/质量门禁证据。
+历史边界（0.10.9 提交时）：当时 Colab 达到用量上限，GPU 尚未启动、模型质量未验；不改变冻结 v2 数据、词表或指纹，不作为 GPU/质量门禁证据。
 
 ## 快速验证
 
