@@ -8,6 +8,10 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 0.10.17 训练集内部段落复现审计（2026-12-13）
+
+[审计脚本](scripts/audit_classical_reuse.py)在单份训练 JSONL 中查整段重出和只差一字的记录。它核对文件与正文摘要，输出统计和行号，保留原文供版本复查。[操作示例与匹配范围](docs/data/classical-corpus.md#训练集内部段落复现审计01017)列出了字数门槛和可选的繁简映射。
+
 ## 0.10.16 隔离 Kanripo 独立标题行（2026-12-13）
 
 使用 `--kind kanripo --paragraphs` 导入时可加 `--kanripo-quarantine-headings`，兼容 `--kanripo-page-aware`。只有整段来自原卷明确标出的 Org 题行时才会隔离。独立题行仍保留原文和出处，同文的正文段和标题后紧接正文的段落会留下。
