@@ -2,6 +2,10 @@
 
 Status: **Experimental — Preparing for Archive**  
 
+## Read-only section audit for line-initial ◎ — 2026-12-13 (0.10.20)
+
+[The section auditor](src/corpus/sections.py) records exact Unicode offsets and UTF-8 digests for editions that mark titles with line-initial `◎`. A reviewer can inspect a damaged entry separately from its neighbors. The audit preserves source text and grants no training approval. See the [contract and example](docs/data/classical-corpus.md#显式行首分篇核查01020) and [focused regressions](tests/test_corpus_sections.py).
+
 ## Local Han repetition candidates — 2026-12-13 (0.10.19)
 
 The opt-in `han_local` policy uses raw-token time bounds and compares Han suffixes across a limited set of separators. The minimum suffix length grows with distance. It excludes non-Han targets, all gold tokens, and duplicate candidate IDs. The historical raw and Han-filtered modes retain their matching rules. Earlier frozen runs still require their exact source revision.

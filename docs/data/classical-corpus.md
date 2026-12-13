@@ -1,4 +1,29 @@
-# 古典语料研究管线（0.10.19）
+# 古典语料研究管线（0.10.20）
+
+## 显式行首分篇核查（0.10.20）
+
+[audit_sections](../../src/corpus/sections.py) 适用于原书以行首 `◎` 标明篇题的底本。请用 `path.read_bytes().decode("utf-8")` 保留原始换行。传入整份原文和独立记录的 SHA-256 小写十六进制摘要。摘要能校验内容一致性，版本和出处还需查底本。
+
+返回的 `marked-sections-v1` 报告不含正文。坐标以解码后的 Unicode 码点为单位，从零开始，结束位置不含在内。
+
+- `text[start0:end0]` 含题行和正文，排除末尾空白。该切片的 UTF-8 摘要为 `sha256`。原字、异体、变体选择符、段内空格和换行均保留。
+- 文本起点的字节顺序标记（BOM）单列为前文，紧接的 `◎` 仍视作行首。其余行首可以是文本起点或原始 `\r`、`\n`、`\r\n` 后的位置。行内或缩进后的 `◎` 不切分。标题截止到 `title_end0`，正文从题行第一个换行符后的 `body_start0` 开始，后续空行仍在正文内。无正文时两者均为 `end0`。空题也会切开前文。无题前文含非空白字符时记为 `ordinal=0`，两个标题相关位置均为 `None`。
+- `prefix`、`invalid_title`、`no_body`、`unfinished` 提示无题前文、题名或正文缺少汉字、句末可能不完整。`embedded_marker` 和 `nested_marker` 提示原文中另有 `◎`，或篇内出现 `○`、`△`，应核对层级。题行带句末标点或分号时，`suspect_title` 提醒检查题名与正文间是否丢失换行。
+- `placeholder` 标出半角问号、方框、缺字符 `〓`、替换符和私用区字符。`component` 标出常见独立偏旁、部首或表意描述符，字书中的偏旁可能是原文。所有标记仅供复核，工具不猜字。即使标记为空，`training_approved` 仍为 `False`。已有清洗、快照和训练路径保持原样。
+
+```python
+import hashlib
+from src.corpus.sections import audit_sections
+
+raw = "◎甲傳\r\n昔人嘗言之。\r\n"
+digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+report = audit_sections(raw, digest)
+first = report["sections"][0]
+assert raw[first["start0"]:first["end0"]] == "◎甲傳\r\n昔人嘗言之。"
+assert report["training_approved"] is False
+```
+
+聚焦离线测试见 [test_corpus_sections.py](../../tests/test_corpus_sections.py)，可运行 `python -m pytest -q tests/test_corpus_sections.py`。
 
 ## 跨句读识别局部重复（0.10.19）
 
