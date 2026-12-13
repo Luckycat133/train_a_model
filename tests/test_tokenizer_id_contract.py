@@ -54,3 +54,27 @@ def test_dataset_rejects_non_integral_ids_from_encoder(tmp_path):
     corpus.write_text('{"text":"床前"}\n', encoding="utf-8")
     with pytest.raises(ValueError, match="integer token IDs"):
         LMDataset(corpus, context_length=2, stride=1, tokenizer=InvalidTokenizer())
+
+
+@pytest.mark.parametrize(
+    "bad_row",
+    ["null", "17", "true", '"content"', '["content"]', '["title"]', "[]"],
+    ids=["null", "integer", "boolean", "string", "array-with-content", "array-with-title", "empty-array"],
+)
+def test_dataset_skips_non_object_jsonl_rows(tmp_path, caplog, bad_row):
+    tok = ClassicalTokenizer()
+    tok.load(str(write_vocab(tmp_path, {"<unk>": 0, "床": 1, "前": 2, "光": 3})))
+    clean = tmp_path / "clean.jsonl"
+    mixed = tmp_path / "mixed.jsonl"
+    valid = ['{"text":"床前"}', '{"paragraphs":["光"]}']
+    clean.write_text("\n".join(valid) + "\n", encoding="utf-8")
+    mixed.write_text("\n".join([valid[0], bad_row, valid[1]]) + "\n", encoding="utf-8")
+
+    expected = LMDataset(clean, context_length=2, stride=1, tokenizer=tok)
+    actual = LMDataset(mixed, context_length=2, stride=1, tokenizer=tok)
+
+    assert actual.token_chunks == expected.token_chunks == ["床前", "光"]
+    assert len(actual) == len(expected) == 1
+    assert actual.samples[0]["input_ids"].tolist() == [1, 2]
+    assert actual.samples[0]["target_ids"].tolist() == [2, 3]
+    assert f"Skipping non-object JSON at line 2 in {mixed}" in caplog.messages

@@ -19,7 +19,7 @@ python -m src.run --quick --no_cuda
 
 `--quick` 使用仓库内公开样例，运行 1 个 epoch 的小模型并把输出写入已忽略的 `quick_runs/`。它只验证数据加载、模型构建、训练循环和保存路径，不代表实际生成质量。
 
-自定义数据使用 JSONL，每行包含 `text`、`content`、`body` 或 `paragraphs` 字段之一：
+自定义训练和验证数据使用 JSONL，每行为一个包含 `text`、`content`、`body` 或 `paragraphs` 的 JSON 对象。语法损坏或非对象行会记警告并跳过；如果剩余样本不足以组成训练批次或指定的验证集没有有效样本，仍会失败。
 
 ```bash
 python -m src.run --train your-data.jsonl --epochs 10 --save_dir quick_runs/custom

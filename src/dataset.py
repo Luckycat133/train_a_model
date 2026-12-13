@@ -155,6 +155,9 @@ class LMDataset(Dataset):
                 except json.JSONDecodeError:
                     logger.warning(f"Skipping malformed JSON at line {line_idx + 1}")
                     continue
+                if not isinstance(item, dict):
+                    logger.warning(f"Skipping non-object JSON at line {line_idx + 1} in {file_path}")
+                    continue
 
                 # Extract text from common field names
                 content: Optional[str] = None
