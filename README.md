@@ -8,6 +8,10 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 0.10.19 跨句读识别局部重复（2026-12-13）
+
+[续训计划](scripts/continue_classical.py)可以用 `repetition_scope=han_local` 试验局部汉字重复惩罚。匹配时跳过指定的句读和空白，回看范围按原始词元计数。相隔越远，需要匹配的前文越长。正确目标字始终排除。默认权重为零，已有训练阶段保持原配置。详见[规则、例子和恢复边界](docs/data/classical-corpus.md#跨句读识别局部重复01019)。
+
 ## 0.10.17 训练集内部段落复现审计（2026-12-13）
 
 [审计脚本](scripts/audit_classical_reuse.py)在单份训练 JSONL 中查整段重出和只差一字的记录。它核对文件与正文摘要，输出统计和行号，保留原文供版本复查。[操作示例与匹配范围](docs/data/classical-corpus.md#训练集内部段落复现审计01017)列出了字数门槛和可选的繁简映射。

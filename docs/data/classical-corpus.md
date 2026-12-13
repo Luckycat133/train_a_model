@@ -1,9 +1,26 @@
-# 古典语料研究管线（0.10.17）
+# 古典语料研究管线（0.10.19）
+
+## 跨句读识别局部重复（0.10.19）
+
+[候选生成器](../../src/corpus/repetition.py)为[续训脚本](../../scripts/continue_classical.py)的可选损失项提供负例。新计划中可设 `repetition_scope=han_local`。选择该范围需要正的 `repetition_weight`，并满足 `3 <= repetition_ngram <= context`。默认范围仍为 `all`，默认权重为零。原始字符、切窗、标签和解码方式均不变。
+
+例如，输入“有不善，”后换行，接着写“有不”，正确的下一字是“同”。当 `repetition_ngram=3`、`repetition_window=64` 时，两处“有不”相距三个汉字，前一次紧接的“善”可作负例。若正确字就是“善”，它会从候选中剔除。若目标是逗号，整个位置跳过。
+
+- 在位置 `t` 只读至 `x[t]`。保留原字形，跳过 `，。！？、；：,.;:!?` 和普通空格、全角空格、换行、回车、水平制表符。其他非汉字以及特殊词元 0 至 3 都清空历史，不能跨样本或篇末。原有的 `han_content` 仍按包含标点的原序列匹配。
+- 回看范围按原始位置 `t - repetition_window < j <= t` 计算。在投影后的汉字序列里，先前的字与待预测字距离为 `d`。二者需要至少 `max(repetition_ngram - 1, ceil(d / 2))` 个相同的连续前字。每次出现独立核对，较近的一次未满足条件时，较远的一次仍可能满足。同位置按字去重，剔除正确字后再取平均。
+- 只对目标为汉字的位置计算。候选也只能是汉字。适合做训练对照，仍可能影响正常引语和排比。候选覆盖率无法直接预测生成质量。计时须区分候选生成和完整训练。
+- 范围、源码及计划参与指纹。已有检查点使用原始源码、原始计划恢复。改变策略应另建阶段和云端目录，按原流程核对权重迁移、连续与断点恢复、两域损失和固定提示生成。
+
+离线检查可运行 `python -m pytest -q tests/test_classical_repetition_local.py tests/test_classical_repetition_scope.py`。带张量的损失、训练和恢复测试见 [test_classical_repetition.py](../../tests/test_classical_repetition.py)。
 
 ## 训练集内部段落复现审计（0.10.17）
 
 [audit_classical_reuse.py](../../scripts/audit_classical_reuse.py) 在单份训练 JSONL 中找出整段重出和仅差一字的段落。检查只读，离线运行，用标准输出返回统计和命中坐标。脚本在临时目录索引归一化文本，不加载模型。
 
+```bash
+python scripts/audit_classical_reuse.py \
+  --train ./sealed_corpus/train.jsonl \
+  --train-sha256 "$TRAIN_JSONL_SHA256"
 ```
 
 必须提供 `--train` 和 `--train-sha256`。摘要是文件原始字节的 64 位小写十六进制 SHA-256。每行是一个 JSON 对象，字段名不能重复。`split` 必须为 `train`，`doc_id` 是唯一非空字符串，`text` 必须含非空白字符，`clean_sha256` 对应正文 UTF-8 原字节。

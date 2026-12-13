@@ -2,6 +2,12 @@
 
 Status: **Experimental — Preparing for Archive**  
 
+## Local Han repetition candidates — 2026-12-13 (0.10.19)
+
+The opt-in `han_local` policy uses raw-token time bounds and compares Han suffixes across a limited set of separators. The minimum suffix length grows with distance. It excludes non-Han targets, all gold tokens, and duplicate candidate IDs. The historical raw and Han-filtered modes retain their matching rules. Earlier frozen runs still require their exact source revision.
+
+The lightweight tests cover raw window edges, delimiter and EOS handling, distinct alternatives, and a case where a nearer occurrence fails but an earlier one qualifies. Run `python -m pytest -q tests/test_classical_repetition_local.py tests/test_classical_repetition_scope.py` for candidate checks. The CPU integration fixture in `tests/test_classical_repetition.py` compares uninterrupted and split runs with nonzero auxiliary loss and checks that a changed scope invalidates the fingerprint. The policy remains disabled by default. GPU quality, real throughput and full-state cloud recovery require a separate controlled run.
+
 ## Page-aware corpus parsing — 2026-12-11 (0.10.7)
 
 Read-only diagnosis covered all 9550 stage1-new TRAIN records and 856 remaining candidate records, verified 477 original/prepared parents and actually read 64 stratified records across 16 works with adjacent context. All 9550 stage1 heads and 9547 tails abut removed `pb` markers; this establishes print-page lineage, not that every boundary is semantically broken. Explicit word/numeral cuts and attribution outside a child slice were observed, alongside valid poetry, formulas, commentary, headings and independent endings. The five fixed same-prompt/seed outputs show a repetition signal, not a causal demonstration that line breaks alone caused model regression.

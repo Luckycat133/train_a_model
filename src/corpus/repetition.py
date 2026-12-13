@@ -19,8 +19,8 @@ EOS_TOKEN=3
 IGNORE_INDEX=-100
 SPECIAL_TOKENS=(0,1,2,3)
 
-# Same character inventory as scripts/classical_eval/panels.py. Do not strip
-# punctuation or normalize text before matching: we still need exact n-grams.
+# Same character inventory as scripts/classical_eval/panels.py.
+# The all and han_content policies keep punctuation in their matching keys.
 _HAN = re.compile(
     r"[〇\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
     r"\U00020000-\U0002a6df\U0002a700-\U0002ee5f\U0002f800-\U0002fa1f"
@@ -44,7 +44,7 @@ def repetition_han_ids(vocab, *, scope, weight, ngram):
     if scope == 'all':
         return None
     if scope != 'han_content':
-        raise ValueError('repetition_scope must be all or han_content')
+        raise ValueError('repetition_scope must be all or han_content here; resolve han_local via repetition_options')
     if not weight > 0 or ngram < 3:
         raise ValueError('han_content requires positive repetition_weight and repetition_ngram >= 3')
     ids = frozenset(i for char, i in vocab.items() if i > 3 and _HAN.fullmatch(char))
@@ -53,7 +53,67 @@ def repetition_han_ids(vocab, *, scope, weight, ngram):
     return ids
 
 
-def repetition_candidates(input_ids,target_ids,*,ngram,window,han_ids=None):
+# Only presentation marks are transparent in the opt-in projected scope.
+# Quotation marks, numerals, markup, unknowns and all other non-Han reset it.
+_LOCAL_SEPARATORS = frozenset("，。！？、；：,.;:!? \n\r\t\u3000")
+
+
+def repetition_options(vocab, *, scope, weight, ngram):
+    """Resolve the candidate policy once per stage from the pinned vocabulary."""
+    if scope != "han_local":
+        return {"han_ids": repetition_han_ids(vocab, scope=scope, weight=weight, ngram=ngram)}
+    weight, ngram, _ = validate_repetition_config(weight, ngram, 1)
+    if not weight > 0 or ngram < 3:
+        raise ValueError("han_local requires positive repetition_weight and repetition_ngram >= 3")
+    han = repetition_han_ids(vocab, scope="han_content", weight=weight, ngram=ngram)
+    separators = frozenset(i for ch, i in vocab.items() if i > 3 and ch in _LOCAL_SEPARATORS)
+    return {"han_ids": han, "separator_ids": separators}
+
+
+def _local_candidates(xs, ys, *, ngram, window, han_ids, separator_ids):
+    """Project only for matching. The logit and window coordinates stay in raw tokens.
+
+    At raw position t the projected prefix h includes x[t] if it is Han.
+    A prior candidate h[i] needs ngram-1 matching predecessors, plus enough
+    to span at least half its Han distance. Test every in-window occurrence
+    because a closer occurrence may fail its own longer prefix comparison.
+    """
+    if (ngram < 3 or not han_ids or not han_ids.isdisjoint(separator_ids)
+            or any(k in han_ids or k in separator_ids for k in SPECIAL_TOKENS)):
+        raise ValueError("invalid han_local candidate filters")
+    width = ngram - 1
+    pairs = []
+    for b, (seq, targets) in enumerate(zip(xs, ys)):
+        h = []
+        history = {}
+        for t, x in enumerate(seq):
+            if x in han_ids:
+                if len(h) >= width:
+                    prefix = tuple(h[-width:])
+                    history.setdefault(prefix, []).append((t, len(h)))
+                h.append(x)
+            elif x not in separator_ids:
+                h.clear()
+                history.clear()
+                continue
+            gold = targets[t]
+            if gold not in han_ids or len(h) < ngram:
+                continue
+            candidates = set()
+            for j, i in reversed(history.get(tuple(h[-width:]), ())):
+                if j <= t - window:
+                    break
+                z = h[i]
+                if z == gold or z in candidates:
+                    continue
+                required = max(width, (len(h) - i + 1) // 2)
+                if required == width or (i >= required and h[i - required:i] == h[-required:]):
+                    candidates.add(z)
+            pairs.extend((b, t, z, len(candidates)) for z in sorted(candidates))
+    return pairs
+
+
+def repetition_candidates(input_ids, target_ids, *, ngram, window, han_ids=None, separator_ids=None):
     """Return (batch,position,unique negative,position candidate count) tuples.
 
     Window counts historical tail positions: t-window < j <= t. The history
@@ -62,10 +122,14 @@ def repetition_candidates(input_ids,target_ids,*,ngram,window,han_ids=None):
     runner supplies the CPU copies from its data window to avoid a CUDA readback.
     Optional han_ids requires at least two Han tokens in the current prefix
     and counts only distinct Han negatives in the per-position denominator.
+    A non-None separator_ids opts into the han_local projected policy instead.
     """
     validate_repetition_config(0,ngram,window)
     if input_ids.ndim!=2 or target_ids.shape!=input_ids.shape:raise ValueError('matching B,T token arrays required')
     xs=input_ids.detach().cpu().tolist();ys=target_ids.detach().cpu().tolist();pairs=[]
+    if separator_ids is not None:
+        return _local_candidates(xs, ys, ngram=ngram, window=window,
+                                 han_ids=han_ids, separator_ids=separator_ids)
     for b,(seq,targets) in enumerate(zip(xs,ys)):
         history={};start=0
         for t,token in enumerate(seq):
@@ -84,11 +148,12 @@ def repetition_candidates(input_ids,target_ids,*,ngram,window,han_ids=None):
             pairs.extend((b,t,c,len(negatives)) for c in negatives)
     return pairs
 
-def repetition_loss(logits,input_ids,target_ids,*,ngram,window,han_ids=None):
+def repetition_loss(logits, input_ids, target_ids, *, ngram, window, han_ids=None, separator_ids=None):
     import torch
 
     if logits.ndim!=3 or logits.shape[:2]!=input_ids.shape:raise ValueError('logits B,T,V must match inputs')
-    pairs=repetition_candidates(input_ids,target_ids,ngram=ngram,window=window,han_ids=han_ids)
+    pairs = repetition_candidates(input_ids, target_ids, ngram=ngram, window=window,
+                                  han_ids=han_ids, separator_ids=separator_ids)
     if not pairs:return logits.reshape(-1)[0].float()*0
     # Candidate rows are emitted in batch/position order. Group them before
     # transfer, without synchronizing a device-side unique or bounds check.

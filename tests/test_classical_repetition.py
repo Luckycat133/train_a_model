@@ -213,12 +213,16 @@ def test_han_loss_and_gradient_after_recounting_negatives():
     assert ignored.item() == 0 and not torch.autograd.grad(ignored, z)[0].any()
 
 
-def test_han_scope_bound_to_stage_and_exact_resume(tmp_path, monkeypatch):
-    # Every complete 8-token window contains a Han negative and a punctuation
-    # alternative, so equality below also exercises nonzero auxiliary gradients.
-    packed, plan_path = _continuation_fixture(tmp_path, pattern='天地玄天地，天地')
+@pytest.mark.parametrize('scope,pattern', [
+    ('han_content', '天地玄天地，天地'),
+    ('han_local', '天地玄，天地黃，'),
+])
+def test_han_scope_bound_to_stage_and_exact_resume(tmp_path, monkeypatch, scope, pattern):
+    # Both 8-token fixtures exercise nonzero auxiliary gradients. han_local
+    # must see a candidate across the comma and a Han gold label.
+    packed, plan_path = _continuation_fixture(tmp_path, pattern=pattern)
     plan = json.loads(plan_path.read_text())
-    plan['repetition_scope'] = 'han_content'
+    plan['repetition_scope'] = scope
     plan_path.write_text(json.dumps(plan))
 
     def run_args(name, steps=1, resume=None):
@@ -229,7 +233,7 @@ def test_han_scope_bound_to_stage_and_exact_resume(tmp_path, monkeypatch):
         args.resume = resume
         return args
 
-    with pytest.raises(ValueError, match='han_content'):
+    with pytest.raises(ValueError, match=scope):
         runner.prepare(run_args('inert'))
     plan.update(repetition_weight=.1, repetition_ngram=plan['context'] + 1)
     plan_path.write_text(json.dumps(plan))
@@ -238,9 +242,9 @@ def test_han_scope_bound_to_stage_and_exact_resume(tmp_path, monkeypatch):
     plan.update(repetition_weight=.1, repetition_ngram=3)
     plan_path.write_text(json.dumps(plan))
     _, cfg, fp, vocab, *_ = runner.prepare(run_args('scoped'))
-    assert cfg['repetition_scope'] == 'han_content'
+    assert cfg['repetition_scope'] == scope
     assert cfg['source_hashes']['src/corpus/repetition.py'] == runner.digest(ROOT / 'src/corpus/repetition.py')
-    ids = frozenset(vocab[c] for c in '天地玄')
+    ids = frozenset(vocab[c] for c in set(pattern) - {'，'})
     observed = []
 
     def probe(logits, x, y, **kwargs):
@@ -249,7 +253,13 @@ def test_han_scope_bound_to_stage_and_exact_resume(tmp_path, monkeypatch):
         filtered = repetition_candidates(x, y, **kwargs)
         assert all(c in ids for _, _, c, _ in filtered)
         loss = repetition_loss(logits, x, y, **kwargs)
-        observed.append((loss.item(), any(c == vocab['，'] for _, _, c, _ in raw)))
+        if scope == 'han_local':
+            assert vocab['，'] in kwargs['separator_ids']
+            marker = any(c == vocab['玄'] and y[b, t].item() == vocab['黃']
+                         for b, t, c, _ in filtered)
+        else:
+            marker = any(c == vocab['，'] for _, _, c, _ in raw)
+        observed.append((loss.item(), marker))
         return loss
 
     monkeypatch.setattr(runner, 'repetition_loss', probe)
