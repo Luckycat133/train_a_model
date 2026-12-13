@@ -395,7 +395,7 @@ def test_prepare_cpu_preserves_cuda_environment_and_fingerprints_policy(tmp_path
     assert fingerprint == __import__('hashlib').sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
 
-@pytest.mark.parametrize('field', ['determinism_policy', 'runtime_policy_sha256', 'test_source_hashes'])
+@pytest.mark.parametrize('field', ['determinism_policy', 'runtime_policy_sha256', 'sampler_sha256', 'test_source_hashes'])
 def test_cpu_resume_receipt_must_bind_policy_and_executed_test_sources(tmp_path, field):
     fx = fixture(tmp_path)
     approval = json.loads((fx[0] / 'training_approval.json').read_text())
@@ -533,6 +533,37 @@ def test_logged_cross_entropy_excludes_auxiliary_loss(tmp_path, monkeypatch):
     assert skipped and (row['updates'], row['attempts'], row['tokens']) == (25, 26, 1103)
     assert row['weighted_repetition_per_target'] == pytest.approx(.125)
     assert row['train_objective'] == pytest.approx(row['train_nll'] + .125)
+
+
+def test_variable_window_count_restores_inside_and_after_extra_epoch(tmp_path):
+    # 177 targets at width 6 need 30/31/30 rows, eight batches in each epoch.
+    fx = fixture(tmp_path)
+    plan = json.loads(fx[2].read_text())
+    plan.update(epochs=3, context=6, batch=4, accumulation=3, allow_extra_window=True,
+                epoch_window_shifts=[0, 5, 3])
+    fx[2].write_text(json.dumps(plan))
+    split, baseline = tmp_path / 'split', tmp_path / 'baseline'
+    runner.train(args(fx, split, '--pilot-updates', 4))
+    mid = cpu.latest(split)
+    state = torch.load(mid, weights_only=True)
+    assert state['epoch'] == 1 and state['config']['updates_per_epoch'] == 3
+    assert state['sampler_state']['allow_extra_window'] is True
+    assert len(state['sampler_state']['permutation']) == 31
+    assert state['sampler_state']['cursor'] == 12
+    wrong = tmp_path / 'changed.pt'
+    torch.save({**state, 'sampler_state': dict(state['sampler_state'], allow_extra_window=False)}, wrong)
+    with pytest.raises(ValueError, match='config does not match'):
+        runner.train(args(fx, tmp_path / 'wrong', '--pilot-updates', 1, '--resume', wrong))
+    runner.train(args(fx, split, '--pilot-updates', 2, '--resume', mid))
+    boundary = cpu.latest(split)
+    exhausted = torch.load(boundary, weights_only=True)
+    assert exhausted['tokens'] == 354 and exhausted['sampler_state']['cursor'] == 31
+    result = runner.train(args(fx, split, '--pilot-updates', 3, '--resume', boundary))
+    runner.train(args(fx, baseline, '--pilot-updates', 9))
+    assert result['stage_complete'] and result['windows_this_epoch'] == 30
+    assert result['updates'] == 9 and result['tokens'] == 531
+    assert cpu.equal(torch.load(cpu.latest(split), weights_only=True),
+                     torch.load(cpu.latest(baseline), weights_only=True))
 
 
 def test_shifted_epochs_match_continuous_state_and_reject_wrong_cursor(tmp_path):

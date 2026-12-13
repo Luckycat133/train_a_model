@@ -121,8 +121,10 @@ def cpu_resume_evidence_sources():
     """Source identities required alongside an actually executed CPU receipt."""
     return dict(script_sha256=digest(__file__), determinism_policy=POLICY,
         runtime_policy_sha256=digest(ROOT / 'scripts/classical_runtime_policy.py'),
+        sampler_sha256=digest(ROOT / 'src/corpus/sampling.py'),
         test_source_hashes={name: digest(ROOT / name) for name in
-            ('tests/test_classical_runtime_policy.py', 'tests/test_classical_continuation_cpu.py')})
+            ('tests/test_classical_runtime_policy.py', 'tests/test_classical_continuation_cpu.py',
+             'tests/test_classical_windows.py', 'tests/test_classical_window_capacity.py')})
 
 
 def checked_evidence(packed, approval, gate, *, fingerprint=None, config=None):
@@ -142,7 +144,7 @@ def checked_evidence(packed, approval, gate, *, fingerprint=None, config=None):
     if gate == 'cpu_resume':
         sources = cpu_resume_evidence_sources()
         if (any(report.get(k) != sources[k] for k in
-                ('script_sha256', 'determinism_policy', 'runtime_policy_sha256')) or
+                ('script_sha256', 'determinism_policy', 'runtime_policy_sha256', 'sampler_sha256')) or
                 not isinstance(report.get('test_source_hashes'), dict) or
                 any(report['test_source_hashes'].get(name) != value for name, value in sources['test_source_hashes'].items()) or
                 report.get('exit_code') != 0
@@ -407,6 +409,8 @@ def train(args, *, store=None):
     def record(value):
         if 'epoch_window_shifts' in plan:
             value['window_shift'] = sampler.window_shift
+            if sampler.allow_extra_window:
+                value['windows_this_epoch'] = sampler.n_windows
         value.update(updates=updates, attempts=attempts, tokens=tokens, epoch=epoch,
                      remaining_windows=sampler.remaining, fingerprint=fingerprint,
                      elapsed_seconds=time.monotonic() - started)

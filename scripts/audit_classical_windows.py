@@ -39,7 +39,8 @@ def spans(path, expected):
         raise ValueError("expected a nonempty stream ending in document EOS")
 
 
-def audit(path: Path, expected: str, context: int, shifts: list[int], history: list[int]):
+def audit(path: Path, expected: str, context: int, shifts: list[int], history: list[int],
+          *, batch: int | None = None, allow_extra_window: bool = False):
     """An eligible target has k preceding tokens within its own source document.
 
     Count these by (target_index - 1) mod context. Each complete period
@@ -58,7 +59,8 @@ def audit(path: Path, expected: str, context: int, shifts: list[int], history: l
             or len(set(history)) != len(history)):
         raise ValueError("expected distinct prefix lengths within context")
     count = size // 2
-    validate_window_shifts(count, context, len(shifts), shifts)
+    validate_window_shifts(count, context, len(shifts), shifts, batch=batch,
+                           allow_extra_window=allow_extra_window)
     adjustments = {k: [0] * (context + 1) for k in history}
     docs = end = 0
     for start, end in spans(path, expected):
@@ -99,7 +101,7 @@ def audit(path: Path, expected: str, context: int, shifts: list[int], history: l
                 seen, weights=bins, minlength=len(shifts) + 1
             ).astype(np.int64).tolist(),
         }
-    return {
+    report = {
         "format": "classical-window-coverage-v1",
         "sha256": expected,
         "total_targets": count - 1,
@@ -111,6 +113,11 @@ def audit(path: Path, expected: str, context: int, shifts: list[int], history: l
         "metrics": result,
         "quality_passed": False,
     }
+    if batch is not None:
+        report.update(batch=batch, allow_extra_window=allow_extra_window,
+                      windows_per_epoch=[(count - 2 + s) // context + 1 for s in shifts],
+                      batches_per_epoch=(report["windows"] - 1) // batch + 1)
+    return report
 
 
 def main():
@@ -120,9 +127,13 @@ def main():
     parser.add_argument("--context", required=True, type=int)
     parser.add_argument("--shifts", required=True, type=int, nargs="+")
     parser.add_argument("--history", required=True, type=int, nargs="+")
+    parser.add_argument("--batch", type=int, help="Show per-epoch rows and batch count")
+    parser.add_argument("--allow-extra-window", action="store_true",
+                        help="Allow one extra window within existing batches (requires --batch)")
     args = parser.parse_args()
     print(json.dumps(audit(args.train_bin, args.sha256, args.context,
-                           args.shifts, args.history), indent=2, sort_keys=True))
+                           args.shifts, args.history, batch=args.batch,
+                           allow_extra_window=args.allow_extra_window), indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":

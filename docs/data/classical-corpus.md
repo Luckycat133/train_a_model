@@ -1,4 +1,34 @@
-# 古典语料研究管线（0.10.20）
+# 古典语料研究管线（0.10.21）
+
+## 末批余量内的额外窗口（0.10.21）
+
+当各遍都从相同位置切窗时，靠近切口的字每遍都只能看到很短的前文。新阶段可以试用下列计划片段，让切口在不同遍移动。如果尾窗的空位不够，`allow_extra_window` 允许用末批剩下的行容纳一个额外窗口。
+
+```json
+{
+  "context": 8,
+  "batch": 3,
+  "epochs": 3,
+  "epoch_window_shifts": [0, 7, 4],
+  "allow_extra_window": true
+}
+```
+
+例如，28 个词元产生 27 个预测目标。原来需要 4 行，末行有 5 个空位。位移 7 时，5 行各有 1、8、8、8、2 个有效目标。三遍分别需要 4、5、4 行，每遍仍为两个微批。每个目标每遍出现一次，首尾不拼接。
+
+- 训练只从阶段计划 JSON 读取该选项。必须是布尔值，默认关闭。开启时必须显式列出每遍的整数位移。
+- 只有原本至少两行且末批未满时，位移上限才可放宽至 `context - 1`。其他情况仍以原尾窗空位为限，单行只能为零。
+- 额外行会改变洗牌结果和逐次更新的有效目标数。如果两端短窗恰好单独构成一个微批，采样器会将其中一行与另一批的完整行交换。总微批数和计划更新步数不变。开启后日志含 `windows_this_epoch`。
+- 更换采样器或计划需独立指纹和新的恢复证明。新版 `cpu_resume` 回执要记录 `sampler_sha256`，并在原有两份测试之外将 `tests/test_classical_windows.py`、`tests/test_classical_window_capacity.py` 纳入 `test_source_hashes`。部署时须包含四份测试，按 `runner.cpu_resume_evidence_sources()` 校验。旧回执不能沿用。
+
+以下命令在符合上述长度、记录末尾为 EOS 的示例流上离线核查。同篇前文覆盖只衡量可见位置，不能据此推断模型质量或耗时。
+
+```sh
+python -m scripts.audit_classical_windows --train-bin "$TRAIN_BIN" --sha256 "$TRAIN_SHA" \
+  --context 8 --shifts 0 7 4 --history 1 4 8 --batch 3 --allow-extra-window
+```
+
+对照 `windows_per_epoch` 与 `batches_per_epoch`。省略 `--batch` 时保留旧报告格式，此时不能传 `--allow-extra-window`。见[分窗回归](../../tests/test_classical_window_capacity.py)和[完整状态恢复回归](../../tests/test_classical_continuation_cpu.py)。
 
 ## 显式行首分篇核查（0.10.20）
 
@@ -161,7 +191,7 @@ Drive Store 的 `chunk_bytes` 默认 64 MiB，接受 256 KiB..64 MiB 且必须�
 
 配置 `runtime_policy` 保存实际生效策略及 GPU/后端/精度信息，`source_hashes` 包含 `scripts/classical_runtime_policy.py`。这些内容共同进入指纹，因此旧策略阶段不能直接作为同指纹恢复；不得修改检查点指纹来绕过。父模型权重迁移仍按显式新阶段计划处理，不改旧 runner 或历史检查点。
 
-新的 `cpu_resume` 报告除实际 `passed`、`exit_code=0` 和执行命令外，须包含 `runner.cpu_resume_evidence_sources()` 返回的 `script_sha256`、`determinism_policy`、`runtime_policy_sha256`、`test_source_hashes`。后者绑定 `tests/test_classical_runtime_policy.py` 与 `tests/test_classical_continuation_cpu.py`，部署时也须包含这两个文件。40 项策略、阶段恢复与版本契约 CPU 回归通过；新源码真实 CUDA/Drive 全状态逐 Tensor 相等仍须独立实测回执。
+此处记录 0.10.5 的旧回执要求，0.10.21 起还需要[采样器和分窗测试摘要](#末批余量内的额外窗口01021)。当时的 `cpu_resume` 报告除实际 `passed`、`exit_code=0` 和执行命令外，须包含 `runner.cpu_resume_evidence_sources()` 返回的 `script_sha256`、`determinism_policy`、`runtime_policy_sha256`、`test_source_hashes`。后者绑定 `tests/test_classical_runtime_policy.py` 与 `tests/test_classical_continuation_cpu.py`，部署时也须包含这两个文件。40 项策略、阶段恢复与版本契约 CPU 回归通过；新源码真实 CUDA/Drive 全状态逐 Tensor 相等仍须独立实测回执。
 
 仅设置 `cudnn.deterministic` 不覆盖全部 CUDA 算子；严格模式会选择确定性实现或报错。参考 [PyTorch 确定性算法](https://docs.pytorch.org/docs/stable/generated/torch.use_deterministic_algorithms.html) 和 [可复现性说明](https://docs.pytorch.org/docs/stable/notes/randomness.html)。该策略不保证跨 PyTorch 版本、GPU 或未验证后端的位级一致，也不把 CPU 通过外推成 GPU 通过。
 

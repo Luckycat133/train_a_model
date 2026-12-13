@@ -1,16 +1,18 @@
 """可精确恢复的整遍token窗口采样器（NumPy，CPU纯逻辑，不训练）。
 
 API:
-    TokenWindowSampler(n_tokens, context, batch, seed=1729, *, window_shift=0)
+    TokenWindowSampler(n_tokens, context, batch, seed=1729, *, window_shift=0, allow_extra_window=False)
     next_batch(data: np.ndarray) -> (x, y, valid_tokens)
 
 设计:
-- n_windows = ceil((n_tokens - 1) / context)。默认窗口 i 起点 start = i * context，
+- 默认 n_windows = ceil((n_tokens - 1) / context)。默认窗口 i 起点 start = i * context，
   x = data[start:start+context]（尾部补 0），
   y = data[start+1:start+context+1]（与 x 一次 shift，尾部补 -100）。
 - 每个预测目标位置 1..n_tokens-1 在整遍恰好消费一次，无放回。
 - 可选 window_shift 将尾窗空位的一部分移至首窗，所有内部切口等量左移。
-  首尾不相接，短窗仅在右侧补齐。窗口数、位置覆盖和洗牌顺序不变。
+  首尾不相接，短窗仅在右侧补齐。默认保持原窗口数与洗牌顺序。
+- 显式允许额外一行时，原有末批必须容得下这行。批数与目标总量不变，
+  每遍实际行数、打乱后的顺序和每次更新的有效目标数可能改变。
 - 耗尽后 next_batch 抛 StopIteration，不静默重复、不掉尾。
 - state_dict() / load_state_dict() 全为 plain Python 对象（np array 转 list），
   load 失败原子拒绝，不部分修改实例；恢复后继续得到完全一样的余下 batches。
@@ -21,7 +23,7 @@ API:
 from __future__ import annotations
 
 import random
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Tuple
 
 import numpy as np
 
@@ -33,9 +35,22 @@ def window_slack(n_tokens: int, context: int) -> int:
     return (1 - n_tokens) % context if n_tokens - 1 > context else 0
 
 
-def validate_window_shifts(n_tokens: int, context: int, epochs: int, shifts: list) -> None:
-    """Require an explicit per-epoch plan without extra rows, wrapping or overlap."""
+def _shift_limit(n_tokens: int, context: int, batch: int | None, allow_extra_window: bool) -> int:
     slack = window_slack(n_tokens, context)
+    if type(allow_extra_window) is not bool:
+        raise ValueError("allow_extra_window must be a boolean")
+    if (allow_extra_window or batch is not None) and (type(batch) is not int or batch < 1):
+        raise ValueError("a positive integer batch is required")
+    rows = (n_tokens - 2) // context + 1
+    if allow_extra_window and rows >= 2 and rows % batch:
+        return context - 1
+    return slack
+
+
+def validate_window_shifts(n_tokens: int, context: int, epochs: int, shifts: list, *,
+                           batch: int | None = None, allow_extra_window: bool = False) -> None:
+    """Require an explicit plan without more batches, wrapping or overlap."""
+    slack = _shift_limit(n_tokens, context, batch, allow_extra_window)
     if (type(epochs) is not int or epochs < 1 or not isinstance(shifts, list)
             or len(shifts) != epochs
             or any(type(x) is not int or not 0 <= x <= slack for x in shifts)):
@@ -44,7 +59,7 @@ def validate_window_shifts(n_tokens: int, context: int, epochs: int, shifts: lis
 
 class TokenWindowSampler:
     def __init__(self, n_tokens: int, context: int, batch: int, seed: int = 1729,
-                 *, window_shift: int = 0) -> None:
+                 *, window_shift: int = 0, allow_extra_window: bool = False) -> None:
         if not isinstance(n_tokens, int) or isinstance(n_tokens, bool) or n_tokens < 2:
             raise ValueError("n_tokens must be an int >= 2")
         if not isinstance(context, int) or isinstance(context, bool) or context < 1:
@@ -58,15 +73,28 @@ class TokenWindowSampler:
         self.context = int(context)
         self.batch = int(batch)
         self.seed = int(seed)
-        if type(window_shift) is not int or not 0 <= window_shift <= window_slack(n_tokens, context):
+        limit = _shift_limit(n_tokens, context, self.batch, allow_extra_window)
+        if type(window_shift) is not int or not 0 <= window_shift <= limit:
             raise ValueError("window_shift outside movable edge padding")
         self.window_shift = window_shift
-        self.n_windows = (self.n_tokens - 1 + self.context - 1) // self.context  # ceil((n-1)/context)
+        self.allow_extra_window = allow_extra_window
+        self.n_windows = (self.n_tokens - 2 + self.window_shift) // self.context + 1
+        self._reset_order()
 
-        self._rng = random.Random(self.seed)
-        self._permutation: List[int] = list(range(self.n_windows))
-        self._rng.shuffle(self._permutation)
+    def _reset_order(self) -> None:
         self._cursor = 0
+        self._rng = random.Random(self.seed)
+        order = list(range(self.n_windows))
+        self._rng.shuffle(order)
+        if self.window_shift > window_slack(self.n_tokens, self.context):
+            # With an extra row both short edges together can contain only two
+            # targets. Never let them constitute an entire batch on their own.
+            first = order.index(0) // self.batch * self.batch
+            stop = min(first + self.batch, self.n_windows)
+            if stop - first == 2 and self.n_windows - 1 in order[first:stop]:
+                other = stop % self.n_windows
+                order[first], order[other] = order[other], order[first]
+        self._permutation = order
 
     @classmethod
     def for_epoch(cls, n_tokens: int, plan: Dict[str, Any], epoch: int) -> TokenWindowSampler:
@@ -75,13 +103,17 @@ class TokenWindowSampler:
                 or type(plan.get("seed")) is not int or type(epoch) is not int
                 or not 0 <= epoch < plan["epochs"]):
             raise ValueError("invalid sampler epoch")
+        extra = plan.get("allow_extra_window", False)
+        if type(extra) is not bool or (extra and "epoch_window_shifts" not in plan):
+            raise ValueError("allow_extra_window requires a boolean and an explicit shift plan")
         shift = 0
         if "epoch_window_shifts" in plan:
             shifts = plan["epoch_window_shifts"]
-            validate_window_shifts(n_tokens, plan["context"], plan["epochs"], shifts)
+            validate_window_shifts(n_tokens, plan["context"], plan["epochs"], shifts,
+                                   batch=plan["batch"], allow_extra_window=extra)
             shift = shifts[epoch]
         return cls(n_tokens, plan["context"], plan["batch"], plan["seed"] + epoch,
-                   window_shift=shift)
+                   window_shift=shift, allow_extra_window=extra)
 
     @property
     def remaining(self) -> int:
@@ -91,6 +123,7 @@ class TokenWindowSampler:
         """全部为 plain Python 对象，可 weights_only 安全序列化。"""
         return {
             **({"window_shift": self.window_shift} if self.window_shift else {}),
+            **({"allow_extra_window": True} if self.allow_extra_window else {}),
             "n_tokens": self.n_tokens,
             "context": self.context,
             "batch": self.batch,
@@ -123,11 +156,12 @@ class TokenWindowSampler:
 
         if not all(_is_int(v) for v in (n_tokens, context, batch, seed, shift)):
             raise ValueError("config fields must be ints")
-        if (n_tokens != self.n_tokens or context != self.context
+        if (state.get("allow_extra_window", False) is not self.allow_extra_window
+                or n_tokens != self.n_tokens or context != self.context
                 or batch != self.batch or seed != self.seed or shift != self.window_shift):
             raise ValueError("state_dict config does not match sampler config")
 
-        n_windows = (n_tokens - 1 + context - 1) // context
+        n_windows = self.n_windows
         if not isinstance(permutation, list) or len(permutation) != n_windows:
             raise ValueError("permutation must be a list of length n_windows")
         if not all(_is_int(v) for v in permutation):
@@ -214,7 +248,4 @@ class TokenWindowSampler:
         """仅在耗尽后可调用；固定 seed 重建相同顺序。"""
         if self._cursor < self.n_windows:
             raise RuntimeError("next_epoch() may only be called after the sampler is exhausted")
-        self._cursor = 0
-        self._rng = random.Random(self.seed)
-        self._permutation = list(range(self.n_windows))
-        self._rng.shuffle(self._permutation)
+        self._reset_order()

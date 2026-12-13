@@ -2,6 +2,10 @@
 
 Status: **Experimental — Preparing for Archive**  
 
+## Extra window within the existing microbatch budget — 2026-12-13 (0.10.21)
+
+The optional [shift plan](docs/data/classical-corpus.md#末批余量内的额外窗口01021) can use a vacant row in the final microbatch. The target count and the number of updates per epoch stay fixed. Row order and the number of valid targets per update may change. The [resume checks](tests/test_classical_continuation_cpu.py) cover a change in row count across epochs and a resumed run across two interruptions. New CPU receipts bind the sampler digest and both window test files. CUDA recovery, throughput and model quality still require separate measurements.
+
 ## Read-only section audit for line-initial ◎ — 2026-12-13 (0.10.20)
 
 [The section auditor](src/corpus/sections.py) records exact Unicode offsets and UTF-8 digests for editions that mark titles with line-initial `◎`. A reviewer can inspect a damaged entry separately from its neighbors. The audit preserves source text and grants no training approval. See the [contract and example](docs/data/classical-corpus.md#显式行首分篇核查01020) and [focused regressions](tests/test_corpus_sections.py).
