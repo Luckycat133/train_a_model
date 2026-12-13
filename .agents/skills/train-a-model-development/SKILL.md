@@ -40,21 +40,8 @@ description: 审查、开发和验收 Luckycat133/train_a_model 古典中文训�
 
 不得用 broad exception + 静默 fallback、删断言、全局 skip、放宽容差或伪造 mock 返回值掩盖错误。测试替身只证明被测接口；训练验收必须使用真实模型与真实优化器。
 
-### 3. 保持数据和 Tokenizer 契约
-
-`tokenize` 返回字符串；训练只能消费明确的整数 `encode` 输出。校验词表 ID、特殊 token、未知字策略与 tokenizer 指纹，缺失/损坏资源应失败退出；`ord(c) % 30000` 不能作为真实训练的静默替代。
-
-清洗策略须声明繁简/异体字、扩展汉字、变体选择符、标点和诗行换行如何处理。保留原文及变换记录。先按作品/来源及近重复簇隔离数据，再做切块、packing 或增强；Tokenizer 训练只能使用训练分区。不能把重复片段的随机划分称为 held-out。
-
-### 4. 固定模型和训练契约
-
-- 当前默认 forward 返回 `[B,L,V]` logits；cache/aux 返回形式是显式开关，不得按 batch 维度解包。
-- SDPA 输入必须明确序列/头维，布尔允许掩码与 additive mask 分开处理。legacy 也必须通过因果性测试。
-- 验证未来不泄漏，也验证确实依赖过去；形状正确和 loss 下降都不足以证明注意力正确。
-- cache 必须使用正确绝对位置和非方形因果掩码；GQA 缓存不应误存扩头后的张量；MLA 必须单独定义压缩状态与解码等价性。
-- 预训练与 SFT 均只进行一次 next-token 位移。SFT 只监督允许的 assistant token；答案不能重复进入该样本的上下文。
-- 梯度累积按真实有效 token 和更新步计数；尾部不完整窗口、AMP 跳步与多卡归约都需要回归。
-- `torch.save` 不传 `weights_only`；加载安全策略、完整状态恢复和原子写入另行验收。推理权重加载不等于训练续跑。
+### 3–4. 数据、模型与训练
+触及语料、Tokenizer、切分、注意力、缓存、预训练、SFT、梯度或 checkpoint 时先读[训练契约](references/training-contracts.md)。隔离训练和验证，校验整数 token、因果性、单次位移与完整恢复。
 
 ### 5. 按门禁验收而不是按功能名勾选
 
