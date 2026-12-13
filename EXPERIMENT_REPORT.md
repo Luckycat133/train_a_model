@@ -2,6 +2,12 @@
 
 Status: **Experimental — Preparing for Archive**  
 
+## Local cross-record overlap audit — 2026-12-13 (0.10.22)
+
+A 24-character passage with four evenly spaced edits can share no five-character run with its counterpart. The optional [local matcher](src/corpus/local_matches.py) uses overlapping 192-code-point blocks and counts trigram occurrences. It verifies an exact run of 12 or a bounded local Levenshtein alignment within each record pair. A shared passage can be a quotation or a witness to a different reading. Reviewers need the surrounding text before making a decision.
+
+[Regressions](tests/test_corpus_local_matches.py) cover insertion and deletion in both directions, repeated trigrams, terminal edits, block boundaries, short records and a small exhaustive comparison. The [usage contract](docs/data/classical-corpus.md#记录间局部重出核查01022) specifies the budgets and offsets. This tool does not alter snapshots or grant training approval.
+
 ## Extra window within the existing microbatch budget — 2026-12-13 (0.10.21)
 
 The optional [shift plan](docs/data/classical-corpus.md#末批余量内的额外窗口01021) can use a vacant row in the final microbatch. The target count and the number of updates per epoch stay fixed. Row order and the number of valid targets per update may change. The [resume checks](tests/test_classical_continuation_cpu.py) cover a change in row count across epochs and a resumed run across two interruptions. New CPU receipts bind the sampler digest and both window test files. CUDA recovery, throughput and model quality still require separate measurements.

@@ -1,4 +1,39 @@
-# 古典语料研究管线（0.10.21）
+# 古典语料研究管线（0.10.22）
+
+## 记录间局部重出核查（0.10.22）
+
+两篇长文可能只重合一小段。若在 24 个字中均匀替换 4 个字，最长相同片段可能只有 4 字，要求连续 5 字相同就会漏检。[局部查重工具](../../src/corpus/local_matches.py)单独比较每对记录，保留现有快照和训练配置。
+
+`LocalMatchIndex(passages)` 接受稳定的字符串 ID 到文本的映射。每次给 `find(source)` 传一条待查文本。对两侧用相同的规则规范化，并保留与原文的坐标映射。工具在宽 192、步长 161 的重叠区块中按三字片段的出现次数筛查。每个不超过 32 字的区间都完整落在至少一个块内。
+
+| 规则 | 条件 |
+|---|---|
+| `exact12` | 连续 12 个码点相同 |
+| `local_edit` | 两侧片段的较长者记为 w，编辑距离记为 e。e 最多为 8，且满足 (w ≥ 24 且 5e ≤ w) 或 (w ≥ 32 且 4e ≤ w) |
+
+局部对齐可分别在长度 24、25、30、32 处检查 4、5、6、8 次编辑的预算。较短一侧可能只有 20 字。每对记录最多给出一个满足条件的 `LocalHit`，按索引插入顺序返回。`indexed_span` 和 `source_span` 是传入字符串中从零起的左闭右开区间。命中区间可能在词中间结束，也可能有更长的重合。工具不拼接相邻记录，不做篇内或语义去重。请对照上下文决定是否保留。以下用例只演示接口，第二组刻意改字。
+
+```python
+from src.corpus.local_matches import LocalMatchIndex
+
+# 调用方先对双端做同法规范化，并自行维护规范化坐标到原文的映射
+index = LocalMatchIndex({
+    "rec_a": "子曰學而時習之不亦說乎有朋自遠方來",
+    "rec_b": "子曰巧言令色鮮矣仁曾子曰吾日三省吾身為人謀而不忠乎",
+})
+
+# 1) 连续 12 码点完全一致 -> exact12
+hits_exact = index.find("前文略去子曰學而時習之不亦說乎有後文另起")
+assert len(hits_exact) == 1
+assert hits_exact[0].record_id == "rec_a"
+assert hits_exact[0].rule == "exact12"
+
+# 2) 无 12 字全同切片，但局部编辑在预算内 -> local_edit
+hits_edit = index.find("旁引子曰巧言令色鮮矣仁曾子云吾日三省吾身為人計而不忠乎後略")
+assert len(hits_edit) == 1
+assert hits_edit[0].record_id == "rec_b"
+assert hits_edit[0].rule == "local_edit"
+```
 
 ## 末批余量内的额外窗口（0.10.21）
 
