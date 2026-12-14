@@ -10,7 +10,7 @@ import argparse
 import json
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Any
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -18,7 +18,9 @@ import torch
 from src.model import SimpleTransformer
 from src.dataset import LMDataset
 from src.logger import get_logger
-from src.config.schema import ModelConfig, ExperimentConfig
+
+if TYPE_CHECKING:
+    from src.config.schema import ExperimentConfig
 
 try:
     from torch.utils.data import DataLoader
@@ -38,20 +40,23 @@ class EvaluationMetrics:
     
     def __init__(self):
         self.metrics: Dict[str, List[float]] = {}
+        self._metric_weights: Dict[str, List[int]] = {}
         self.start_time: Optional[float] = None
         self.end_time: Optional[float] = None
     
-    def add_metric(self, name: str, value: float):
-        if name not in self.metrics:
-            self.metrics[name] = []
-        self.metrics[name].append(value)
+    def add_metric(self, name: str, value: float, *, weight: int = 1):
+        self.metrics.setdefault(name, []).append(value)
+        self._metric_weights.setdefault(name, []).append(weight)
     
     def compute_summary(self) -> Dict[str, Any]:
         summary = {}
         for name, values in self.metrics.items():
             if values:
+                weights = self._metric_weights[name]
                 summary[name] = {
-                    "mean": sum(values) / len(values),
+                    # For loss, only the mean is token-weighted; min/max/count
+                    # still describe the scored batches, as in existing reports.
+                    "mean": sum(value * weight for value, weight in zip(values, weights)) / sum(weights),
                     "min": min(values),
                     "max": max(values),
                     "count": len(values),
@@ -80,7 +85,7 @@ class EvaluationMetrics:
 
 def load_model_for_eval(
     model_path: str,
-    config: Optional[ExperimentConfig] = None,
+    config: Optional["ExperimentConfig"] = None,
     device: Optional[torch.device] = None
 ) -> SimpleTransformer:
     """Load a model from checkpoint for evaluation.
@@ -97,10 +102,11 @@ def load_model_for_eval(
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     
     if config is None:
+        from src.config.schema import ModelConfig
         model_config = ModelConfig()
     else:
         model_config = config.model
-    
+
     model_kwargs = config.to_model_kwargs() if config else {}
     
     model = SimpleTransformer(**model_kwargs)
@@ -179,9 +185,7 @@ def evaluate_model(
     
     logger.info(f"Evaluating {len(test_loader)} batches...")
     
-    criterion = torch.nn.CrossEntropyLoss()
-    total_loss = 0.0
-    num_batches = 0
+    criterion = torch.nn.CrossEntropyLoss(reduction="sum")
     
     with torch.no_grad():
         for batch_idx, batch in enumerate(tqdm(test_loader, desc="Evaluating")):
@@ -197,15 +201,15 @@ def evaluate_model(
                     input_ids = input_ids.to(device)
                     target_ids = target_ids.to(device)
                 
+                num_tokens = (target_ids != criterion.ignore_index).sum().item()
+                if num_tokens == 0:
+                    continue
                 outputs = model(input_ids)
                 loss = criterion(
                     outputs.view(-1, outputs.size(-1)),
-                    target_ids.view(-1)
+                    target_ids.view(-1),
                 )
-                
-                metrics.add_metric("loss", loss.item())
-                total_loss += loss.item()
-                num_batches += 1
+                metrics.add_metric("loss", loss.item() / num_tokens, weight=num_tokens)
                 
             except Exception as e:
                 logger.warning(f"Error processing batch {batch_idx}: {e}")
@@ -213,8 +217,10 @@ def evaluate_model(
     
     metrics.end_time = time.time()
     
-    avg_loss = total_loss / max(num_batches, 1)
-    perplexity = torch.exp(torch.tensor(avg_loss)).item()
+    loss_summary = metrics.compute_summary().get("loss")
+    if loss_summary is None:
+        raise ValueError("Evaluation produced no valid target tokens")
+    perplexity = torch.exp(torch.tensor(loss_summary["mean"])).item()
     metrics.add_metric("perplexity", perplexity)
     
     return metrics
