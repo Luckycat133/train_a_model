@@ -8,6 +8,10 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 0.10.23 古文评测诊断与退役检查点离线拷贝（2026-12-15）
+
+[古文独立评测诊断](scripts/classical_eval/panels.py)在 `diagnose()` 中新增保留原始偏移的周期性重复（`find_periodic_repeats`）、密集书名号标题重出（`find_book_title_repeats`）和交替/插槽条款模板循环（`find_alternating_templates`），均作为增量复核提示，不构成质量结论；[离线回归](tests/test_classical_eval_panels.py) 29 项通过。[退役检查点拷贝](scripts/colab_r4/eval_copy.py) 改为纯标准库的独立离线拷贝，验证退役云端检查点身份，并加安静窗口/保存窗口守护与按步概括的目标计数；[合成回归](tests/test_colab_eval_copy.py) 72 项，古典评测与 Colab 离线套件 Python 3.12 下合计 154 项通过。冻结的训练源、数据与检查点未动；离线单元测试不替代 T4 实时恢复、双域验证或语义质量验收。
+
 ## 0.10.22 记录间局部重出核查（2026-12-13）
 
 两篇长文可能只重合一小段，分散的改字还会打断连续匹配。[局部匹配模块](src/corpus/local_matches.py)在两条独立记录中查找连续 12 字相同或编辑距离较小的片段。调用方先用相同规则规范化两侧并保留原文坐标映射。每对记录最多返回一个例子，供逐条复核。[操作实例与边界](docs/data/classical-corpus.md#记录间局部重出核查01022)

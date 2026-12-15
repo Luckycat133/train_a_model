@@ -30,9 +30,334 @@ SAMPLING = {
     "bos": False,
 }
 
+# Hard boundary between repetition runs: a blank line, any bracket/markup,
+# digit, editorial sign or other character outside Han/space/tab/punctuation,
+# or a lone CR.  A single newline is dropped inside a run and is not a
+# boundary, so clauses separated only by newlines stay in one run.
+_HAN_CHARS = HAN.pattern[1:-1]
+_HARD = re.compile(
+    r"(?:\r?\n)[ \t　，。；、,;]*(?:\r?\n)"
+    r"|[^" + _HAN_CHARS + r" \t　，。；、,;\r\n]+"
+    r"|\r(?!\n)"
+)
+_DROP_CHARS = set(" \t　，。；、,;\r\n")
+_DROP = re.compile(r"[ \t　，。；、,;\r\n]+")
+# Primitive unit of 2-12 Han characters repeated at least 3 times.  The
+# lookahead exposes every position, so all phase rotations of a cycle are seen.
+_REPEAT = re.compile(r"(?=(.{2,12}?)\1\1)")
+_TITLE = re.compile(r"《([^》]{1,60})》")
+# Title mentions separated by more than this many characters belong to
+# different short continuation windows.
+_TITLE_WINDOW_GAP = 80
+
 
 def han_only(text):
     return "".join(HAN.findall(text))
+
+
+def find_periodic_repeats(text):
+    """Find primitive Han units of 2-12 chars repeated >= 3x in raw text.
+
+    Runs are split at hard boundaries (blank lines, brackets/markup, digits,
+    <eos>, editorial marks...) so a repeat never crosses one.  Every hit
+    carries exact Unicode offsets into the original text.  Within a run all
+    phase rotations of a primitive cycle are considered and the
+    punctuation-aligned, maximally extended phase is reported.
+
+    Returns a list of hits:
+        unit   - the primitive Han unit (str)
+        count  - repetitions of the unit (int, >= 3)
+        start  - raw offset of the first Han char (int, inclusive)
+        end    - raw offset after the last Han char (int, exclusive)
+        han    - total Han characters in the run (int)
+        level  - "review" when han >= 12 else "short"
+        phases - all considered phase rotations (list of dicts)
+    """
+    if not isinstance(text, str):
+        raise TypeError("expected raw text")
+    hits = []
+    start = 0
+    for boundary in _HARD.finditer(text):
+        block_end = boundary.start()
+        if block_end - start >= 6:
+            hits.extend(_periodic_block(text, start, block_end))
+        start = boundary.end()
+    if len(text) - start >= 6:
+        hits.extend(_periodic_block(text, start, len(text)))
+    return hits
+
+
+def _periodic_block(raw, left, right):
+    s = raw[left:right]
+    t = _DROP.sub("", s)
+    if len(t) < 6:
+        return []
+    # Raw offsets of every kept (Han) character inside this block.
+    offsets = [n for n in range(left, right) if raw[n] not in _DROP_CHARS]
+    hits = []
+    for m in _REPEAT.finditer(t):
+        i = m.start()
+        unit = m[1]
+        width = len(unit)
+        if len(set(unit)) == 1:
+            continue
+        if i and t[i - 1] == unit[-1]:
+            continue
+        end = i + 3 * width
+        while end < len(t) and t.startswith(unit, end):
+            end += width
+        limit = end
+        while limit < len(t) and t[limit] == t[limit - width]:
+            limit += 1
+        phases = []
+        for j in range(i, i + width):
+            n = (limit - j) // width
+            if n < 3:
+                break
+            k = j + n * width
+            punct = sum(
+                1
+                for z in range(j + width, k, width)
+                if any(
+                    c in "，。；、,;"
+                    for c in raw[offsets[z - 1] + 1 : offsets[z]]
+                )
+            )
+            phases.append(
+                {
+                    "unit": t[j : j + width],
+                    "count": n,
+                    "start": offsets[j],
+                    "end": offsets[k - 1] + 1,
+                    "han": n * width,
+                    "punctuation": punct,
+                }
+            )
+        if not phases:
+            continue
+        best = max(phases, key=lambda p: (p["count"], p["punctuation"]))
+        hits.append(
+            {
+                "unit": best["unit"],
+                "count": best["count"],
+                "start": best["start"],
+                "end": best["end"],
+                "han": best["han"],
+                "level": "review" if best["han"] >= 12 else "short",
+                "phases": phases,
+            }
+        )
+    return hits
+
+
+def find_book_title_repeats(text):
+    """Dense repeated 《...》 book-title mentions in one continuation.
+
+    A hit is reported when the same title appears at least 3 times in the
+    text, or when a short continuation window holds at least 4 title
+    mentions with at least one title repeated inside it.  Each hit carries
+    exact Unicode offsets and the titles/counts involved.
+
+    Returns a list of hits:
+        title    - the repeated title driving the hit (str), or None when
+                   the hit is a dense window without a single dominant title
+        count    - mentions counted for the hit
+        start    - raw offset of the first relevant 《 (int, inclusive)
+        end      - raw offset after the last relevant 》 (int, exclusive)
+        titles   - {title: count} for every title inside the reported span
+        mentions - every title mention inside the span, each
+                   {"title", "start", "end"}
+    """
+    if not isinstance(text, str):
+        raise TypeError("expected raw text")
+    mentions = [
+        {"title": m.group(1), "start": m.start(), "end": m.end()}
+        for m in _TITLE.finditer(text)
+    ]
+    if not mentions:
+        return []
+
+    hits = []
+    used_spans = set()
+    totals = Counter(m["title"] for m in mentions)
+
+    def emit(title, count, span_start, span_end, span_mentions, span_titles):
+        span = (span_start, span_end)
+        if span in used_spans:
+            return
+        used_spans.add(span)
+        hits.append(
+            {
+                "title": title,
+                "count": count,
+                "start": span_start,
+                "end": span_end,
+                "titles": dict(span_titles),
+                "mentions": [
+                    {"title": x["title"], "start": x["start"], "end": x["end"]}
+                    for x in span_mentions
+                ],
+            }
+        )
+
+    # Same title repeated at least 3 times anywhere in the continuation.
+    for title, count in totals.items():
+        if count < 3:
+            continue
+        pos = [m for m in mentions if m["title"] == title]
+        emit(title, count, pos[0]["start"], pos[-1]["end"], pos, {title: count})
+
+    # Dense short window: >= 4 mentions with a repeated title inside it.
+    cluster = [mentions[0]]
+    for prev, cur in zip(mentions, mentions[1:]):
+        if cur["start"] - prev["end"] <= _TITLE_WINDOW_GAP:
+            cluster.append(cur)
+        else:
+            _emit_title_window(cluster, totals, emit)
+            cluster = [cur]
+    _emit_title_window(cluster, totals, emit)
+    return hits
+
+
+def _emit_title_window(cluster, totals, emit):
+    if len(cluster) < 4:
+        return
+    window_counts = Counter(m["title"] for m in cluster)
+    if max(window_counts.values()) < 2:
+        return  # no repeated title inside the window
+    title, count = window_counts.most_common(1)[0]
+    pos = [m for m in cluster if m["title"] == title]
+    emit(title, count, pos[0]["start"], pos[-1]["end"], pos, dict(window_counts))
+
+
+def _clauses_with_offsets(text):
+    """Split raw text into Han clauses like diagnose(), tracking raw offsets."""
+    clauses = []
+    cursor = 0
+    for chunk in BREAKS.split(text):
+        s = han_only(chunk)
+        if not s:
+            continue
+        i = text.find(chunk, cursor)
+        if i < 0:
+            i = cursor
+        clauses.append({"text": s, "start": i, "end": i + len(chunk)})
+        cursor = i + len(chunk)
+    return clauses
+
+
+def _alternating_runs(clauses):
+    """2-clause ABAB / ABABA runs of 2.5+ rounds (>= 5 clauses)."""
+    runs = []
+    n = len(clauses)
+    i = 0
+    while i <= n - 5:
+        a = clauses[i]["text"]
+        b = clauses[i + 1]["text"]
+        if not a or not b or a == b:
+            i += 1
+            continue
+        j = i + 2
+        while j + 1 < n and clauses[j]["text"] == a and clauses[j + 1]["text"] == b:
+            j += 2
+        if j < n and clauses[j]["text"] == a:  # trailing A completes an ABABA ending
+            j += 1
+        if j - i >= 5:
+            runs.append((list(range(i, j)), [c["text"] for c in clauses[i:j]]))
+            i = j
+            continue
+        i += 1
+    return runs
+
+
+def _slotted_suffix_frames(clauses, covered):
+    """>= 4 short clauses within 6 sharing a 2-3 Han suffix with slot variation.
+
+    `covered` holds clause indices already explained by an alternating run;
+    those groups are not reported again.
+    """
+    frames = []
+    n = len(clauses)
+    seen = set()
+    for start in range(n):
+        short_idx = [
+            i
+            for i in range(start, min(start + 6, n))
+            if len(clauses[i]["text"]) <= 12
+        ]
+        if len(short_idx) < 4:
+            continue
+        chosen = None
+        for width in (3, 2):
+            groups = defaultdict(list)
+            for i in short_idx:
+                groups[clauses[i]["text"][-width:]].append(i)
+            for suf, idxs in groups.items():
+                if len(idxs) >= 4 and len({clauses[i]["text"] for i in idxs}) >= 2:
+                    chosen = (suf, width, idxs)
+                    break
+            if chosen:
+                break
+        if not chosen:
+            continue
+        key = frozenset(chosen[2])
+        if key in seen or covered.issuperset(key):
+            continue
+        seen.add(key)
+        suf, width, idxs = chosen
+        frames.append(
+            {
+                "kind": "slotted_suffix",
+                "suffix": suf,
+                "width": width,
+                "indices": idxs,
+                "clauses": [clauses[i]["text"] for i in idxs],
+                "start": clauses[idxs[0]]["start"],
+                "end": clauses[idxs[-1]]["end"],
+            }
+        )
+    return frames
+
+
+def find_alternating_templates(text):
+    """Alternating / slotted clause-template loops across clauses.
+
+    Detects (1) 2-clause ABAB/ABABA alternation of 2.5+ rounds and
+    (2) >= 4 short clauses within 6 sharing a repeated 2-3 Han suffix/frame
+    with slot variation.  Normal 2-clause parallelism, ordinary prose and
+    pure prefix frames (already covered by _frames) are not flagged.
+
+    Returns a list of hits:
+        kind      - "alternating" or "slotted_suffix"
+        indices   - clause indices involved
+        clauses   - Han text of each involved clause
+        start     - raw offset of the first involved clause (inclusive)
+        end       - raw offset after the last involved clause (exclusive)
+        unit      - [clause A, clause B] for alternating hits
+        rounds    - repetition rounds (float) for alternating hits
+        suffix    - shared Han suffix for slotted_suffix hits
+        width     - suffix length (2 or 3) for slotted_suffix hits
+    """
+    if not isinstance(text, str):
+        raise TypeError("expected raw text")
+    clauses = _clauses_with_offsets(text)
+    hits = []
+    covered = set()
+    for indices, texts in _alternating_runs(clauses):
+        covered.update(indices)
+        hits.append(
+            {
+                "kind": "alternating",
+                "unit": [texts[0], texts[1]],
+                "rounds": len(texts) / 2,
+                "indices": indices,
+                "clauses": texts,
+                "start": clauses[indices[0]]["start"],
+                "end": clauses[indices[-1]]["end"],
+            }
+        )
+    hits.extend(_slotted_suffix_frames(clauses, covered))
+    return hits
 
 
 def repeated_ngrams(text, n):
@@ -88,6 +413,9 @@ def diagnose(text):
         for m in TANDEM.finditer(han)
     ]
     grams = {str(k): repeated_ngrams(text, k) for k in (4, 8)}
+    periodic = find_periodic_repeats(text)
+    titles = find_book_title_repeats(text)
+    alternating = find_alternating_templates(text)
     flags = [
         k
         for k, v in (
@@ -97,6 +425,9 @@ def diagnose(text):
             ("frames", frames),
             ("tandem", tandem),
             ("rep8", grams["8"]["rate"] >= 0.20),
+            ("periodic_review", any(h["level"] == "review" for h in periodic)),
+            ("book_title_dense", bool(titles)),
+            ("alternating_template", bool(alternating)),
         )
         if v
     ]
@@ -115,6 +446,9 @@ def diagnose(text):
         "adjacent": adjacent,
         "frames": frames,
         "tandem": tandem,
+        "periodic_repeats": periodic,
+        "book_title_repeats": titles,
+        "alternating_templates": alternating,
         "flags": flags,
         "review_required": bool(flags),
     }

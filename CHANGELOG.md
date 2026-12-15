@@ -6,6 +6,12 @@
 
 - 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
 
+## [0.10.23] - 2026-12-15
+
+- 新增纯 Python 重复探测：`find_periodic_repeats`（偏移保留周期重复）、`find_book_title_repeats`（密集书名重复）与 `find_alternating_templates`（交错/分槽条款模板循环），以 `periodic_review`、`book_title_dense`、`alternating_template` 标记加项集成进 `diagnose()`，既有逻辑保持不变（29 个测试通过）。
+- 新增纯标准库的隔离检查点复制与已退役云检查点获取帮助函数（`StreamSchedule`、`EvalCopyPolicy`、`compute_target_count`、`verify_cloud_point_identity`、`copy_for_inference`、`fetch_retired_checkpoint`、`check_quiet_window`、`select_checkpoint_source`、`wait_for_save_window`），不硬编码步骤或云盘 ID（72 个离线测试通过）。
+- 冻结的活跃 R4d 训练源、快照与训练流保持不变；离线测试不替代真实 GPU 恢复或质量验收。
+
 ## [0.10.22] - 2026-12-13
 
 - 新增独立可选的跨记录局部查重模块 `src/corpus/local_matches.py`，支持在单条记录内匹配连续 12 个码点完全一致，或最长侧至少 24 且编辑比例至多 20%、或至少 32 且至多 25%（最多 8 次编辑）的局部片段并返回复核证据。既有冻结快照、数据、训练器与分词器均保持不变。

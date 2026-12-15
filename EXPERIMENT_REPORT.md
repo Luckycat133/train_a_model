@@ -2,6 +2,12 @@
 
 Status: **Experimental — Preparing for Archive**  
 
+## Classical evaluation review cues and retired-checkpoint copy — 2026-12-15 (0.10.23)
+
+The classical evaluation [diagnostics](scripts/classical_eval/panels.py) add offset-preserving periodic repeats (`find_periodic_repeats`), dense book-title repeats (`find_book_title_repeats`), and alternating/slotted clause-template loops (`find_alternating_templates`) to `diagnose()` as additive review cues; flags are review cues, never quality verdicts. [29 regressions](tests/test_classical_eval_panels.py) pass.
+
+The deferred eval [checkpoint copy](scripts/colab_r4/eval_copy.py) is now a generalized pure-standard-library isolated copy of any verified retired cloud checkpoint, with retired-download identity verification, quiet-window/save-window guards, and step-generalized target counting (`compute_target_count`). [72 synthetic regressions](tests/test_colab_eval_copy.py) pass — 154 across the classical eval/colab offline suite on Python 3.12. Frozen training source, data and checkpoints are untouched; offline unit tests do not substitute for live T4 recovery, dual-domain validation, or semantic quality acceptance.
+
 ## Local cross-record overlap audit — 2026-12-13 (0.10.22)
 
 A 24-character passage with four evenly spaced edits can share no five-character run with its counterpart. The optional [local matcher](src/corpus/local_matches.py) uses overlapping 192-code-point blocks and counts trigram occurrences. It verifies an exact run of 12 or a bounded local Levenshtein alignment within each record pair. A shared passage can be a quotation or a witness to a different reading. Reviewers need the surrounding text before making a decision.
