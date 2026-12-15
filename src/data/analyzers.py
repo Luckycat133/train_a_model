@@ -672,19 +672,20 @@ class VocabularyAnalyzer:
             format: 文件格式（json/txt）。
         """
         input_path = Path(input_path)
+        token_to_id, id_to_token, freq = self.token_to_id, self.id_to_token, self.freq
 
         if format == "json":
             with open(input_path, "r", encoding="utf-8") as f:
                 vocab_data = json.load(f)
 
-            self.token_to_id = vocab_data["token_to_id"]
-            self.id_to_token = {int(k): v for k, v in vocab_data["id_to_token"].items()}
-            if "frequency" in vocab_data:
-                self.freq = Counter(vocab_data["frequency"])
+            token_to_id = vocab_data["token_to_id"]
+            id_to_token = {int(k): v for k, v in vocab_data["id_to_token"].items()}
+            freq = Counter(vocab_data.get("frequency", {}))
 
         elif format == "txt":
-            self.token_to_id = self.special_tokens.copy()
-            self.id_to_token = {v: k for k, v in self.special_tokens.items()}
+            token_to_id = self.special_tokens.copy()
+            id_to_token = {v: k for k, v in self.special_tokens.items()}
+            freq = Counter()
 
             with open(input_path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -692,12 +693,15 @@ class VocabularyAnalyzer:
                     if len(parts) >= 2:
                         token_id = int(parts[0])
                         token = parts[1]
-                        self.token_to_id[token] = token_id
-                        self.id_to_token[token_id] = token
+                        token_to_id[token] = token_id
+                        id_to_token[token_id] = token
                         if len(parts) >= 3:
-                            self.freq[token] = int(parts[2])
+                            freq[token] = int(parts[2])
 
-        logger.info(f"词汇表已加载: {len(self.token_to_id)} 个词条")
+        # 读完并完成原有转换、计数后再一起替换，失败时不污染现有词表。
+        size = len(token_to_id)
+        self.token_to_id, self.id_to_token, self.freq = token_to_id, id_to_token, freq
+        logger.info(f"词汇表已加载: {size} 个词条")
 
     def print_summary(self):
         """打印词汇表摘要。"""
