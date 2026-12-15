@@ -5,6 +5,7 @@ import math
 import json
 import random
 import shutil
+from pathlib import Path
 
 import numpy as np
 import signal
@@ -366,3 +367,95 @@ def test_interrupted_resume_preserves_previous_completed_final(tmp_path):
     resumed.fit()
     assert resumed.stats.current_step == 9
     assert {str(p.relative_to(directory)): p.read_bytes() for p in directory.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("fault", ["optimizer", "manifest", "publish"])
+def test_accelerate_final_rewrite_keeps_old_state_and_allows_retry(tmp_path, monkeypatch, fault):
+    if not ACCELERATE_AVAILABLE:
+        pytest.skip("install accelerate to exercise real checkpoint boundaries")
+
+    import accelerate.checkpointing as checkpointing
+
+    first = stochastic_trainer(tmp_path, 1)
+    first.fit()
+    manager = first.checkpoint_manager
+    final = manager.save_dir / "final"
+    contract = first._resume_contract()
+    previous = {p.name: p.read_bytes() for p in final.iterdir()}
+
+    resumed = stochastic_trainer(tmp_path, 2, resume_from=final)
+    save = checkpointing.save
+    write_text = Path.write_text
+    rename = Path.rename
+
+    def fail_optimizer(state, path, **kwargs):
+        if path.name == "optimizer.bin" and not path.parent.name.startswith("epoch_"):
+            path.write_bytes(b"partial")
+            raise OSError("interrupted optimizer")
+        return save(state, path, **kwargs)
+
+    def fail_manifest(path, *args, **kwargs):
+        if path.name == ".trainer-manifest.tmp" and not path.parent.name.startswith("epoch_"):
+            raise OSError("interrupted manifest")
+        return write_text(path, *args, **kwargs)
+
+    def fail_publish(path, target):
+        if target.name.startswith("final"):
+            raise OSError("interrupted publish")
+        return rename(path, target)
+
+    with monkeypatch.context() as patch:
+        if fault == "optimizer":
+            patch.setattr(checkpointing, "save", fail_optimizer)
+        elif fault == "manifest":
+            patch.setattr(Path, "write_text", fail_manifest)
+        else:
+            patch.setattr(Path, "rename", fail_publish)
+        with pytest.raises(OSError, match=f"interrupted {fault}"):
+            resumed.fit()
+
+    assert {p.name: p.read_bytes() for p in final.iterdir()} == previous
+    assert manager.validate_accelerate(final, contract)["current_step"] == 7
+    epoch = manager.save_dir / "epoch_1_step_14"
+    assert Path(manager.find_latest_accelerate(contract)) == epoch
+    assert set(manager.save_dir.iterdir()) == {manager.save_dir / "epoch_0_step_7", epoch, final}
+
+    retry = manager.save_accelerate(resumed.accelerator, "final", contract, resumed.stats)
+    assert retry.parent == manager.save_dir and retry != final
+    assert manager.validate_accelerate(retry, contract)["current_step"] == 14
+    assert {p.name: p.read_bytes() for p in final.iterdir()} == previous
+    assert Path(manager.find_latest_accelerate(contract)) == epoch
+    reopened = stochastic_trainer(tmp_path / "reopen", 2, resume_from=retry)
+    reopened.fit()
+    assert not reopened.updates
+    assert_same_state(reopened.model.state_dict(), resumed.model.state_dict())
+    assert_same_state(reopened.optimizer.state_dict(), resumed.optimizer.state_dict())
+    assert_same_state(reopened.scheduler.state_dict(), resumed.scheduler.state_dict())
+
+
+def test_accelerate_failed_initial_final_does_not_block_retry(tmp_path, monkeypatch):
+    if not ACCELERATE_AVAILABLE:
+        pytest.skip("install accelerate to exercise real checkpoint boundaries")
+
+    trainer = stochastic_trainer(tmp_path, 1)
+    manager = trainer.checkpoint_manager
+    save = trainer.accelerator.save_state
+
+    def lose_optimizer(path):
+        actual = save(path)
+        if not Path(path).name.startswith("epoch_"):
+            (Path(path) / "optimizer.bin").unlink()
+        return actual
+
+    with monkeypatch.context() as patch:
+        patch.setattr(trainer.accelerator, "save_state", lose_optimizer)
+        with pytest.raises(ValueError, match="missing required training state"):
+            trainer.fit()
+    contract = trainer._resume_contract()
+    epoch = manager.save_dir / "epoch_0_step_7"
+    assert set(manager.save_dir.iterdir()) == {epoch}
+    assert Path(manager.find_latest_accelerate(contract)) == epoch
+
+    final = manager.save_accelerate(trainer.accelerator, "final", contract, trainer.stats)
+    assert final == manager.save_dir / "final"
+    assert manager.validate_accelerate(final, contract)["current_step"] == 7

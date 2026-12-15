@@ -7,7 +7,7 @@ precision and distributed execution require their own hardware validation.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 import glob
 import json
@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import signal
+from tempfile import TemporaryDirectory
 import time
 from typing import Any, Dict, List, Optional, Union
 
@@ -240,6 +241,8 @@ class CheckpointManager:
         return files[0]
 
     def save_accelerate(self, accelerator: Any, name: str, contract: Dict[str, Any], stats: TrainingStats) -> Path:
+        if name == "final":
+            return self._save_final_accelerate(accelerator, contract, stats)
         target = self.save_dir / name
         marker = target / "trainer-manifest.json"
         if target.exists():
@@ -250,22 +253,94 @@ class CheckpointManager:
         accelerator.save_state(str(target))
         accelerator.wait_for_everyone()
         if accelerator.is_main_process:
-            artifacts = {item.name: sha256_file(item) for item in sorted(target.iterdir()) if item.is_file()}
-            manifest = {
-                "format": "lingmao-base-trainer-accelerate",
-                "schema_version": 1,
-                "version": self.version,
-                "contract": contract,
-                "completed_epoch": stats.current_epoch,
-                "current_step": stats.current_step,
-                "optimizer_updates": stats.optimizer_updates,
-                "artifacts": artifacts,
-            }
-            temporary = target / ".trainer-manifest.tmp"
-            temporary.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-            os.replace(temporary, marker)
+            self._write_accelerate_manifest(target, contract, stats)
         accelerator.wait_for_everyone()
         return target
+
+    @staticmethod
+    @contextmanager
+    def _final_phase(accelerator: Any, phase: str):
+        """Propagate an ordinary local failure before peers enter the next phase."""
+        failed = True
+        try:
+            yield
+            failed = False
+        finally:
+            if getattr(accelerator, "num_processes", 1) > 1:
+                flag = torch.tensor(int(failed), device=accelerator.device)
+                failures = accelerator.reduce(flag, reduction="sum").item()
+                if failures and not failed:
+                    raise RuntimeError(f"Final checkpoint {phase} failed on another process")
+
+    def _save_final_accelerate(self, accelerator: Any, contract: Dict[str, Any], stats: TrainingStats) -> Path:
+        """Keep existing finals immutable. A repeated save returns a fresh sibling, not a latest pointer."""
+        processes = getattr(accelerator, "num_processes", 1)
+        main = getattr(accelerator, "process_index", 0) == 0
+        names = ["", ""]
+        with ExitStack() as cleanup:
+            with self._final_phase(accelerator, "preflight"):
+                project = getattr(accelerator, "project_configuration", None)
+                if getattr(project, "automatic_checkpoint_naming", False):
+                    raise ValueError("Final checkpoint requires an explicit Accelerate output directory")
+                if (getattr(project, "save_on_each_node", False) and not main
+                        and accelerator.is_local_main_process):
+                    raise ValueError("Final checkpoint requires one shared writer across nodes")
+                target = self.save_dir / "final"
+                if target.is_symlink():
+                    raise ValueError("Final checkpoint must not be a symlink")
+                existing = target.exists()
+                if existing:
+                    self.validate_accelerate(target, contract)
+                if main:
+                    folder = cleanup.enter_context(TemporaryDirectory(dir=self.save_dir, prefix=".final-"))
+                    # Broadcast leaf names; each rank can mount the shared root at a different path.
+                    names[0] = Path(folder).name
+                    names[1] = names[0][1:] if existing else "final"
+
+            if processes > 1:
+                from accelerate.utils import broadcast_object_list
+                broadcast_object_list(names)
+            stage = self.save_dir / names[0] / "state"
+            target = self.save_dir / names[1]
+            with self._final_phase(accelerator, "shared directory check"):
+                if not stage.parent.is_dir():
+                    raise OSError("Final checkpoint requires a shared save directory")
+
+            accelerator.wait_for_everyone()
+            with self._final_phase(accelerator, "write"):
+                actual = accelerator.save_state(str(stage))
+                if actual is not None and not stage.samefile(actual):
+                    raise ValueError("Accelerate wrote outside the requested staging directory")
+            accelerator.wait_for_everyone()
+
+            with self._final_phase(accelerator, "publication"):
+                if main:
+                    self._write_accelerate_manifest(stage, contract, stats)
+                    manifest = self.validate_accelerate(stage, contract)
+                    if any(f"random_states_{i}.pkl" not in manifest["artifacts"] for i in range(processes)):
+                        raise ValueError("Final checkpoint is missing per-process RNG state")
+                    if target.exists() or target.is_symlink():
+                        raise FileExistsError(target)
+                    stage.rename(target)
+            accelerator.wait_for_everyone()
+            return target
+
+    def _write_accelerate_manifest(self, target: Path, contract: Dict[str, Any], stats: TrainingStats) -> None:
+        marker = target / "trainer-manifest.json"
+        artifacts = {item.name: sha256_file(item) for item in sorted(target.iterdir()) if item.is_file()}
+        manifest = {
+            "format": "lingmao-base-trainer-accelerate",
+            "schema_version": 1,
+            "version": self.version,
+            "contract": contract,
+            "completed_epoch": stats.current_epoch,
+            "current_step": stats.current_step,
+            "optimizer_updates": stats.optimizer_updates,
+            "artifacts": artifacts,
+        }
+        temporary = target / ".trainer-manifest.tmp"
+        temporary.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        os.replace(temporary, marker)
 
     def validate_accelerate(self, path: Path, contract: Dict[str, Any]) -> Dict[str, Any]:
         path = Path(path)

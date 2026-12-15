@@ -69,6 +69,8 @@ MLA 是现代模式的可选开关，默认架构及已有非 MLA 断点不变�
 
 0.9.5 本地整仓离线门禁为430项通过、1项CUDA性能测试跳过。包括真实CPU的attention/cache、checkpoint重算、MoE及可选Accelerate积累/完成epoch恢复；不包含GPU、多进程或模型质量验收。Accelerate恢复要求本项目manifest，调用方仍须保证语料身份不变。复现环境与边界见[实验报告](EXPERIMENT_REPORT.md)。
 
+仅限 `BaseTrainer` 的 Accelerate 模式：首次完整终态保存为 `final/`，以后保留原目录并另存为 `final-<唯一后缀>/`。恢复最近一次终态请使用该次完成日志中的完整路径，不能把 `final/` 当作最新指针。自动恢复仍只查找已完成的 epoch。各进程须共用同一保存目录，不启用 Accelerate 自动命名。
+
 - CLI 入口：[src/run.py](src/run.py)
 - [公共配置常量](src/config/_defaults.py)由[包入口](src/config/__init__.py)和[旧文件入口](src/config.py)复用。按文件路径加载旧入口时，梯度检查点与编译选项沿用旧默认值。
 - CLI 合约测试：[tests/test_cli_contract.py](tests/test_cli_contract.py)
