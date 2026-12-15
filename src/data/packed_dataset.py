@@ -518,8 +518,10 @@ class DynamicPackingDataset(BaseDataset):
         if len(input_ids) < self.context_length:
             pad_len = self.context_length - len(input_ids)
             input_ids = input_ids + [0] * pad_len
-            labels = labels + [-100] * pad_len
             attention_mask = attention_mask + [0] * pad_len
+
+        # A bin can end exactly at context length with no next token to score.
+        labels += [-100] * (self.context_length - len(labels))
 
         if torch is not None:
             return {

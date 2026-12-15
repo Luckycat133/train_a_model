@@ -366,6 +366,8 @@ class WeightedMixingDataset(BaseDataset):
             sample_weights = [w / sum(sample_weights) for w in sample_weights]
         
         if self.replacement:
+            if not any(sample_weights):
+                raise ValueError("No non-empty dataset has positive sampling weight")
             indices = self.rng.choice(
                 total_samples,
                 size=total_samples,

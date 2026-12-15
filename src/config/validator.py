@@ -73,6 +73,9 @@ class ConfigValidator:
             if config_dict is None:
                 logger.error("Configuration file is empty")
                 return False, None
+            if not isinstance(config_dict, dict):
+                logger.error("Configuration file must contain a top-level mapping")
+                return False, None
 
             return True, config_dict
 

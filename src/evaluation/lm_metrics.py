@@ -9,6 +9,12 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import math
 from dataclasses import dataclass, field
 from collections import Counter
+from collections.abc import Sequence
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 try:
     import torch
@@ -220,30 +226,72 @@ def _next_token_scores(model, input_ids):
     return logits[..., :-1, :].contiguous(), input_ids[..., 1:].contiguous()
 
 
+def _binary_sequence_bits(value):
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return [_binary_sequence_bits(item) for item in value]
+    if np is not None and isinstance(value, np.ndarray):
+        if value.dtype.kind not in "biufc" or not ((value == 0) | (value == 1)).all():
+            raise ValueError("attention_mask must contain only 0 or 1")
+        # Preserve array shape and dtype for the existing tensor constructor.
+        # Treating a one-element array as a scalar drops a mask dimension.
+        return value
+    # Compare in the original numeric type. In particular, torch.as_tensor
+    # may otherwise round a Python float to 0 or 1 at the default dtype.
+    try:
+        if value in (0, 1):
+            return bool(value)
+    except ArithmeticError:
+        pass
+    raise ValueError("attention_mask must contain only 0 or 1")
+
+
 def _batch_scores(model, dataset, *, need_loss, need_accuracy):
-    """Yield summed loss, correct predictions, and shifted label count per batch."""
+    """Yield summed loss, correct predictions, and valid shifted label count."""
     if torch is None or not (need_loss or need_accuracy):
         return
     model.eval()
     with torch.no_grad():
         for batch in dataset:
+            attention_mask = None
             if isinstance(batch, dict):
                 input_ids = batch.get("input_ids")
                 if input_ids is None:
                     continue
+                attention_mask = batch.get("attention_mask")
             elif isinstance(batch, torch.Tensor):
                 input_ids = batch
             else:
                 continue
 
+            valid_pairs = None
+            if attention_mask is not None:
+                if isinstance(attention_mask, Sequence):
+                    mask = torch.as_tensor(_binary_sequence_bits(attention_mask))
+                else:
+                    mask = torch.as_tensor(attention_mask)
+                if mask.shape != input_ids.shape:
+                    raise ValueError("attention_mask must have the same shape as input_ids")
+                if mask.dtype != torch.bool and not ((mask == 0) | (mask == 1)).all().item():
+                    raise ValueError("attention_mask must contain only 0 or 1")
+                mask = mask.to(device=input_ids.device, dtype=torch.bool)
+                # Both positions must be real tokens. This also excludes the
+                # first real token after left padding or a masked gap.
+                valid_pairs = mask[..., :-1] & mask[..., 1:]
+
             logits, labels = _next_token_scores(model, input_ids)
+            if valid_pairs is not None:
+                logits, labels = logits[valid_pairs], labels[valid_pairs]
+            tokens = labels.numel()
+            if tokens == 0:
+                continue
+
             loss = 0.0
             if need_loss:
                 loss = F.cross_entropy(
                     logits.view(-1, logits.size(-1)), labels.view(-1), reduction="sum",
                 ).item()
             correct = (logits.argmax(dim=-1) == labels).sum().item() if need_accuracy else 0
-            yield loss, correct, labels.numel()
+            yield loss, correct, tokens
 
 
 class LMEvaluator(BaseEvaluator):
@@ -251,7 +299,10 @@ class LMEvaluator(BaseEvaluator):
     
     This evaluator computes comprehensive language model metrics
     including perplexity, bits per character, cross-entropy, and accuracy.
-    
+    A binary attention_mask in a dataset dictionary excludes padded token
+    pairs from scoring. Python sequence values and nested NumPy rows are
+    checked before tensor conversion. The mask is not forwarded to the model.
+
     Attributes:
         compute_perplexity: Whether to compute perplexity
         compute_bpc: Whether to compute BPC

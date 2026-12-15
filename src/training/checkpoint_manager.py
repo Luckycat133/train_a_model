@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import time
 from typing import Any, Dict, List, Optional, Union
@@ -221,6 +222,20 @@ class CheckpointManager:
         files = glob.glob(str(self.save_dir / "checkpoint_epoch_*.pt"))
         if not files:
             return None
+        # Restoring backed-up files can change mtimes without changing progress.
+        progress = []
+        for filename in files:
+            match = re.fullmatch(
+                r"checkpoint_epoch_([1-9][0-9]*)_step_(0|[1-9][0-9]*)[.]pt",
+                Path(filename).name,
+            )
+            if match is None:
+                break
+            progress.append((int(match[1]), int(match[2]), filename))
+        if len(progress) == len(files):
+            return max(progress)[2]
+
+        # Historical/custom or mixed names still use their original ordering.
         files.sort(key=os.path.getmtime, reverse=True)
         return files[0]
 

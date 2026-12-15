@@ -7,6 +7,8 @@
 import json
 import os
 import copy
+import stat
+from tempfile import TemporaryDirectory
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union, Callable
@@ -313,8 +315,25 @@ class ConfigManager:
         config_file = self.config_dir / f"{name}.json"
 
         try:
-            with open(config_file, "w", encoding="utf-8") as f:
-                json.dump(config.to_dict(), f, indent=2, ensure_ascii=False)
+            # Publish only after the entire JSON has been written and closed.
+            target = config_file.resolve()
+            try:
+                existing = target.stat()
+            except FileNotFoundError:
+                existing = None
+            if existing is not None and (
+                not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1
+                or not os.access(target, os.W_OK)
+            ):
+                return False
+
+            with TemporaryDirectory(dir=target.parent, prefix=".config-save-") as work:
+                staged = Path(work) / "config.json"
+                with staged.open("x", encoding="utf-8") as f:
+                    json.dump(config.to_dict(), f, indent=2, ensure_ascii=False)
+                if existing is not None:
+                    staged.chmod(stat.S_IMODE(existing.st_mode))
+                os.replace(staged, target)
 
             self.config_history.append({
                 "name": name,

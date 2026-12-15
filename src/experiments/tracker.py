@@ -3,6 +3,7 @@
 Provides experiment version control, comparison, and result tracking.
 """
 
+import errno
 import json
 import os
 import hashlib
@@ -221,6 +222,10 @@ class ExperimentTracker:
             raise ValueError(f"Experiment {experiment_id} not found")
 
         exp = self.experiments[experiment_id]
+        metrics_file = self.experiment_dir / experiment_id / "metrics.json"
+        # A retry after this known failure must not duplicate an indexed metric.
+        if metrics_file.is_dir():
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), metrics_file)
 
         for name, value in metrics.items():
             if name not in exp.metrics:
@@ -233,8 +238,6 @@ class ExperimentTracker:
 
         self._save_index()
 
-        exp_dir = self.experiment_dir / experiment_id
-        metrics_file = exp_dir / "metrics.json"
         with open(metrics_file, "w", encoding="utf-8") as f:
             json.dump(exp.metrics, f, indent=2)
 
