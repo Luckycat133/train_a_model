@@ -32,6 +32,10 @@ from src.evaluation.base_evaluator import (
 )
 
 
+def _nats_to_bits(nats: float) -> float:
+    return nats / math.log(2)
+
+
 @dataclass
 class LMMetricResult:
     """Container for language model metric results.
@@ -80,25 +84,17 @@ class LMMETRICS:
     
     @staticmethod
     def bits_per_character(log_probs: List[float], vocab_size: int = 256) -> float:
-        """Calculate bits per character (BPC).
-        
-        BPC measures the average number of bits needed to encode each character.
-        Lower BPC indicates better compression and better model performance.
-        
-        Args:
-            log_probs: List of log probabilities
-            vocab_size: Size of the vocabulary
-            
-        Returns:
-            BPC score
+        """Calculate bits per character from one natural-log probability per character.
+
+        The vocabulary size is retained for compatibility, not used to
+        normalize the score. For non-character tokens the same conversion
+        yields bits per token, not bits per character.
         """
         if not log_probs:
             return float("inf")
         
         avg_log_prob = sum(log_probs) / len(log_probs)
-        log2_vocab = math.log2(vocab_size)
-        bpc = -avg_log_prob / log2_vocab
-        return bpc
+        return _nats_to_bits(-avg_log_prob)
     
     @staticmethod
     def cross_entropy_loss(logits: torch.Tensor, targets: torch.Tensor) -> float:
@@ -150,13 +146,8 @@ class LMMETRICS:
         Returns:
             Per-sequence perplexity
         """
-        if not log_probs or len(log_probs) == 0:
-            return float("inf")
-        
-        n = len(log_probs)
-        avg_log_prob = sum(log_probs) / n
-        perplexity = math.exp(-avg_log_prob * n) ** (1.0 / n)
-        return perplexity
+        # Avoid exponentiating the total loss, which can overflow for long sequences.
+        return LMMETRICS.perplexity(log_probs)
     
     @staticmethod
     def entropy(probabilities: List[float]) -> float:
@@ -307,7 +298,7 @@ class LMEvaluator(BaseEvaluator):
         compute_perplexity: Whether to compute perplexity
         compute_bpc: Whether to compute BPC
         compute_accuracy: Whether to compute token accuracy
-        vocab_size: Size of the vocabulary for BPC calculation
+        vocab_size: Size of the vocabulary recorded in report metadata
     """
     
     def __init__(
@@ -324,9 +315,9 @@ class LMEvaluator(BaseEvaluator):
         Args:
             name: Name of the evaluator
             compute_perplexity: Whether to compute perplexity
-            compute_bpc: Whether to compute BPC
+            compute_bpc: Report bits per scored token under the legacy BPC key.
             compute_accuracy: Whether to compute token accuracy
-            vocab_size: Vocabulary size for BPC calculation
+            vocab_size: Vocabulary size included in the report metadata
             config: Additional configuration
         """
         super().__init__(
@@ -362,7 +353,7 @@ class LMEvaluator(BaseEvaluator):
         if perplexity:
             metrics["perplexity"] = math.exp(total_loss / total_tokens) if total_tokens else float("inf")
         if bpc:
-            metrics["bpc"] = total_loss / total_tokens / math.log2(self.vocab_size) if total_tokens else float("inf")
+            metrics["bpc"] = _nats_to_bits(total_loss / total_tokens) if total_tokens else float("inf")
         if accuracy:
             metrics["accuracy"] = total_correct / total_tokens if total_tokens else 0.0
         return metrics
@@ -412,7 +403,7 @@ class LMEvaluator(BaseEvaluator):
                 EvaluationResult(
                     metric_name="bits_per_character",
                     value=metrics["bpc"],
-                    metadata={"lower_is_better": True, "vocab_size": self.vocab_size},
+                    metadata={"lower_is_better": True, "vocab_size": self.vocab_size, "unit": "bits_per_token"},
                 )
             )
         
@@ -439,7 +430,8 @@ class LMEvaluator(BaseEvaluator):
             token_ids: List of token IDs
             
         Returns:
-            Dictionary of metrics for the sequence
+            Sequence metrics. The legacy "bpc" key is in bits per scored
+            token, equal to bits per character only for character-aligned inputs.
         """
         if torch is None:
             return {"perplexity": float("inf"), "bpc": float("inf"), "accuracy": 0.0}
@@ -463,8 +455,7 @@ class LMEvaluator(BaseEvaluator):
             accuracy = (predictions == shift_labels).float().mean().item()
         
         perplexity = math.exp(loss.item())
-        log2_vocab = math.log2(self.vocab_size)
-        bpc = loss.item() / log2_vocab
+        bpc = _nats_to_bits(loss.item())
         
         return {
             "perplexity": perplexity,
@@ -549,8 +540,7 @@ class StreamingLMEvaluator(LMEvaluator):
         avg_log_likelihood = stats["total_log_likelihood"] / stats["total_tokens"]
         perplexity = math.exp(-avg_log_likelihood)
         
-        log2_vocab = math.log2(self.vocab_size)
-        bpc = -avg_log_likelihood / log2_vocab
+        bpc = _nats_to_bits(-avg_log_likelihood)
         
         accuracy = stats["total_correct"] / stats["total_tokens"]
         
@@ -581,7 +571,11 @@ class StreamingLMEvaluator(LMEvaluator):
         if torch is None:
             return [
                 EvaluationResult(metric_name="perplexity", value=float("inf")),
-                EvaluationResult(metric_name="bits_per_character", value=float("inf")),
+                EvaluationResult(
+                    metric_name="bits_per_character",
+                    value=float("inf"),
+                    metadata={"streaming": True, "vocab_size": self.vocab_size, "unit": "bits_per_token"},
+                ),
                 EvaluationResult(metric_name="token_accuracy", value=0.0),
             ]
         
@@ -607,7 +601,7 @@ class StreamingLMEvaluator(LMEvaluator):
                 EvaluationResult(
                     metric_name="bits_per_character",
                     value=metrics["bpc"],
-                    metadata={"streaming": True, "vocab_size": self.vocab_size},
+                    metadata={"streaming": True, "vocab_size": self.vocab_size, "unit": "bits_per_token"},
                 )
             )
         

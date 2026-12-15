@@ -313,6 +313,18 @@ class TestLMMETRICS:
         ppl = LMMETRICS.perplexity([])
         assert ppl == float("inf")
 
+    @pytest.mark.parametrize("repeats", [1, 1024])
+    def test_sequence_perplexity_uses_mean_before_exponentiation(self, repeats):
+        # One pair has geometric mean probability sqrt(1/2 * 1/8) = 1/4.
+        from math import log
+
+        ids = [1, 2] * repeats
+        logs = [log(0.5), log(0.125)] * repeats
+        assert LMMETRICS.sequence_perplexity(ids, logs) == pytest.approx(4.0)
+
+    def test_sequence_perplexity_empty_matches_no_data_sentinel(self):
+        assert LMMETRICS.sequence_perplexity([], []) == float("inf")
+
     def test_bits_per_character(self):
         """测试BPC计算"""
         log_probs = [-0.69, -0.69, -0.69]
