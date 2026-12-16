@@ -479,9 +479,8 @@ class VocabularyAnalyzer:
         return words
 
     def _build_vocab(self):
-        """根据频率构建词汇表。"""
-        special_token_count = len(self.special_tokens)
-        max_tokens = self.max_vocab_size - special_token_count
+        """按累计频率为新词分配空闲 ID，保留已有词条的编号。"""
+        max_tokens = self.max_vocab_size - len(self.token_to_id)
 
         if max_tokens <= 0:
             return
@@ -489,13 +488,13 @@ class VocabularyAnalyzer:
         filtered_tokens = [
             (token, freq)
             for token, freq in self.freq.items()
-            if freq >= self.min_freq
+            if freq >= self.min_freq and token not in self.token_to_id
         ]
 
         sorted_tokens = sorted(filtered_tokens, key=lambda x: (-x[1], x[0]))
 
-        for idx, (token, _) in enumerate(sorted_tokens[:max_tokens]):
-            token_id = special_token_count + idx
+        free_ids = (i for i in range(self.max_vocab_size) if i not in self.id_to_token)
+        for (token, _), token_id in zip(sorted_tokens[:max_tokens], free_ids):
             self.token_to_id[token] = token_id
             self.id_to_token[token_id] = token
 
