@@ -23,11 +23,15 @@ def build_tokenizer_from_data(data_file):
             if line:
                 try:
                     item = json.loads(line)
-                    text = item.get("text", "") or item.get("content", "")
-                    if text:
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                for field in ("text", "content"):
+                    text = item.get(field)
+                    if isinstance(text, str) and text:
                         texts.append(text)
-                except:
-                    pass
+                        break
 
     print(f"Loaded {len(texts)} text samples")
 
