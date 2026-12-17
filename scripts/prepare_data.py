@@ -239,6 +239,8 @@ class DataPreparer:
 
         except Exception as e:
             logger.error(f"转换文件失败 [{input_file}]: {e}")
+            # Abort before prepare_dataset can read an earlier run's processed shard.
+            raise
 
         return stats
 
