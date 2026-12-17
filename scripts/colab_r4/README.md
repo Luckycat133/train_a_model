@@ -7,6 +7,7 @@
 - [上下文对照](within_probe.py) 仅在同一部署上评估指定的 `parent`、`shared` 或 `isolated` 权重，检查前缀交换对预测的影响。执行该探针会在已配置的部署目录中创建一份评估报告并核验 SHA-256。
 - [离线测试](../../tests/test_colab_r4.py) 只用合成收据、样本与临时文件。测试通过不能证明云端已恢复或生成达标。
 - [检查点复制](eval_copy.py) 纯标准库实现：按步数泛化的流目标数计算、云端检查点身份核验、本地/退役云端检查点源选择、带磁盘空间与摘要校验的独立复制、以及可注入时钟与休眠的保存窗口等待。配套[离线测试](../../tests/test_colab_eval_copy.py) 仅用合成 ID、摘要与临时文件，不含真实 Drive ID 或私有路径。
+- [受控 T4 消融计划与提升门禁](ablation_plan.py) 纯标准库实现：从已验证的父检查点构建确定性的对照 vs 处理组消融合同（`build_ablation_spec`），输出规范 JSON 与 `spec_sha256`；严格合同校验（`verify_ablation_spec`，拒绝运行 ID/目录碰撞、父检查点与数据/协议不一致、非法预算与权重/窗口参数、摘要不匹配）；配对结果的保守提升门禁（`evaluate_ablation_gate`，`old_ppl`/`new_ppl`、`cloze_top1`、`variant_acc`、`loop_count`、`short_eos_count`）。配套[离线测试](../../tests/test_colab_ablation_plan.py) 仅用合成 ID、摘要与临时文件，不含真实 Drive ID 或私有路径。CLI 提供 `--build`、`--verify`、`--gate` 三种模式。
 
 ## 0.10.12 的恢复顺序
 

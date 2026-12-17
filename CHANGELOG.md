@@ -6,6 +6,12 @@
 
 - 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
 
+## [0.10.24] - 2026-12-17
+
+- 升级 `scripts/classical_eval/panels.py`：新增 `find_refrain_repeats` 探测非相邻句尾复沓（`clause_refrain`，去除句末语气词后跨 ≥4 句重复的 3–6 字实词尾串）与跨句短主语框架（`subject_frame`，含可选句首虚词且排除 `曰`/`云` 对话标记），以增量复核标记 `refrain_repeat` 集成进 `diagnose()`（32 项测试通过）。
+- 新增纯标准库受控 T4 消融计划与晋级门禁校验模块 `scripts/colab_r4/ablation_plan.py`（`build_ablation_spec`、`verify_ablation_spec`、`evaluate_ablation_gate` 与 `--build`/`--verify`/`--gate` CLI），强制隔离对照组/实验组与冻结活跃训练流并校验双域 PPL、补字、异文与循环/早停门禁（52 项离线测试通过）。
+- 冻结的活跃 R4d 训练源码、数据与检查点均保持不变；离线测试不替代真实 T4 消融运行或质量验收。
+
 ## [0.10.23] - 2026-12-15
 
 - 新增纯 Python 重复探测：`find_periodic_repeats`（偏移保留周期重复）、`find_book_title_repeats`（密集书名重复）与 `find_alternating_templates`（交错/分槽条款模板循环），以 `periodic_review`、`book_title_dense`、`alternating_template` 标记加项集成进 `diagnose()`，既有逻辑保持不变（29 个测试通过）。

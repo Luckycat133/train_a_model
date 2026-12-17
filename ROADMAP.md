@@ -2,6 +2,10 @@
 
 ## 当前维护入口 — 2026-12-13
 
+### 0.10.24 非相邻复沓诊断与受控 T4 消融契约
+
+[评测诊断](scripts/classical_eval/panels.py)新增 `find_refrain_repeats`（非相邻句尾复沓与短主语框架，`refrain_repeat` 增量提示，[离线回归](tests/test_classical_eval_panels.py) 32 项通过）；新增纯标准库[受控 T4 消融计划与晋级门禁](scripts/colab_r4/ablation_plan.py)（支持 `han_local` 与 `epoch_window_shifts`/`allow_extra_window` 防碰撞隔离契约及保守晋级门禁，[合成回归](tests/test_colab_ablation_plan.py) 52 项通过）。冻结训练源/数据/检查点保持不变；离线测试不替代真实 T4 消融运行或质量验收。
+
 ### 0.10.23 古文评测诊断与退役检查点离线拷贝
 
 [评测诊断](scripts/classical_eval/panels.py)在 `diagnose()` 中按原始偏移追加周期性重复、密集书名号标题重出与交替/插槽条款模板三类复核提示，不改既有训练身份；[离线回归](tests/test_classical_eval_panels.py) 29 项通过。[退役检查点拷贝](scripts/colab_r4/eval_copy.py) 改为纯标准库独立拷贝，校验退役云端点身份，并加安静窗口/保存窗口守护与按步目标计数；[合成回归](tests/test_colab_eval_copy.py) 72 项，两套离线套件 Python 3.12 下合计 154 项通过。冻结训练源/数据/检查点保持不变；离线测试不替代实时 T4 恢复、双域验证或语义质量验收。

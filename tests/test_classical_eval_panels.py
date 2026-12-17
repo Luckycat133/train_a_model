@@ -12,6 +12,7 @@ from scripts.classical_eval.panels import (
     find_alternating_templates,
     find_book_title_repeats,
     find_periodic_repeats,
+    find_refrain_repeats,
     han_only,
     repeated_ngrams,
 )
@@ -312,3 +313,53 @@ def test_diagnose_keeps_existing_priority_assertions():
     assert diagnose("日月光，\n日月光。")["flags"] == ["adjacent"]
     assert diagnose("江上清風夜入夢，山間明月照歸舟。")["flags"] == []
     assert diagnose("風風雨雨，春風再起。")["flags"] == []
+
+
+def test_refrain_repeats_catches_non_adjacent_clause_refrain():
+    # Step 13,000 prompt 2 blindspot: 可以為師 recurs across 5 non-adjacent clauses.
+    s13000 = (
+        "\n蓋亦不可以為師。\n其說未可以為師，\n而其所謂師者不可以為師也。\n"
+        "蓋嘗觀古人之言，\n則非常人也。\n今學者不以道，\n而能以義為師，\n"
+        "則不可以為師矣。\n故孔子曰\n「道不合乎天下者，\n其道遠矣，\n"
+        "天下之大倫也，\n可以為師矣。」"
+    )
+    hits = find_refrain_repeats(s13000)
+    refrains = [h for h in hits if h["kind"] == "clause_refrain"]
+    assert refrains and refrains[0]["phrase"] == "可以為師"
+    assert refrains[0]["count"] == 5
+    diag = diagnose(s13000)
+    assert "refrain_repeat" in diag["flags"]
+    assert diag["priority"] == "inspect"
+    assert diag["review_required"] is True
+
+
+def test_refrain_repeats_catches_non_adjacent_subject_frame():
+    # Step 13,500 prompt 4 blindspot: 王室 subject frame recurs across 5 short clauses.
+    s13500 = (
+        "\n百川同流。\n周文以來，\n四百餘年。\n秦漢相持，\n王室不存，\n後宮不脩，\n"
+        "王室不壞。\n漢氏以來，\n雖大業不立，\n宗廟未滅。\n且晉氏雖微，\n諸侯未服，\n"
+        "而三代之際，\n未有若今日也。\n今王室雖微，\n民俗尚習，\n王室未壞，\n王室未廢。"
+    )
+    hits = find_refrain_repeats(s13500)
+    subjects = [h for h in hits if h["kind"] == "subject_frame"]
+    assert subjects and subjects[0]["topic"] == "王室"
+    assert subjects[0]["count"] == 5
+    diag = diagnose(s13500)
+    assert "refrain_repeat" in diag["flags"]
+    assert diag["priority"] == "inspect"
+
+
+def test_refrain_repeats_negatives_and_type_error():
+    # Dialogue tags ending in 曰 must not fire subject_frame or clause_refrain.
+    assert find_refrain_repeats("子曰甲，子曰乙，子曰丙，子曰丁。") == []
+    assert find_refrain_repeats("孟子曰仁，孟子曰義，孟子曰禮，孟子曰智。") == []
+    assert find_refrain_repeats("女子曰：甲。王曰：乙。女子曰：丙。女子曰：丁。女子曰：戊。") == []
+    # Pure function-word endings must not fire clause_refrain.
+    assert find_refrain_repeats("此之所為也，彼之所為矣，夫之所為乎，其之所為哉。") == []
+    # Normal 2-3 clause parallelism and prose must stay quiet.
+    assert find_refrain_repeats("知之者不如好之者，好之者不如樂之者。") == []
+    assert find_refrain_repeats(
+        "君子之德，風也；小人之德，草也。草上之風，必偃。是故君子居宅，必正南北焉。"
+    ) == []
+    with pytest.raises(TypeError):
+        find_refrain_repeats(123)

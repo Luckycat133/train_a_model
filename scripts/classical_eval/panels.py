@@ -49,6 +49,11 @@ _TITLE = re.compile(r"《([^》]{1,60})》")
 # Title mentions separated by more than this many characters belong to
 # different short continuation windows.
 _TITLE_WINDOW_GAP = 80
+_TRAILING_PARTICLES = "也矣乎哉焉耳耶歟兮"
+_LEADING_DISCOURSE = frozenset("今夫且然故而乃則")
+_FUNCTION_HAN = frozenset(
+    "之乎者也矣焉哉耳耶歟兮其於以而則乃故夫今且然所為不無未非有可亦皆莫若如曰云此彼是"
+)
 
 
 def han_only(text):
@@ -360,6 +365,109 @@ def find_alternating_templates(text):
     return hits
 
 
+def _has_content_han(s):
+    return any(ch not in _FUNCTION_HAN for ch in s)
+
+
+def _clause_refrains(clauses):
+    """Non-adjacent clause-ending refrains (3-6 Han) across >= 4 distinct clauses."""
+    stripped = [c["text"].rstrip(_TRAILING_PARTICLES) for c in clauses]
+    hits = []
+    covered_sets = []
+    for width in (6, 5, 4, 3):
+        groups = defaultdict(list)
+        for idx, s in enumerate(stripped):
+            if len(s) >= width:
+                suf = s[-width:]
+                if (
+                    len(set(suf)) >= 2
+                    and not suf.endswith(("曰", "云"))
+                    and _has_content_han(suf)
+                ):
+                    groups[suf].append(idx)
+        for suf, idxs in groups.items():
+            if len(idxs) < 4:
+                continue
+            if len({clauses[i]["text"] for i in idxs}) < 2:
+                continue
+            key = frozenset(idxs)
+            if any(prev.issuperset(key) for prev in covered_sets):
+                continue
+            covered_sets.append(key)
+            hits.append(
+                {
+                    "kind": "clause_refrain",
+                    "phrase": suf,
+                    "count": len(idxs),
+                    "indices": idxs,
+                    "clauses": [clauses[i]["text"] for i in idxs],
+                    "start": clauses[idxs[0]]["start"],
+                    "end": clauses[idxs[-1]]["end"],
+                }
+            )
+    return hits
+
+
+def _subject_frames(clauses, frame_covered):
+    """Non-adjacent or particle-prefixed short subject frames across >= 4 clauses."""
+    hits = []
+    seen_topics = set()
+    for width in (3, 2):
+        groups = defaultdict(list)
+        for idx, c in enumerate(clauses):
+            s = c["text"]
+            if len(s) > 8:
+                continue
+            body = s[1:] if len(s) > width + 1 and s[0] in _LEADING_DISCOURSE else s
+            if len(body) <= width:
+                continue
+            topic = body[:width]
+            if topic.endswith(("曰", "云")) or not _has_content_han(topic):
+                continue
+            groups[topic].append(idx)
+        for topic, idxs in groups.items():
+            if len(idxs) < 4 or topic in seen_topics or topic[:2] in seen_topics:
+                continue
+            if len({clauses[i]["text"] for i in idxs}) < 2:
+                continue
+            if frame_covered.issuperset(idxs):
+                continue
+            seen_topics.update((topic, topic[:2]))
+            hits.append(
+                {
+                    "kind": "subject_frame",
+                    "topic": topic,
+                    "count": len(idxs),
+                    "indices": idxs,
+                    "clauses": [clauses[i]["text"] for i in idxs],
+                    "start": clauses[idxs[0]]["start"],
+                    "end": clauses[idxs[-1]]["end"],
+                }
+            )
+    return hits
+
+
+def find_refrain_repeats(text):
+    """Detect non-adjacent clause-ending refrains and recurring short subject frames.
+
+    Catches multi-clause refrain loops (e.g. a 3-6 Han clause ending recurring
+    across >= 4 clauses even with intervening clauses) and recurring short topic
+    frames (e.g. >= 4 short clauses sharing a 2-3 Han subject prefix, optionally
+    preceded by a single discourse particle such as 今/夫/且/然). Dialogue tags
+    ending in 曰/云 and purely function-word substrings are excluded.
+    """
+    if not isinstance(text, str):
+        raise TypeError("expected raw text")
+    clauses = _clauses_with_offsets(text)
+    raw_texts = [c["text"] for c in clauses]
+    frame_covered = set()
+    for f in _frames(raw_texts):
+        frame_covered.update(f["indices"])
+    hits = _clause_refrains(clauses)
+    hits.extend(_subject_frames(clauses, frame_covered))
+    return hits
+
+
 def repeated_ngrams(text, n):
     """Count excess Han windows within one continuation, never across prompts."""
     if type(n) is not int or n < 1:
@@ -416,6 +524,7 @@ def diagnose(text):
     periodic = find_periodic_repeats(text)
     titles = find_book_title_repeats(text)
     alternating = find_alternating_templates(text)
+    refrains = find_refrain_repeats(text)
     flags = [
         k
         for k, v in (
@@ -428,6 +537,7 @@ def diagnose(text):
             ("periodic_review", any(h["level"] == "review" for h in periodic)),
             ("book_title_dense", bool(titles)),
             ("alternating_template", bool(alternating)),
+            ("refrain_repeat", bool(refrains)),
         )
         if v
     ]
@@ -449,6 +559,7 @@ def diagnose(text):
         "periodic_repeats": periodic,
         "book_title_repeats": titles,
         "alternating_templates": alternating,
+        "refrain_repeats": refrains,
         "flags": flags,
         "review_required": bool(flags),
     }

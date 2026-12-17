@@ -2,6 +2,12 @@
 
 Status: **Experimental — Preparing for Archive**  
 
+## Non-adjacent refrain diagnostics and controlled T4 ablation contract — 2026-12-17 (0.10.24)
+
+The classical evaluation [diagnostics](scripts/classical_eval/panels.py) add `find_refrain_repeats` (`clause_refrain` and `subject_frame`, excluding `曰`/`云` dialogue attributions and pure function-word strings) as an additive `refrain_repeat` review cue in `diagnose()`; [32 regressions](tests/test_classical_eval_panels.py) pass.
+
+The Colab R4 tooling adds a pure-standard-library [controlled T4 ablation plan and promotion-gate verifier](scripts/colab_r4/ablation_plan.py) (`build_ablation_spec`, `verify_ablation_spec`, `evaluate_ablation_gate`, plus `--build`/`--verify`/`--gate` CLI) enforcing arm/source isolation, shared parent checkpoint and budget invariants, and conservative promotion checks for `han_local` and `epoch_window_shifts`/`allow_extra_window` trials; [52 synthetic regressions](tests/test_colab_ablation_plan.py) pass. Frozen active training source, data and checkpoints remain untouched; offline unit tests do not substitute for live T4 execution or quality acceptance.
+
 ## Classical evaluation review cues and retired-checkpoint copy — 2026-12-15 (0.10.23)
 
 The classical evaluation [diagnostics](scripts/classical_eval/panels.py) add offset-preserving periodic repeats (`find_periodic_repeats`), dense book-title repeats (`find_book_title_repeats`), and alternating/slotted clause-template loops (`find_alternating_templates`) to `diagnose()` as additive review cues; flags are review cues, never quality verdicts. [29 regressions](tests/test_classical_eval_panels.py) pass.
