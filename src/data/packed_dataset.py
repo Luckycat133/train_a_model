@@ -154,6 +154,8 @@ class PackedDataset(BaseDataset):
         token_sequences = []
 
         for item in items:
+            if not isinstance(item, dict):
+                continue
             processed = self._process_single_item(item)
             if processed:
                 token_sequences.extend(processed)
@@ -462,6 +464,8 @@ class DynamicPackingDataset(BaseDataset):
         self._sequences = []
 
         for item in items:
+            if not isinstance(item, dict):
+                continue
             text = None
             for field in ["text", "content", "body"]:
                 if field in item and isinstance(item[field], str):
