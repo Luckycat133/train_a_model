@@ -46,14 +46,18 @@ class DataMerger:
     def load_jsonl(self, file_path: Path) -> List[Dict]:
         """加载JSONL文件"""
         items = []
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        items.append(json.loads(line))
-        except Exception as e:
-            logger.error(f"加载文件失败 [{file_path}]: {e}")
+        with file_path.open('rb') as f:
+            for line_number, raw_line in enumerate(f, start=1):
+                try:
+                    line = raw_line.decode('utf-8').strip()
+                    if not line:
+                        continue
+                    item = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ValueError(f"{file_path}:{line_number}: {exc}") from exc
+                if not isinstance(item, dict):
+                    raise ValueError(f"{file_path}:{line_number}: 预期 JSON 对象")
+                items.append(item)
         return items
 
     def save_jsonl(self, file_path: Path, items: List[Dict]):
@@ -185,7 +189,11 @@ def main():
 
     logger.info(f"找到 {len(jsonl_files)} 个数据文件")
 
-    category_data = merger.get_data_by_category(jsonl_files)
+    try:
+        category_data = merger.get_data_by_category(jsonl_files)
+    except (OSError, ValueError) as exc:
+        logger.error("合并中止，未写入输出: %s", exc)
+        raise SystemExit(1) from exc
 
     logger.info("\n各类别数据统计:")
     for category, items in category_data.items():
