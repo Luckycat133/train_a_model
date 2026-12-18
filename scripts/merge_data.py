@@ -9,6 +9,7 @@ import sys
 import json
 import argparse
 import logging
+import math
 from pathlib import Path
 from typing import Dict, List, Optional
 from datetime import datetime
@@ -32,6 +33,17 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _reject_nonfinite_constant(token: str) -> float:
+    raise ValueError(f"非有限 JSON 数值: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        return _reject_nonfinite_constant(token)
+    return value
+
+
 class DataMerger:
     """数据合并器"""
 
@@ -52,8 +64,12 @@ class DataMerger:
                     line = raw_line.decode('utf-8').strip()
                     if not line:
                         continue
-                    item = json.loads(line)
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    item = json.loads(
+                        line,
+                        parse_constant=_reject_nonfinite_constant,
+                        parse_float=_parse_finite_float,
+                    )
+                except ValueError as exc:
                     raise ValueError(f"{file_path}:{line_number}: {exc}") from exc
                 if not isinstance(item, dict):
                     raise ValueError(f"{file_path}:{line_number}: 预期 JSON 对象")
