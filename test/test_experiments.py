@@ -10,6 +10,7 @@ import sys
 import json
 import time
 import shutil
+import subprocess
 import tempfile
 import logging
 from pathlib import Path
@@ -637,6 +638,7 @@ class TestExperimentComparison:
 
     def test_compare_experiments(self, temp_experiment_dir, sample_config):
         """测试对比实验。"""
+        pytest.importorskip("pandas")
         tracker = ExperimentTracker(experiment_dir=temp_experiment_dir)
 
         exp1 = tracker.create_experiment(name="exp1", config=sample_config)
@@ -704,3 +706,50 @@ def test_tracker_preserves_unindexed_run_directory(tmp_path, monkeypatch):
     assert run.experiment_id != orphan.name
     assert orphan.joinpath("config.json").read_bytes() == b'{"epochs": 99}'
     assert json.loads((tmp_path / run.experiment_id / "config.json").read_bytes()) == {"epochs": 1}
+
+
+@pytest.mark.parametrize("original", [
+    b'{"experiments":[',                       # truncated JSON
+    b'{"experiments":{}}',                     # a mapping is not a row list
+    b'{"unrelated":[]}',                       # wrong top-level contract
+    b'{"experiments":[{"experiment_id":"old","name":"keep","config":{}},{"broken":1}]}',
+    b'{"experiments":[{"experiment_id":"x","name":"first","config":{}},'
+    b'{"experiment_id":"x","name":"second","config":{}}]}',
+])
+def test_tracker_rejects_unreadable_index_without_overwrite(tmp_path, original):
+    index = tmp_path / "experiments_index.json"
+    index.write_bytes(original)
+    with pytest.raises(ValueError, match="experiments_index.json"):
+        ExperimentTracker(tmp_path).create_experiment("next", {"epochs": 1})
+
+    assert index.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [index]
+
+
+def test_tracker_accepts_an_empty_persisted_index(tmp_path):
+    (tmp_path / "experiments_index.json").write_text('{"experiments":[]}', encoding="utf-8")
+    run = ExperimentTracker(tmp_path).create_experiment("first", {})
+    assert ExperimentTracker(tmp_path).get_experiment(run.experiment_id).name == "first"
+
+def test_tracker_without_optional_pandas(tmp_path):
+    """Tracking must work in a fresh interpreter without the comparison extra."""
+    code = """
+import sys
+sys.modules["pandas"] = None
+from src.experiments import ExperimentTracker
+
+tracker = ExperimentTracker(sys.argv[1])
+run = tracker.create_experiment("without-pandas", {})
+assert ExperimentTracker(sys.argv[1]).get_experiment(run.experiment_id).name == run.name
+try:
+    tracker.compare_experiments([run.experiment_id])
+except ImportError as exc:
+    assert str(exc) == "pandas is required for experiment comparison"
+else:
+    raise AssertionError("comparison succeeded without pandas")
+"""
+    subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+    )

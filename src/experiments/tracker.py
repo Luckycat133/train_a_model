@@ -102,15 +102,27 @@ class ExperimentTracker:
     def _load_experiments(self) -> None:
         """Load existing experiments from disk."""
         index_file = self.experiment_dir / "experiments_index.json"
-        if index_file.exists():
-            try:
-                with open(index_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    for exp_data in data.get("experiments", []):
-                        exp = Experiment.from_dict(exp_data)
-                        self.experiments[exp.experiment_id] = exp
-            except Exception:
-                pass
+        try:
+            with index_file.open(encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not isinstance(data.get("experiments"), list):
+                raise ValueError("expected an experiments list")
+            loaded = {}
+            for row in data["experiments"]:
+                if not isinstance(row, dict):
+                    raise ValueError("expected an experiment object")
+                exp = Experiment.from_dict(row)
+                if not isinstance(exp.experiment_id, str) or not exp.experiment_id:
+                    raise ValueError("missing experiment ID")
+                if exp.experiment_id in loaded:
+                    raise ValueError(f"duplicate experiment ID: {exp.experiment_id}")
+                loaded[exp.experiment_id] = exp
+        except FileNotFoundError:
+            return  # A new experiment directory has no index yet.
+        except (TypeError, ValueError) as exc:
+            # Never let a later save replace the original with an empty or partial index.
+            raise ValueError(f"Invalid experiment index {index_file}: {exc}") from exc
+        self.experiments = loaded
 
     def _save_index(self) -> None:
         """Save experiments index to disk."""
@@ -296,7 +308,7 @@ class ExperimentTracker:
         self,
         experiment_ids: List[str],
         metric_names: Optional[List[str]] = None,
-    ) -> pd.DataFrame:
+    ) -> "pd.DataFrame":
         """Compare multiple experiments.
 
         Args:
