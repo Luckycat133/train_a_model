@@ -56,3 +56,7 @@ python -B -m scripts.classical_eval.panels "$ARCHIVE"/shared-*-samples-*.json \
 ```
 
 旧样本固定五个题头，种子取 12345 加题号，最多 120 字。题目、长度、步数、指纹和采样策略须一致。程序保留旧标记，另查短句连用、密集相似句首、连续单字和短语循环。排比与复沓可能是有意修辞，逐条回看原文再判断。五题面板与 256 字续写的采样条件不同，单独汇报。
+
+## 消融门控桥接（`ablation_bridge.py`）
+
+将两臂的 `classical-eval-report-v1` 与校验回执严格绑定同一检查点身份（`checkpoint_sha256`、`fingerprint`、`updates`、`complete: true`），提取 `old_ppl`、`new_ppl`、`cloze_top1`、按作品/组加权的 `variant_acc` 与续写计数后，调用 `evaluate_ablation_gate` 生成 `t4-ablation-verdict-v1`（`quality_passed` 恒为 `false`，附带 `verdict_sha256`）。提供 `compare_paired_continuations` 按 `(item_id, seed)` 统计循环、短收束、空输出与重复模式及 `by_seed` 分组；CLI 在 `--out` 已存在时拒绝覆盖，并按 `gate.promote` 返回 `0` 或 `1`。

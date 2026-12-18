@@ -2,6 +2,10 @@
 
 ## 当前维护入口 — 2026-12-13
 
+### 0.10.25 消融评测门控桥接与按种子配对续写对照
+
+新增纯标准库[消融门控桥接](scripts/classical_eval/ablation_bridge.py)，把 `classical-eval-report-v1`、双域验证回执与原始预测按同一检查点严格绑定后接入 `evaluate_ablation_gate`，提供 7 类续写故障按 `(item_id, seed)` 的 `resolved`/`added` 拆解与 `t4-ablation-verdict-v1` 规范裁决；[离线回归](tests/test_classical_eval_ablation_bridge.py) 11 项通过。冻结训练源/数据/检查点保持不变；离线测试不替代真实 T4 消融运行或质量验收。
+
 ### 0.10.24 非相邻复沓诊断与受控 T4 消融契约
 
 [评测诊断](scripts/classical_eval/panels.py)新增 `find_refrain_repeats`（非相邻句尾复沓与短主语框架，`refrain_repeat` 增量提示，[离线回归](tests/test_classical_eval_panels.py) 32 项通过）；新增纯标准库[受控 T4 消融计划与晋级门禁](scripts/colab_r4/ablation_plan.py)（支持 `han_local` 与 `epoch_window_shifts`/`allow_extra_window` 防碰撞隔离契约及保守晋级门禁，[合成回归](tests/test_colab_ablation_plan.py) 52 项通过）。冻结训练源/数据/检查点保持不变；离线测试不替代真实 T4 消融运行或质量验收。

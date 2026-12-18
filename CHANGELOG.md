@@ -6,6 +6,11 @@
 
 - 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
 
+## [0.10.25] - 2026-12-18
+
+- 新增纯标准库消融评测门控桥接模块 `scripts/classical_eval/ablation_bridge.py`（`extract_arm_metrics`、`compare_paired_continuations`、`build_ablation_verdict` 与 CLI），将 `classical-eval-report-v1` 与双域验证回执按同一检查点身份（`sha256`/`fingerprint`/`updates`/`complete=true`）严格绑定后接入 `evaluate_ablation_gate`，输出不可覆盖的规范裁决 `t4-ablation-verdict-v1`（`quality_passed` 恒为 `false`，含 `verdict_sha256`）以及按 `(item_id, seed)` 拆解的 7 类续写故障配对变化与 `by_seed` 分布（11 项离线测试通过）。
+- 冻结活跃 R4d 训练源码、数据与检查点均保持不变；离线单元测试不替代真实 T4 消融运行或语义质量验收。
+
 ## [0.10.24] - 2026-12-17
 
 - 升级 `scripts/classical_eval/panels.py`：新增 `find_refrain_repeats` 探测非相邻句尾复沓（`clause_refrain`，去除句末语气词后跨 ≥4 句重复的 3–6 字实词尾串）与跨句短主语框架（`subject_frame`，含可选句首虚词且排除 `曰`/`云` 对话标记），以增量复核标记 `refrain_repeat` 集成进 `diagnose()`（32 项测试通过）。

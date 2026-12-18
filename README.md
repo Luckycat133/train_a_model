@@ -8,6 +8,10 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 0.10.25 消融评测门控桥接与按种子配对续写对照（2026-12-18）
+
+新增纯标准库[消融评测门控桥接](scripts/classical_eval/ablation_bridge.py)（`extract_arm_metrics`、`compare_paired_continuations`、`build_ablation_verdict`），强制核验 `classical-eval-report-v1` 与双域验证回执的同一检查点身份（拒绝跨步错配、未完成回执与自比较），按 `(item_id, seed)` 统计 7 类续写故障的 `resolved`/`added` 变化并生成带 `verdict_sha256` 的规范裁决 `t4-ablation-verdict-v1`（`quality_passed=false`）；[离线回归](tests/test_classical_eval_ablation_bridge.py) 11 项通过。冻结训练源、数据与检查点未动；离线单元测试不替代真实 T4 运行或语义质量验收。
+
 ## 0.10.24 非相邻复沓诊断与受控 T4 消融契约（2026-12-17）
 
 [古文独立评测诊断](scripts/classical_eval/panels.py)新增 `find_refrain_repeats`，以增量复核标记 `refrain_repeat` 捕获非相邻句尾复沓（`clause_refrain`）与跨句短主语框架（`subject_frame`，排除 `曰`/`云` 对话标记与纯虚词串），[离线回归](tests/test_classical_eval_panels.py) 32 项通过。新增纯标准库[受控 T4 消融计划与晋级门禁](scripts/colab_r4/ablation_plan.py)（`build_ablation_spec`、`verify_ablation_spec`、`evaluate_ablation_gate`），为 `han_local` 重复抑制与 `epoch_window_shifts`/`allow_extra_window` 小预算对照提供防碰撞契约与保守晋级门禁，[合成回归](tests/test_colab_ablation_plan.py) 52 项通过。冻结训练源、数据与检查点未动；离线单元测试不替代真实 T4 训练、双域验证或语义质量验收。
