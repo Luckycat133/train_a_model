@@ -112,7 +112,9 @@ class PackedDataset(BaseDataset):
         """
         for field in ["text", "content", "body", "document"]:
             if field in item and isinstance(item[field], str):
-                return item[field].strip()
+                text = item[field].strip()
+                if text:
+                    return text
 
         if "title" in item:
             return str(item.get("title", "")).strip()
@@ -470,7 +472,8 @@ class DynamicPackingDataset(BaseDataset):
             for field in ["text", "content", "body"]:
                 if field in item and isinstance(item[field], str):
                     text = item[field].strip()
-                    break
+                    if text:
+                        break
 
             if text:
                 tokens = self._tokenize_text(text)
