@@ -668,3 +668,39 @@ def run_all_tests():
 
 if __name__ == "__main__":
     run_all_tests()
+
+
+def test_tracker_same_second_keeps_prior_experiment_and_config(tmp_path, monkeypatch):
+    """Same-name runs can start quickly without replacing either record."""
+    class FrozenTime(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 12, 18, 15, 25)
+
+    monkeypatch.setattr("src.experiments.tracker.datetime", FrozenTime)
+    tracker = ExperimentTracker(experiment_dir=tmp_path)
+    first = tracker.create_experiment("same name", {"epochs": 2})
+    first_cfg = tmp_path / first.experiment_id / "config.json"
+    tracker.log_metrics(first.experiment_id, {"loss": 0.5}, step=1)
+    before = first_cfg.read_bytes()
+    second = tracker.create_experiment("same name", {"epochs": 3})
+
+    assert second.experiment_id != first.experiment_id
+    assert first_cfg.read_bytes() == before
+    reloaded = ExperimentTracker(experiment_dir=tmp_path)
+    assert reloaded.get_experiment(first.experiment_id).metrics == {"loss": [0.5]}
+    assert reloaded.get_experiment(second.experiment_id).config == {"epochs": 3}
+
+
+def test_tracker_preserves_unindexed_run_directory(tmp_path, monkeypatch):
+    tracker = ExperimentTracker(experiment_dir=tmp_path)
+    orphan = tmp_path / "recorded-id"
+    orphan.mkdir()
+    orphan.joinpath("config.json").write_bytes(b'{"epochs": 99}')
+    monkeypatch.setattr(tracker, "_generate_experiment_id", lambda _name: "recorded-id")
+
+    run = tracker.create_experiment("new trial", {"epochs": 1})
+
+    assert run.experiment_id != orphan.name
+    assert orphan.joinpath("config.json").read_bytes() == b'{"epochs": 99}'
+    assert json.loads((tmp_path / run.experiment_id / "config.json").read_bytes()) == {"epochs": 1}

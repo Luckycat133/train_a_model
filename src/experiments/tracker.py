@@ -161,7 +161,24 @@ class ExperimentTracker:
         Returns:
             Created Experiment instance.
         """
-        experiment_id = self._generate_experiment_id(name)
+        # Validate serialization before reserving a directory or changing the index.
+        config_json = json.dumps(config, indent=2, ensure_ascii=False)
+        base_id = self._generate_experiment_id(name)
+        suffix = 0
+        while True:
+            experiment_id = f"{base_id}_{suffix}" if suffix else base_id
+            suffix += 1
+            if experiment_id in self.experiments:
+                continue
+            exp_dir = self.experiment_dir / experiment_id
+            try:
+                exp_dir.mkdir()
+            except FileExistsError:
+                # Keep existing evidence even when the directory is not indexed.
+                continue
+            break
+
+        (exp_dir / "config.json").write_text(config_json, encoding="utf-8")
 
         experiment = Experiment(
             experiment_id=experiment_id,
@@ -176,13 +193,6 @@ class ExperimentTracker:
         self.experiments[experiment_id] = experiment
         self.current_experiment = experiment
         self._save_index()
-
-        exp_dir = self.experiment_dir / experiment_id
-        exp_dir.mkdir(parents=True, exist_ok=True)
-
-        config_file = exp_dir / "config.json"
-        with open(config_file, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2, ensure_ascii=False)
 
         return experiment
 
