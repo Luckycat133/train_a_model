@@ -833,3 +833,45 @@ def test_tracker_index_failed_replace_keeps_closed_snapshot_and_prior_bytes(tmp_
             tracker.start_experiment(run.experiment_id)
     assert set(tmp_path.iterdir()) == original_entries
     assert index.read_bytes() == before
+
+
+def test_nested_overrides_survive_named_roundtrip(tmp_path):
+    """Updating one leaf must not promote its parent over the whole section."""
+    manager = ConfigManager(config_dir=tmp_path)
+    source = manager.create_default_config()
+    source.optimizer["properties"] = {"clip": 1.0, "precision": "fp32"}
+    baseline = source.to_dict()
+    assert manager.save_config("base", source)
+    cfg = manager.create_experiment_config("base", {
+        "optimizer.properties.clip": 0.75, "optimizer.lr": 0.025,
+        "custom.metrics.validation.source": "held-out",
+        "custom.metrics.validation.interval": 20,
+    })
+    expected = source.to_dict()
+    expected["optimizer"]["properties"]["clip"] = 0.75
+    expected["optimizer"]["lr"] = 0.025
+    expected["custom"] = {"metrics": {"validation": {"source": "held-out", "interval": 20}}}
+    assert cfg.to_dict() == expected
+    assert manager.save_config("adjusted", cfg)
+    assert manager.load_config("adjusted").to_dict() == expected
+    assert manager.load_config("base").to_dict() == baseline
+
+
+def test_whole_section_override_does_not_nest_other_sections():
+    config = HyperparameterConfig(model={"d_model": 512}, custom={"note": "base"})
+    replacement = {"d_model": 768, "flags": ["cpu"]}
+    config.set("model", replacement)
+    assert config.model == replacement
+    assert config.custom == {"note": "base"}
+    replacement["flags"].append("external edit")
+    assert config.model["flags"] == ["cpu"]
+
+
+def test_invalid_override_does_not_publish_a_partial_section():
+    config = HyperparameterConfig(training={"optimizer": "adam", "epochs": 5})
+    before = config.to_dict()
+    with pytest.raises(TypeError):
+        config.set("training.optimizer.lr", 0.1)
+    with pytest.raises(TypeError):
+        config.set("training", 42)
+    assert config.to_dict() == before

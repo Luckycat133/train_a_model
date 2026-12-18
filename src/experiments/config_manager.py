@@ -72,30 +72,26 @@ class HyperparameterConfig:
             key: 配置键，支持点分隔的路径
             value: 配置值
         """
-        parts = key.split(".")
-        current = self.to_dict()
+        section, *path = key.split(".")
+        if section not in self.__dataclass_fields__:
+            return  # Keep the existing behavior for unknown top-level sections.
 
-        for part in parts[:-1]:
-            if part not in current:
-                current[part] = {}
-            current = current[part]
+        if not path:
+            if not isinstance(value, dict):
+                raise TypeError(f"Configuration section {section!r} must be a dictionary")
+            setattr(self, section, copy.deepcopy(value))
+            return
 
-        current[parts[-1]] = value
-
-        if parts[0] == "model":
-            self.model = current
-        elif parts[0] == "training":
-            self.training = current
-        elif parts[0] == "data":
-            self.data = current
-        elif parts[0] == "optimizer":
-            self.optimizer = current
-        elif parts[0] == "scheduler":
-            self.scheduler = current
-        elif parts[0] == "augmentation":
-            self.augmentation = current
-        elif parts[0] == "custom":
-            self.custom = current
+        # A leaf's immediate parent is not the entire section. Keep the root
+        # while traversing, then commit only after the update succeeds.
+        root = copy.deepcopy(getattr(self, section))
+        current = root
+        for part in path[:-1]:
+            current = current.setdefault(part, {})
+            if not isinstance(current, dict):
+                raise TypeError(f"Cannot descend through a non-dictionary in {key!r}")
+        current[path[-1]] = copy.deepcopy(value)
+        setattr(self, section, root)
 
     def flatten(self) -> Dict[str, Any]:
         """将嵌套配置展平为单层字典。"""
