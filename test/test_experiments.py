@@ -753,3 +753,83 @@ else:
         cwd=Path(__file__).resolve().parents[1],
         check=True,
     )
+
+
+@pytest.mark.parametrize("has_index", [True, False])
+def test_tracker_index_partial_write_does_not_publish(tmp_path, monkeypatch, has_index):
+    tracker = ExperimentTracker(str(tmp_path))
+    index = tmp_path / "experiments_index.json"
+    if has_index:
+        old = tracker.create_experiment("saved", {"note": "保留"})
+        before = index.read_bytes()
+    original_entries = set(tmp_path.iterdir())
+
+    def interrupted_dump(data, stream, **kwargs):
+        stream.write('{"experiments": [')
+        raise OSError("simulated disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("src.experiments.tracker.json.dump", interrupted_dump)
+        with pytest.raises(OSError, match="disk full"):
+            if has_index:
+                tracker.start_experiment(old.experiment_id)
+            else:
+                tracker._save_index()
+
+    assert set(tmp_path.iterdir()) == original_entries
+    if has_index:
+        assert index.read_bytes() == before
+        assert ExperimentTracker(str(tmp_path)).get_experiment(old.experiment_id).config == old.config
+    else:
+        assert not index.exists()
+    tracker._save_index()   # A subsequent successful save still produces a valid index.
+    assert json.loads(index.read_text(encoding="utf-8"))["experiments"] == [
+        run.to_dict() for run in tracker.experiments.values()
+    ]
+
+
+def test_tracker_index_preserves_existing_mode_and_symlink(tmp_path):
+    tracker = ExperimentTracker(str(tmp_path))
+    run = tracker.create_experiment("saved", {})
+    index = tmp_path / "experiments_index.json"
+    actual = tmp_path / "stored-index.json"
+    index.rename(actual)
+    actual.chmod(0o640)
+    index.symlink_to(actual.name)
+    tracker.start_experiment(run.experiment_id)
+    assert index.is_symlink()
+    assert actual.stat().st_mode & 0o777 == 0o640
+    restored = ExperimentTracker(str(tmp_path)).get_experiment(run.experiment_id)
+    assert restored.status == ExperimentStatus.RUNNING
+
+
+def test_tracker_refuses_to_split_hard_linked_index(tmp_path):
+    tracker = ExperimentTracker(str(tmp_path))
+    run = tracker.create_experiment("saved", {})
+    index = tmp_path / "experiments_index.json"
+    alias = tmp_path / "linked-index.json"
+    os.link(index, alias)
+    before = index.read_bytes()
+    with pytest.raises(OSError, match="hard-linked"):
+        tracker.start_experiment(run.experiment_id)
+    assert index.samefile(alias) and alias.read_bytes() == before
+
+
+def test_tracker_index_failed_replace_keeps_closed_snapshot_and_prior_bytes(tmp_path, monkeypatch):
+    tracker = ExperimentTracker(str(tmp_path))
+    run = tracker.create_experiment("saved", {})
+    index = tmp_path / "experiments_index.json"
+    before = index.read_bytes()
+    original_entries = set(tmp_path.iterdir())
+
+    def failed_replace(staged, target):
+        assert target == index
+        assert json.loads(staged.read_text(encoding="utf-8"))["experiments"][0]["status"] == "running"
+        raise PermissionError("simulated replace failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("src.experiments.tracker.os.replace", failed_replace)
+        with pytest.raises(PermissionError, match="replace failure"):
+            tracker.start_experiment(run.experiment_id)
+    assert set(tmp_path.iterdir()) == original_entries
+    assert index.read_bytes() == before

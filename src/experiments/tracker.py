@@ -8,6 +8,8 @@ import json
 import os
 import hashlib
 import shutil
+import stat
+from tempfile import TemporaryDirectory
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -132,8 +134,26 @@ class ExperimentTracker:
                 exp.to_dict() for exp in self.experiments.values()
             ]
         }
-        with open(index_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        # Stage beside the destination: a partial JSON write must never replace
+        # the only complete index. Resolve a configured symlink, not the link itself.
+        target = index_file.resolve()
+        try:
+            existing = target.stat()
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1:
+                raise OSError(f"Cannot atomically update non-regular or hard-linked index: {target}")
+            if not os.access(target, os.W_OK):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), target)
+
+        with TemporaryDirectory(dir=target.parent, prefix=".experiment-index-") as work:
+            staged = Path(work) / "index.json"
+            with staged.open("x", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            if existing is not None:
+                staged.chmod(stat.S_IMODE(existing.st_mode))
+            os.replace(staged, target)
 
     def _generate_experiment_id(self, name: str) -> str:
         """Generate unique experiment ID."""
