@@ -54,5 +54,51 @@ class MergeInvalidInputTest(unittest.TestCase):
         self.check_input(b'\xff\n')
 
 
+class MergeRatioOverrideTest(unittest.TestCase):
+    """A bad manual selection must not replace yesterday's corpus and summary."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.src = self.root / "input"
+        self.dst = self.root / "output"
+        self.src.mkdir()
+        self.dst.mkdir()
+        (self.src / "a.jsonl").write_text(
+            '{"category":"poetry","text":"甲"}\n{"category":"prose","text":"乙"}\n',
+            encoding="utf-8",
+        )
+
+    def run_cli(self, *ratios):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "--input", str(self.src), "--output",
+             str(self.dst), "--ratios", *ratios],
+            cwd=self.root, capture_output=True, text=True,
+        )
+
+    def test_invalid_manual_selections_preserve_both_outputs(self):
+        old = {"merged.jsonl": b'{"text":"original"}\n', "merge_summary.json": b'{"total":1}\n'}
+        for tokens in (
+            ["poetry"], ["poetry:1", "prose"], [":1"], ["poetry:"], ["poetry:1:2"],
+            ["poetry:x"], ["poetry:1", "poetry:0"], ["poetry:-1"], ["poetry:0"],
+            ["poetry:nan"], ["poetry:inf"], ["poetry:1e308", "prose:1e308"],
+            ["poerty:1"], ["poetry:0", "poerty:1"],
+        ):
+            with self.subTest(tokens=tokens):
+                for name, contents in old.items():
+                    (self.dst / name).write_bytes(contents)
+                result = self.run_cli(*tokens)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("--ratios", result.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in self.dst.iterdir()}, old)
+
+    def test_valid_weight_and_zero_exclusion_still_merge(self):
+        result = self.run_cli("poetry:2", "prose:0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((self.dst / "merged.jsonl").read_bytes())["text"], "甲")
+        self.assertEqual(json.loads((self.dst / "merge_summary.json").read_bytes())["total"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

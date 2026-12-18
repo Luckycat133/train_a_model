@@ -161,6 +161,27 @@ class DataMerger:
         return merged
 
 
+def parse_ratio_overrides(tokens: List[str]) -> Dict[str, float]:
+    """Parse every manual weight; never run a merge on a partial selection."""
+    ratios = {}
+    for token in tokens:
+        name, sep, raw_weight = token.partition(':')
+        name = name.strip()
+        if not sep or not name or name in ratios:
+            raise ValueError(f"无效或重复的类别比例: {token!r} (需要 category:ratio)")
+        try:
+            weight = float(raw_weight)
+        except ValueError as exc:
+            raise ValueError(f"无效比例: {token!r}") from exc
+        if not math.isfinite(weight) or weight < 0:
+            raise ValueError(f"比例必须是有限非负数: {token!r}")
+        ratios[name] = weight
+    total = sum(ratios.values())
+    if not 0 < total < math.inf:
+        raise ValueError("比例之和必须是有限正数")
+    return ratios
+
+
 def load_merge_config(config_path: str = "config/merge_config.yaml") -> Dict:
     """加载合并配置"""
     try:
@@ -217,11 +238,12 @@ def main():
 
     if args.mode == 'ratio':
         if args.ratios:
-            ratios = {}
-            for r in args.ratios:
-                if ':' in r:
-                    cat, ratio = r.split(':')
-                    ratios[cat.strip()] = float(ratio.strip())
+            try:
+                ratios = parse_ratio_overrides(args.ratios)
+            except ValueError as exc:
+                parser.error(f"--ratios: {exc}")
+            if not any(ratios.get(category, 0) > 0 for category in category_data):
+                parser.error("--ratios: 所有正权重类别均未在输入数据中找到")
         else:
             config = load_merge_config(args.config)
             ratios = config.get('default_ratios', {})
