@@ -125,6 +125,61 @@ class MergeRatioOverrideTest(unittest.TestCase):
         self.assertEqual(json.loads((self.dst / "merged.jsonl").read_bytes())["text"], "甲")
         self.assertEqual(json.loads((self.dst / "merge_summary.json").read_bytes())["total"], 1)
 
+    def run_config(self, contents, *extra):
+        path = self.root / "weights.yaml"
+        path.write_text(contents, encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "--input", str(self.src), "--output",
+             str(self.dst), "--config", str(path), *extra],
+            cwd=self.root, capture_output=True, text=True,
+        )
+
+    def test_invalid_config_cannot_replace_existing_dataset(self):
+        old = {"merged.jsonl": b'{"text":"keep"}\n', "merge_summary.json": b'{"total":1}\n'}
+        for config in (
+            "other_setting: 1", "default_ratios: {}", "default_ratios: {poerty: 1}",
+            "default_ratios: {poetry: 0, poerty: 1}", "default_ratios: {poetry: 0}",
+            "default_ratios: {poetry: -1}", "default_ratios: {poetry: true}",
+            "default_ratios: {poetry: .nan}", "default_ratios: {poetry: .inf}",
+            "default_ratios: []", "[]", "default_ratios: [",
+            "default_ratios: {poetry: 1.0e+308, prose: 1.0e+308}",
+        ):
+            with self.subTest(config=config):
+                for name, contents in old.items():
+                    (self.dst / name).write_bytes(contents)
+                result = self.run_config(config)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("--config", result.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in self.dst.iterdir()}, old)
+
+    def test_only_implicit_missing_config_can_fall_back(self):
+        (self.src / "a.jsonl").write_text(
+            '{"category":"classical","text":"甲"}\n' * 10, encoding="utf-8")
+        command = [sys.executable, str(SCRIPT), "--input", str(self.src), "--output", str(self.dst)]
+        implicit = subprocess.run(command, cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(implicit.returncode, 0, implicit.stderr)
+        self.assertEqual(json.loads((self.dst / "merge_summary.json").read_bytes())["total"], 4)
+        # Preserve even noncanonical archived outputs byte for byte on a typo.
+        original = {"merged.jsonl": b'{"archived":1}\n', "merge_summary.json": b'{ "total": 1 }'}
+        for name, data in original.items():
+            (self.dst / name).write_bytes(data)
+        explicit = subprocess.run([*command, "--config", "missing.yaml"], cwd=self.root,
+                                  capture_output=True, text=True)
+        self.assertEqual(explicit.returncode, 2, explicit.stderr)
+        self.assertIn("missing.yaml", explicit.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in self.dst.iterdir()}, original)
+
+    def test_valid_config_and_manual_precedence(self):
+        for config, extra, expected in (
+            ("default_ratios: {poetry: 2, prose: 0}", [], "甲"),
+            ("invalid: ignored", ["--ratios", "prose:1"], "乙"),
+        ):
+            with self.subTest(config=config):
+                result = self.run_config(config, *extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads((self.dst / "merged.jsonl").read_bytes())["text"], expected)
+                self.assertEqual(json.loads((self.dst / "merge_summary.json").read_bytes())["total"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

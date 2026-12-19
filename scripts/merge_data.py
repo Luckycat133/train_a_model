@@ -188,21 +188,34 @@ def parse_ratio_overrides(tokens: List[str]) -> Dict[str, float]:
             weight = float(raw_weight)
         except ValueError as exc:
             raise ValueError(f"无效比例: {token!r}") from exc
-        if not math.isfinite(weight) or weight < 0:
-            raise ValueError(f"比例必须是有限非负数: {token!r}")
         ratios[name] = weight
+    return validate_ratio_weights(ratios)
+
+
+def validate_ratio_weights(ratios: Dict[str, float]) -> Dict[str, float]:
+    """Use the same weight contract for YAML and manual ratio selections."""
+    if not isinstance(ratios, dict):
+        raise ValueError("default_ratios 必须是类别到权重的映射")
+    for name, weight in ratios.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"无效的类别名称: {name!r}")
+        # YAML booleans are ints in Python; 'yes' must not select a corpus.
+        if type(weight) not in (int, float) or not 0 <= weight < math.inf:
+            raise ValueError(f"{name}: 比例必须是有限非负数")
     total = sum(ratios.values())
     if not 0 < total < math.inf:
         raise ValueError("比例之和必须是有限正数")
     return ratios
 
 
-def load_merge_config(config_path: str = "config/merge_config.yaml") -> Dict:
+def load_merge_config(config_path: str = "config/merge_config.yaml", *, allow_missing: bool = True) -> Dict:
     """加载合并配置"""
     try:
         with open(config_path, 'r', encoding='utf-8') as f:
             return yaml.safe_load(f)
     except FileNotFoundError:
+        if not allow_missing:
+            raise
         logger.warning(f"配置文件不存在: {config_path}，使用默认配置")
         return {
             'default_ratios': {
@@ -218,7 +231,7 @@ def main():
     parser = argparse.ArgumentParser(description='灵猫墨韵 - 数据合并工具')
     parser.add_argument('--input', default='dataset/processed', help='处理后数据目录')
     parser.add_argument('--output', default='dataset/merged', help='合并输出目录')
-    parser.add_argument('--config', default='config/merge_config.yaml', help='合并配置文件')
+    parser.add_argument('--config', help='合并配置文件（默认：config/merge_config.yaml）')
     parser.add_argument('--mode', choices=['ratio', 'balanced', 'all'],
                         default='ratio', help='合并模式')
     parser.add_argument('--total-target', type=int, help='目标总数据量')
@@ -267,11 +280,18 @@ def main():
                 ratios = parse_ratio_overrides(args.ratios)
             except ValueError as exc:
                 parser.error(f"--ratios: {exc}")
-            if not any(ratios.get(category, 0) > 0 for category in category_data):
-                parser.error("--ratios: 所有正权重类别均未在输入数据中找到")
         else:
-            config = load_merge_config(args.config)
-            ratios = config.get('default_ratios', {})
+            config_path = args.config if args.config is not None else 'config/merge_config.yaml'
+            try:
+                config = load_merge_config(config_path, allow_missing=args.config is None)
+                if not isinstance(config, dict):
+                    raise ValueError("合并配置必须是映射")
+                ratios = validate_ratio_weights(config.get('default_ratios'))
+            except (OSError, ValueError, OverflowError, yaml.YAMLError) as exc:
+                parser.error(f"--config {config_path}: {exc}")
+        if not any(ratios.get(category, 0) > 0 for category in category_data):
+            option = "--ratios" if args.ratios else f"--config {config_path}"
+            parser.error(f"{option}: 所有正权重类别均未在输入数据中找到")
 
         logger.info(f"\n使用比例合并模式: {ratios}")
 
