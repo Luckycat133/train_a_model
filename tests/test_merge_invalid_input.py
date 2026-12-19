@@ -27,8 +27,8 @@ class MergeInvalidInputTest(unittest.TestCase):
                        "--output", str(output), "--mode", "all"]
             failed = subprocess.run(command, cwd=root, capture_output=True, text=True)
             self.assertNotEqual(failed.returncode, 0, failed.stdout)
-            self.assertIn("sample.jsonl:2", failed.stdout + failed.stderr)
             self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()}, original)
+            self.assertIn("sample.jsonl:2", failed.stdout + failed.stderr)
             shard.write_bytes(valid + b'\n{"category":"example","text":"second","meta":{"scores":[-0.25,1e30]}}\n')
             succeeded = subprocess.run(command, cwd=root, capture_output=True, text=True)
             self.assertEqual(succeeded.returncode, 0, succeeded.stderr)
@@ -46,6 +46,24 @@ class MergeInvalidInputTest(unittest.TestCase):
             with self.subTest(value=value):
                 # Nested metadata can leak into the merged corpus too.
                 self.check_input(b'{"text":"second","meta":{"scores":[' + value + b']}}\n')
+
+    def test_unpaired_surrogate_keeps_previous_corpus_and_summary(self):
+        for row in (br'{"text":"\ud800"}', br'{"meta":[{"\uDFFF":"bad key"}]}'):
+            with self.subTest(row=row):
+                self.check_input(row + b'\n')
+
+    def test_valid_surrogate_pair_and_literal_escape_round_trip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "ok.jsonl").write_bytes(
+                br'{"text":"\ud83c\udf3f","literal":"\\ud800"}' + b'\n')
+            output = root / "output"
+            result = subprocess.run([sys.executable, str(SCRIPT), "--input", str(root),
+                                     "--output", str(output), "--mode", "all"],
+                                    cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads((output / "merged.jsonl").read_bytes()),
+                             {"text": "🌿", "literal": r"\ud800"})
 
     def test_non_object(self):
         self.check_input(b'["text"]\n')

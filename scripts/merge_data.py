@@ -69,6 +69,10 @@ class DataMerger:
                         parse_constant=_reject_nonfinite_constant,
                         parse_float=_parse_finite_float,
                     )
+                    # Strict UTF-8 decoding cannot catch isolated surrogates hidden in
+                    # JSON escapes. Validate the decoded record before opening outputs.
+                    if "\\ud" in line or "\\uD" in line:
+                        json.dumps(item, ensure_ascii=False).encode("utf-8")
                 except ValueError as exc:
                     raise ValueError(f"{file_path}:{line_number}: {exc}") from exc
                 if not isinstance(item, dict):
