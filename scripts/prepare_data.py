@@ -10,6 +10,8 @@ import re
 import json
 import hashlib
 import argparse
+from bisect import bisect_left
+from itertools import accumulate
 import logging
 from pathlib import Path
 from typing import Dict, List, Set, Optional, Tuple
@@ -131,6 +133,16 @@ class DataCleaner:
                 stats['filtered'] += 1
 
         return filtered, stats
+
+
+def _nearest_group_boundary(offsets: List[int], target: int) -> int:
+    """Return a group index; on a tie give the whole group to the earlier split."""
+    right = bisect_left(offsets, target)
+    if right == len(offsets):
+        return right - 1
+    if right and target - offsets[right - 1] < offsets[right] - target:
+        return right - 1
+    return right
 
 
 class DataPreparer:
@@ -267,7 +279,7 @@ class DataPreparer:
             'dialogue': '对话'
         }
 
-        all_data = []
+        by_content: Dict[str, List[Dict]] = {}
 
         for input_file in tqdm(json_files, desc="处理文件"):
             category = "general"
@@ -291,27 +303,32 @@ class DataPreparer:
 
             with open(output_file, 'r', encoding='utf-8') as f:
                 for line in f:
-                    all_data.append(json.loads(line))
+                    item = json.loads(line)
+                    # The same normalized text may carry distinct source metadata.
+                    # Keep every emitted row, but never evaluate on training text.
+                    by_content.setdefault(item['content'], []).append(item)
 
-        random.shuffle(all_data)
-
-        total_size = len(all_data)
+        groups = list(by_content.values())
+        del by_content
+        random.shuffle(groups)
+        offsets = [0, *accumulate(map(len, groups))]
+        total_size = offsets[-1]
         train_size = int(total_size * train_ratio)
         val_size = int(total_size * val_ratio)
-
-        train_data = all_data[:train_size]
-        val_data = all_data[train_size:train_size + val_size]
-        test_data = all_data[train_size + val_size:]
+        train_end = _nearest_group_boundary(offsets, train_size)
+        val_end = _nearest_group_boundary(offsets, train_size + val_size)
 
         split_stats = {}
-
-        for split_name, split_data in [('train', train_data), ('val', val_data), ('test', test_data)]:
+        for split_name, start, end in (
+            ('train', 0, train_end), ('val', train_end, val_end), ('test', val_end, len(groups))
+        ):
             split_file = self.output_dir / f"{split_name}.jsonl"
             with open(split_file, 'w', encoding='utf-8') as f:
-                for item in split_data:
-                    f.write(json.dumps(item, ensure_ascii=False) + '\n')
-            split_stats[split_name] = len(split_data)
-            logger.info(f"生成 {split_name} 集: {len(split_data)} 条数据 -> {split_file}")
+                for index in range(start, end):
+                    for item in groups[index]:
+                        f.write(json.dumps(item, ensure_ascii=False) + '\n')
+            split_stats[split_name] = offsets[end] - offsets[start]
+            logger.info(f"生成 {split_name} 集: {split_stats[split_name]} 条数据 -> {split_file}")
 
         summary = {
             'total_processed': total_size,
