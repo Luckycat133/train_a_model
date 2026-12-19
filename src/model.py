@@ -32,8 +32,7 @@ TORCH_AVAILABLE = torch is not None
 
 from src.config import (
     DEFAULT_D_MODEL, DEFAULT_DIM_FEEDFORWARD, DEFAULT_DROPOUT, DEFAULT_MAX_LEN, DEFAULT_NHEAD,
-    DEFAULT_NUM_LAYERS, MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS, SWA_WINDOW_SIZE, USE_FLASH_ATTENTION,
-    USE_SLIDING_WINDOW, USE_WEIGHT_TYING
+    DEFAULT_NUM_LAYERS, MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS, SWA_WINDOW_SIZE, USE_SLIDING_WINDOW, USE_WEIGHT_TYING
 )
 from src.model_config import ModelArchitectureConfig
 
@@ -50,6 +49,21 @@ from src.model_layers import (
     _to_additive_mask,
     _validate_and_reshape_mask,
 )
+
+__all__ = [
+    "MoELayer",
+    "ModernAttention",
+    "ModernTransformerBlock",
+    "MultiHeadLatentAttention",
+    "PositionalEncoding",
+    "RotaryEmbedding",
+    "SimpleTransformer",
+    "SwiGLUFFN",
+    "TORCH_AVAILABLE",
+    "_masked_attention_weights",
+    "_to_additive_mask",
+    "_validate_and_reshape_mask",
+]
 
 class SimpleTransformer(nn.Module):
     """Causal Transformer language model supporting decoupled ``ModelArchitectureConfig``."""

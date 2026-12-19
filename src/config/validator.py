@@ -8,11 +8,48 @@ import os
 import sys
 import yaml
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 import logging
 
 try:
     from pydantic import ValidationError
+    HAS_PYDANTIC = True
+except ImportError:
+    HAS_PYDANTIC = False
+
+    class ValidationError(Exception):
+        """Fallback validation error when pydantic is not installed."""
+
+        def __init__(self, errors: Optional[List[Dict[str, Any]]] = None, message: str = "Validation failed"):
+            super().__init__(message)
+            self._errors = errors or [{"loc": (), "msg": message}]
+
+        def errors(self) -> List[Dict[str, Any]]:
+            return self._errors
+
+
+def _make_fallback_schema_class(name: str, defaults: Dict[str, Any]):
+    """Create a lightweight fallback config class when pydantic is unavailable."""
+
+    class _FallbackConfig:
+        def __init__(self, **kwargs: Any):
+            merged = dict(defaults)
+            merged.update(kwargs)
+            for k, v in merged.items():
+                setattr(self, k, v)
+
+        def to_trainer_kwargs(self) -> Dict[str, Any]:
+            return {}
+
+        def to_model_kwargs(self) -> Dict[str, Any]:
+            return {}
+
+    _FallbackConfig.__name__ = name
+    _FallbackConfig.__qualname__ = name
+    return _FallbackConfig
+
+
+try:
     from src.config.schema import (
         ExperimentConfig,
         PretrainConfig,
@@ -23,16 +60,93 @@ try:
         DatasetConfig,
     )
 except ImportError:
-    sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-    from src.config.schema import (
-        ExperimentConfig,
-        PretrainConfig,
-        SFTConfig,
-        RLExperimentConfig,
-        ModelConfig,
-        TrainingConfig,
-        DatasetConfig,
-    )
+    try:
+        sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+        from src.config.schema import (
+            ExperimentConfig,
+            PretrainConfig,
+            SFTConfig,
+            RLExperimentConfig,
+            ModelConfig,
+            TrainingConfig,
+            DatasetConfig,
+        )
+    except ImportError:
+        ModelConfig = _make_fallback_schema_class(
+            "ModelConfig",
+            {
+                "d_model": 768,
+                "nhead": 12,
+                "num_layers": 12,
+                "dim_feedforward": 3072,
+                "dropout": 0.1,
+                "max_len": 1024,
+                "vocab_size": 50000,
+                "num_kv_heads": None,
+                "head_dim": 64,
+                "use_weight_tying": True,
+                "use_sliding_window": False,
+                "swa_window_size": 512,
+                "use_mla": False,
+                "mla_latent_dim": 128,
+                "mla_num_latent_heads": 4,
+                "use_moe": False,
+                "num_experts": 8,
+                "top_k": 2,
+                "mode": "modern",
+            },
+        )
+        TrainingConfig = _make_fallback_schema_class(
+            "TrainingConfig",
+            {
+                "context_length": 512,
+                "batch_size": 8,
+                "learning_rate": 5e-5,
+                "epochs": 10,
+                "accumulation_steps": 4,
+                "max_grad_norm": 1.0,
+                "weight_decay": 0.01,
+                "checkpoint_every": 1,
+                "warmup_steps": 1000,
+                "total_training_steps": 10000,
+                "min_lr_ratio": 0.1,
+                "label_smoothing": 0.1,
+                "use_amp": True,
+                "use_compile": False,
+                "use_gradient_checkpointing": False,
+                "gradient_checkpointing_ratio": 1.0,
+                "log_stats_interval": 100,
+            },
+        )
+        DatasetConfig = _make_fallback_schema_class(
+            "DatasetConfig",
+            {
+                "stride": 256,
+                "max_chunks": None,
+                "memmap_threshold": 10000000,
+                "batch_load_size": 100,
+                "sample_array_init_size": 1000,
+                "train_file": None,
+                "test_file": None,
+                "val_file": None,
+                "data_format": "text",
+            },
+        )
+        ExperimentConfig = _make_fallback_schema_class(
+            "ExperimentConfig",
+            {
+                "version": "0.8.5",
+                "experiment_name": None,
+                "seed": 42,
+                "tags": [],
+                "model": ModelConfig(),
+                "training": TrainingConfig(),
+                "dataset": DatasetConfig(),
+            },
+        )
+        PretrainConfig = ExperimentConfig
+        SFTConfig = ExperimentConfig
+        RLExperimentConfig = ExperimentConfig
 
 logger = logging.getLogger("LingmaoMoyun.Validator")
 
@@ -101,7 +215,20 @@ class ConfigValidator:
             Tuple of (is_valid, validated_config, error_messages).
         """
         errors = []
-        
+
+        if not HAS_PYDANTIC:
+            model_cfg = config_dict.get("model")
+            if isinstance(model_cfg, dict) and "d_model" in model_cfg:
+                if not isinstance(model_cfg["d_model"], int) or isinstance(model_cfg["d_model"], bool):
+                    errors.append("model.d_model: must be an integer")
+                    return False, None, errors
+            try:
+                config = config_class(**config_dict)
+                return True, config, errors
+            except Exception as e:
+                errors.append(str(e))
+                return False, None, errors
+
         try:
             config = config_class(**config_dict)
             return True, config, errors
@@ -118,7 +245,7 @@ class ConfigValidator:
                 try:
                     config = config_class(**config_dict, strict=False)
                     return True, config, errors
-                except:
+                except Exception:
                     return False, None, errors
         
         except Exception as e:

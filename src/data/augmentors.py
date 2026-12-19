@@ -13,10 +13,9 @@
 """
 
 import random
-import re
 import json
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 from collections import defaultdict
 import copy
 
@@ -163,8 +162,6 @@ class SynonymReplacer:
 
         num_replacements = min(len(candidates), max_replacements)
         selected = random.sample(candidates, num_replacements)
-
-        selected_indices = {idx for idx, _, _ in selected}
 
         for idx, word, synonyms in selected:
             new_synonym = random.choice(synonyms)
@@ -803,7 +800,7 @@ if __name__ == "__main__":
     )
 
     stats = augmentor.get_stats()
-    print(f"\n增强统计：")
+    print("\n增强统计：")
     print(f"  输入样本: {stats['total_input']}")
     print(f"  输出样本: {stats['total_output']}")
     print(f"  同义词替换: {stats['synonym_replaced']}")

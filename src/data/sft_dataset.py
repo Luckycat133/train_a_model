@@ -5,13 +5,11 @@
 支持不同角色和特殊标记的处理。
 """
 
-import re
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
-import numpy as np
 
 try:
     import torch
@@ -402,7 +400,6 @@ class SFTDataset(BaseDataset):
         """
         prompt_parts = []
         response_parts = []
-        current_role = None
 
         for msg in messages:
             role = msg.get("role", "user")
@@ -412,19 +409,16 @@ class SFTDataset(BaseDataset):
                 formatted = self.chat_template.format_turn(role, content)
                 part_tokens = self._tokenize_text(formatted)
                 prompt_parts.extend(part_tokens)
-                current_role = "system"
 
             elif role == "user":
                 formatted = self.chat_template.format_turn(role, content)
                 part_tokens = self._tokenize_text(formatted)
                 prompt_parts.extend(part_tokens)
-                current_role = "user"
 
             elif role == "assistant":
                 formatted = self.chat_template.format_turn(role, content)
                 part_tokens = self._tokenize_text(formatted)
                 response_parts.extend(part_tokens)
-                current_role = "assistant"
 
         if len(prompt_parts) == 0:
             return [], tokens

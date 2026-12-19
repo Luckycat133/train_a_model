@@ -14,7 +14,7 @@ from src.data.cleaners import CleaningPipeline, DataCleaner, QualityFilter, Text
 from src.data.formatters import DialogueFormatter, JSONLFormatter
 from src.evaluation.open_evaluator import OpenEndedEvaluator, ReferenceFreeEvaluator
 from src.model import SimpleTransformer
-from src.trainer import _atomic_torch_save, train_model
+from src.trainer import _atomic_torch_save
 from src.training.base_trainer import BaseTrainer, TrainingConfig
 from src.training.runtime import atomic_torch_save, build_adamw_param_groups, resolve_device, unwrap_logits
 

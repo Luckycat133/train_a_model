@@ -8,9 +8,8 @@ import time
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 from dataclasses import dataclass, field, asdict
-from collections import defaultdict
 
 import numpy as np
 
@@ -429,7 +428,6 @@ class MetricsLogger:
         summary_metrics: Optional[Dict[str, Any]] = None,
     ) -> None:
         """保存指标到文件。"""
-        metrics_file = self.log_dir / "metrics.json"
         history_file = self.log_dir / "metrics_history.json"
 
         history_data = self.metrics_history.to_dict()

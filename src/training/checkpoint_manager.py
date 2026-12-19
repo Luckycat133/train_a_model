@@ -6,19 +6,15 @@ precision and distributed execution require their own hardware validation.
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 import glob
 import json
-import math
 import os
 from pathlib import Path
 import re
-import signal
 from tempfile import TemporaryDirectory
-import time
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 
 from src.config import (
     DEFAULT_ACCUMULATION_STEPS, DEFAULT_BATCH_SIZE, DEFAULT_CHECKPOINT_EVERY, DEFAULT_CONTEXT_LENGTH,
@@ -30,18 +26,15 @@ from src.config import (
 from src.logger import get_logger
 from src.model_config import ModelArchitectureConfig
 from src.training.runtime import (
-    atomic_torch_save, build_adamw_optimizer, clip_and_step_optimizer, prepare_device_batch,
-    record_step_metrics, resolve_device, sha256_file
+    atomic_torch_save, sha256_file
 )
 
 try:
     import torch
     import torch.nn as nn
-    from torch import autocast
     from torch.amp import GradScaler
     from torch.optim import Optimizer
     from torch.optim.lr_scheduler import LambdaLR
-    from torch.utils.data import DataLoader
 except Exception:  # pragma: no cover
     torch = None
     nn = None

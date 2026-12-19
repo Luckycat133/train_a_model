@@ -168,3 +168,16 @@ def test_numpy_rows_do_not_enable_previously_unsupported_dtypes(evaluator, dtype
     mask = [np.array([0, 1, 1], dtype=dtype)]
     with pytest.raises(ValueError, match="only 0 or 1"):
         scores(evaluator, [{"input_ids": torch.tensor([[1, 2, 3]]), "attention_mask": mask}])
+
+
+def test_numpy_row_list_mask_emits_no_user_warning(evaluator):
+    import warnings
+
+    mask = [np.array([0, 1, 1], dtype=np.int64)]
+    expected = scores(evaluator, [torch.tensor([[0, 3]])])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", UserWarning)
+        actual = scores(evaluator, [{"input_ids": torch.tensor([[1, 0, 3]]), "attention_mask": mask}])
+    user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
+    assert not user_warnings
+    assert actual == pytest.approx(expected)

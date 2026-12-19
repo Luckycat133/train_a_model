@@ -51,3 +51,41 @@ def test_quick_preset_is_small_and_deterministic():
     assert args.seed == 42
     assert args.num_workers == 0
     assert args.auto_resume is False
+
+
+def test_config_validator_and_legacy_parity():
+    import importlib.util
+    from pathlib import Path
+
+    import src.config as pkg_config
+    from src.config.validator import ConfigValidator
+
+    validator = ConfigValidator(strict=True)
+    ok, cfg, errors = validator.validate_with_schema({"experiment_name": "unit_test"})
+    assert ok is True
+    assert cfg is not None
+    assert errors == []
+
+    non_strict = ConfigValidator(strict=False)
+    ok_bad, _, bad_errors = non_strict.validate_with_schema({"model": {"d_model": "invalid"}})
+    assert ok_bad is False
+    assert len(bad_errors) > 0
+
+    legacy_path = Path(__file__).resolve().parent.parent / "src" / "config.py"
+    spec = importlib.util.spec_from_file_location("legacy_config_parity", legacy_path)
+    assert spec is not None and spec.loader is not None
+    legacy_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(legacy_mod)
+
+    for name in pkg_config.__all__:
+        if name in {"USE_GRADIENT_CHECKPOINTING"}:
+            assert hasattr(legacy_mod, name)
+            continue
+        if hasattr(legacy_mod, name):
+            assert getattr(legacy_mod, name) == getattr(pkg_config, name)
+    assert legacy_mod.USE_GRADIENT_CHECKPOINTING is True
+    assert legacy_mod.COMPILE_MODE == "reduce-overhead"
+    assert legacy_mod.COMPILE_DYNAMIC is True
+    assert pkg_config.USE_GRADIENT_CHECKPOINTING is False
+    assert getattr(pkg_config, "COMPILE_MODE", None) is None
+    assert getattr(pkg_config, "COMPILE_DYNAMIC", False) is False

@@ -8,28 +8,21 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, field
-import glob
+from dataclasses import asdict
 import json
 import math
-import os
 from pathlib import Path
 import signal
 import time
 from typing import Any, Dict, List, Optional, Union
 
 from src.config import (
-    DEFAULT_ACCUMULATION_STEPS, DEFAULT_BATCH_SIZE, DEFAULT_CHECKPOINT_EVERY, DEFAULT_CONTEXT_LENGTH,
-    DEFAULT_D_MODEL, DEFAULT_DIM_FEEDFORWARD, DEFAULT_DROPOUT, DEFAULT_EPOCHS, DEFAULT_LEARNING_RATE,
-    DEFAULT_MAX_GRAD_NORM, DEFAULT_NHEAD, DEFAULT_NUM_LAYERS, DEFAULT_VOCAB_SIZE, DEFAULT_WEIGHT_DECAY,
-    MIN_LR_RATIO, MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS, MODEL_SAVE_DIR, TOTAL_TRAINING_STEPS, VERSION,
-    WARMUP_STEPS
+    VERSION
 )
 from src.logger import get_logger
-from src.model_config import ModelArchitectureConfig
 from src.training.runtime import (
-    atomic_torch_save, build_adamw_optimizer, clip_and_step_optimizer, prepare_device_batch,
-    record_step_metrics, resolve_device, sha256_file
+    build_adamw_optimizer, clip_and_step_optimizer, prepare_device_batch,
+    record_step_metrics, resolve_device
 )
 
 try:

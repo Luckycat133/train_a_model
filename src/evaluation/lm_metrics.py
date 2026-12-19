@@ -5,10 +5,9 @@ perplexity, bits per character (BPC), cross-entropy, and other standard metrics
 for measuring language model performance.
 """
 
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 import math
 from dataclasses import dataclass, field
-from collections import Counter
 from collections.abc import Sequence
 
 try:
@@ -257,7 +256,14 @@ def _batch_scores(model, dataset, *, need_loss, need_accuracy):
             valid_pairs = None
             if attention_mask is not None:
                 if isinstance(attention_mask, Sequence):
-                    mask = torch.as_tensor(_binary_sequence_bits(attention_mask))
+                    bits = _binary_sequence_bits(attention_mask)
+                    if np is not None:
+                        try:
+                            mask = torch.as_tensor(np.asarray(bits))
+                        except (TypeError, ValueError):
+                            mask = torch.as_tensor(bits)
+                    else:
+                        mask = torch.as_tensor(bits)
                 else:
                     mask = torch.as_tensor(attention_mask)
                 if mask.shape != input_ids.shape:

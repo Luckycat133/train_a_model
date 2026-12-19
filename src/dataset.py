@@ -1,9 +1,7 @@
 """Dataset module for the Lingmao Moyun language model training system."""
 
 import json
-import math
 import os
-import shutil
 import tempfile
 import time
 from numbers import Integral
@@ -27,15 +25,17 @@ from src.config import (
     DEFAULT_CONTEXT_LENGTH,
     DEFAULT_MAX_CHUNKS,
     DEFAULT_STRIDE,
-    MAX_CACHE_SIZE,
     MEMMAP_THRESHOLD,
     MEMORY_MAP_SUFFIX,
     SAMPLE_ARRAY_INIT_SIZE,
-    SPECIAL_TOKENS,
 )
 from src.logger import get_logger
 
 logger = get_logger("LingmaoMoyun.Dataset")
+
+__all__ = [
+    "LMDataset",
+]
 
 # ─── Memory tracking ──────────────────────────────────────────────────────────
 

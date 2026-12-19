@@ -21,8 +21,7 @@
 import json
 import re
 from pathlib import Path
-from typing import Any, Counter, Dict, List, Optional, Set, Tuple, Union
-from collections import defaultdict
+from typing import Any, Counter, Dict, List, Optional, Tuple, Union
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -347,18 +346,18 @@ class DataAnalyzer:
         print(f"总词数: {self.stats.total_words}")
         print(f"唯一字符数: {self.stats.unique_chars}")
         print(f"唯一词数: {self.stats.unique_words}")
-        print(f"\n长度统计:")
+        print("\n长度统计:")
         print(f"  平均长度: {self.stats.avg_length:.2f}")
         print(f"  中位长度: {self.stats.median_length:.2f}")
         print(f"  最小长度: {self.stats.min_length}")
         print(f"  最大长度: {self.stats.max_length}")
         print(f"  标准差: {self.stats.std_length:.2f}")
 
-        print(f"\n长度分布:")
+        print("\n长度分布:")
         for label, count in list(self.stats.length_distribution.items())[:10]:
             print(f"  {label}: {count}")
 
-        print(f"\n高频字符 Top 20:")
+        print("\n高频字符 Top 20:")
         for char, count in list(self.stats.char_frequency.items())[:20]:
             display_char = char if char not in "\n\t" else f"\\{ord(char):02x}"
             print(f"  '{display_char}': {count}")
@@ -714,13 +713,13 @@ class VocabularyAnalyzer:
         print(f"词条类型: {stats['vocab_type']}")
         print(f"最小频率: {stats['min_freq']}")
         print(f"特殊标记: {', '.join(stats['special_tokens'])}")
-        print(f"\n频率统计:")
+        print("\n频率统计:")
         print(f"  平均频率: {stats['freq_mean']:.2f}")
         print(f"  标准差: {stats['freq_std']:.2f}")
         print(f"  最大频率: {stats['freq_max']}")
         print(f"  最小频率: {stats['freq_min']}")
 
-        print(f"\n高频词 Top 30:")
+        print("\n高频词 Top 30:")
         sorted_by_freq = sorted(self.freq.items(), key=lambda x: -x[1])
         for token, freq in sorted_by_freq[:30]:
             display_token = token if len(token) < 10 else token[:7] + "..."

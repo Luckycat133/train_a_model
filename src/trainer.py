@@ -48,7 +48,7 @@ from src.config import (
     USE_GRADIENT_CHECKPOINTING, USE_SLIDING_WINDOW, USE_WEIGHT_TYING, VERSION, WARMUP_STEPS
 )
 from src.logger import get_logger
-from src.model import MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS, PositionalEncoding, SimpleTransformer
+from src.model import MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS, SimpleTransformer
 from src.model_config import ModelArchitectureConfig
 from src.training.runtime import (
     atomic_torch_save as _atomic_torch_save, attach_mla_metadata, build_adamw_optimizer, build_clm_dataloaders,

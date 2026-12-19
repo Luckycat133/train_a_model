@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 try:
     import torch
