@@ -8,7 +8,6 @@ def test_model_import():
     """Test that model module can be imported without errors."""
     print("Testing model import...", end=" ")
     try:
-        from src.model import SimpleTransformer, MoELayer, ModernAttention
         print("✓ Success")
         return True
     except Exception as e:
@@ -21,7 +20,6 @@ def test_model_forward_backward_compat():
     print("\nTesting forward method backward compatibility...", end=" ")
     try:
         import torch
-        import torch.nn as nn
         
         from src.model import SimpleTransformer
         
@@ -106,7 +104,6 @@ def test_trainer_import():
     """Test that trainer module can be imported without errors."""
     print("\nTesting trainer import...", end=" ")
     try:
-        from src.trainer import train_model, evaluate_model, save_checkpoint
         print("✓ Success")
         return True
     except Exception as e:

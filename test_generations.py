@@ -8,7 +8,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import torch
 
 from train_usable_model import load_model, generate_text
 
@@ -23,7 +22,7 @@ def main():
     tokenizer_path = os.path.join(model_dir, "tokenizer.json")
     
     if not os.path.exists(model_path):
-        print(f"Error: Model not found")
+        print("Error: Model not found")
         return
     
     model, tokenizer = load_model(model_path, tokenizer_path)

@@ -1,5 +1,4 @@
 import pytest
-from pathlib import Path
 from processors.processor import load_config, detect_encoding, clean_text, read_data
 
 @pytest.fixture

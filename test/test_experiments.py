@@ -8,16 +8,13 @@
 import os
 import sys
 import json
-import time
 import shutil
 import subprocess
 import tempfile
-import logging
 from pathlib import Path
 from datetime import datetime
 
 import pytest
-import numpy as np
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
@@ -550,7 +547,6 @@ class TestMetricsHistory:
         history.add({"loss": 0.8}, step=2)
 
         best_min = history.get_best("loss", mode="min")
-        best_max = history.get_best("accuracy", mode="max")
         assert best_min == 0.5
 
     def test_get_stats(self):

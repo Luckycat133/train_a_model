@@ -5,16 +5,13 @@
 用于测试模型训练系统的功能和性能
 """
 
-import os
 import sys
 import time
 import logging
 import tempfile
 import shutil
 import json
-import numpy as np
 from pathlib import Path
-from datetime import datetime
 
 # 配置日志
 logging.basicConfig(
@@ -97,7 +94,7 @@ def check_lm_dataset(test_dir):
             # 测试数据获取
             start_time = time.time()
             sample_count = min(10, len(dataset))
-            samples = [dataset[i] for i in range(sample_count)]
+            _ = [dataset[i] for i in range(sample_count)]
             access_time = time.time() - start_time
             
             # 记录结果

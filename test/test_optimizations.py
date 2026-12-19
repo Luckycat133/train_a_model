@@ -8,9 +8,7 @@
 import os
 import time
 import logging
-import numpy as np
 from pathlib import Path
-from datetime import datetime
 
 # 配置日志
 logging.basicConfig(
@@ -50,13 +48,13 @@ def check_classical_tokenizer():
     
     # 批量分词测试
     start_time = time.time()
-    batch_tokens = tokenizer.batch_tokenize(test_texts)
+    tokenizer.batch_tokenize(test_texts)
     batch_time = time.time() - start_time
     logger.info(f"批量分词耗时: {batch_time:.4f} 秒, 处理了 {len(test_texts)} 个文本")
     
     # 缓存命中测试
     start_time = time.time()
-    tokens_cached = tokenizer.tokenize(test_texts[0])
+    tokenizer.tokenize(test_texts[0])
     cached_time = time.time() - start_time
     cache_speedup = single_time / cached_time if cached_time > 0 else float('inf')
     logger.info(f"缓存命中分词耗时: {cached_time:.6f} 秒, 加速比: {cache_speedup:.2f}x")
@@ -77,7 +75,7 @@ def check_memory_pool():
     start_time = time.time()
     with memory_pool.acquire():
         # 在内存池中执行一些操作
-        data = [i for i in range(1000)]
+        _ = [i for i in range(1000)]
     acquire_time = time.time() - start_time
     logger.info(f"使用内存池 acquire 耗时: {acquire_time:.6f} 秒")
     

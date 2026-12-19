@@ -4,7 +4,10 @@
 
 ## Unreleased
 
-- 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
+- Harden `api/server.py` to reject booleans in `validate_generation_params` and wrap streaming inference in `iter_sse_events` with sanitized SSE error frames.
+- Remove import-time `download.log` file handler in `scripts/download_data.py`, harden `_resolve_output_path` and atomic temp-file writes, and reject trailing-slash URLs in `download_multiple`.
+- Convert `scripts/prepare_data.py` Unicode regex to a raw string literal, update `tokenizer.py` archive-status docstring, add `__all__` in `processor.py`, and clear Ruff lint checks across owned scripts/tests.
+- Add `ruff.toml` (`ruff==0.9.10` in CI baseline) with `refactor/*` push trigger and concurrency cancellation; fix `test/test_tokenizer.py` undefined/shadowed names, remove unused variables across legacy test scripts, and sync relative documentation links.
 
 ## [0.9.7] - 2026-12-02
 

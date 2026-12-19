@@ -70,8 +70,8 @@ You can download the original data from the corresponding open-source repositori
 
 ## Documentation
 
-- [Project Overview](./docs/en/project_overview.md)
-- [Directory Structure](./docs/en/directory_structure.md)
+- [Project Overview](./docs/en/DOCS_en.md)
+- [Directory Structure](./docs/README.md)
 - [Change Log](./changelog/en/)
 
 ---

@@ -17,10 +17,8 @@ import shutil
 import random
 import pytest
 import matplotlib.pyplot as plt
-import numpy as np
 from pathlib import Path
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor
 
 # 配置日志
 logging.basicConfig(
@@ -32,6 +30,14 @@ logger = logging.getLogger("分词器测试")
 # 导入分词器组件
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from tokenizer import ClassicalTokenizer
+try:
+    from tokenizers import Tokenizer
+    from tokenizers.models import BPE
+    from tokenizers.pre_tokenizers import Whitespace
+except ImportError:
+    Tokenizer = None
+    BPE = None
+    Whitespace = None
 
 # 基础分词测试
 @pytest.mark.parametrize("text_input, expected_tokens", [
@@ -265,8 +271,10 @@ def simple_test(dry_run=False):
         # 模拟训练成功
         success = True
         # 为tokenizer添加一些基本的词汇，以便后续测试能够进行
-        tokenizer.tokenizer = Tokenizer(BPE())
-        tokenizer.tokenizer.pre_tokenizer = Whitespace()
+        if Tokenizer is not None and BPE is not None and Whitespace is not None:
+            if Tokenizer is not None and BPE is not None and Whitespace is not None:
+                tokenizer.tokenizer = Tokenizer(BPE())
+                tokenizer.tokenizer.pre_tokenizer = Whitespace()
     else:
         # 正常训练模式
         success = tokenizer.train(training_files)
@@ -343,8 +351,9 @@ def check_basic_functionality(test_files, dry_run=False):
             success = True
             train_time = 0.01  # 模拟训练时间
             # 为tokenizer添加一些基本的词汇，以便后续测试能够进行
-            tokenizer.tokenizer = Tokenizer(BPE())
-            tokenizer.tokenizer.pre_tokenizer = Whitespace()
+            if Tokenizer is not None and BPE is not None and Whitespace is not None:
+                tokenizer.tokenizer = Tokenizer(BPE())
+                tokenizer.tokenizer.pre_tokenizer = Whitespace()
         else:
             # 正常训练模式
             success = tokenizer.train(training_files)
@@ -459,8 +468,9 @@ def check_performance(test_files, dry_run=False):
             success = True
             train_time = 0.01  # 模拟训练时间
             # 为tokenizer添加一些基本的词汇，以便后续测试能够进行
-            tokenizer.tokenizer = Tokenizer(BPE())
-            tokenizer.tokenizer.pre_tokenizer = Whitespace()
+            if Tokenizer is not None and BPE is not None and Whitespace is not None:
+                tokenizer.tokenizer = Tokenizer(BPE())
+                tokenizer.tokenizer.pre_tokenizer = Whitespace()
         else:
             # 正常训练模式
             success = tokenizer.train(training_files)
@@ -490,13 +500,13 @@ def check_performance(test_files, dry_run=False):
             start_time = time.time()
             if dry_run:
                 # 在dry_run模式下模拟分词结果
-                tokens = ["春风", "又", "绿", "江南", "岸"] * 10
+                _ = ["春风", "又", "绿", "江南", "岸"] * 10
                 # 模拟一个合理的编码时间
                 time.sleep(0.001)
                 encode_time = 0.001
             else:
                 # 实际执行分词
-                tokens = tokenizer.encode(test_text)
+                _ = tokenizer.encode(test_text)
                 encode_time = time.time() - start_time
             encode_times.append(encode_time)
         
@@ -526,15 +536,15 @@ def check_performance(test_files, dry_run=False):
             start_time = time.time()
             if dry_run:
                 # 在dry_run模式下模拟批量分词结果
-                batch_tokens = [["春风", "又", "绿", "江南", "岸"] * 10] * len(test_texts)
+                _ = [["春风", "又", "绿", "江南", "岸"] * 10] * len(test_texts)
                 # 模拟一个合理的批处理时间
                 time.sleep(0.002)
                 batch_time = 0.002
             else:
                 if hasattr(tokenizer, 'batch_tokenize'):
-                    batch_tokens = tokenizer.batch_tokenize(test_texts)
+                    tokenizer.batch_tokenize(test_texts)
                 else:
-                    batch_tokens = [tokenizer.tokenize(text) for text in test_texts]
+                    _ = [tokenizer.tokenize(text) for text in test_texts]
                 batch_time = time.time() - start_time
             batch_times.append(batch_time)
         
@@ -616,8 +626,9 @@ def check_edge_case_files(test_files, dry_run=False):
             # 模拟训练成功
             success = True
             # 为tokenizer添加一些基本的词汇，以便后续测试能够进行
-            tokenizer.tokenizer = Tokenizer(BPE())
-            tokenizer.tokenizer.pre_tokenizer = Whitespace()
+            if Tokenizer is not None and BPE is not None and Whitespace is not None:
+                tokenizer.tokenizer = Tokenizer(BPE())
+                tokenizer.tokenizer.pre_tokenizer = Whitespace()
         else:
             # 正常训练模式
             success = tokenizer.train(training_files)
@@ -670,7 +681,7 @@ def check_edge_case_files(test_files, dry_run=False):
                     
                     logger.info(f"  模拟编码结果: {tokens[:10]}{'...' if len(tokens) > 10 else ''}")
                     logger.info(f"  模拟解码结果: '{decoded[:20]}{'...' if len(decoded) > 20 else ''}'")
-                    logger.info(f"  处理成功 (模拟)")
+                    logger.info("  处理成功 (模拟)")
                 else:
                     # 实际执行分词和解码
                     # 编码
@@ -681,7 +692,7 @@ def check_edge_case_files(test_files, dry_run=False):
                     
                     logger.info(f"  编码结果: {tokens[:10]}{'...' if len(tokens) > 10 else ''}")
                     logger.info(f"  解码结果: '{decoded[:20]}{'...' if len(decoded) > 20 else ''}'")
-                    logger.info(f"  处理成功")
+                    logger.info("  处理成功")
             except Exception as e:
                 logger.error(f"  处理失败: {e}")
                 return False
@@ -766,8 +777,9 @@ def check_jsonl_processing(test_files, dry_run=False):
             success = True
             train_time = 0.01  # 模拟训练时间
             # 为tokenizer添加一些基本的词汇，以便后续测试能够进行
-            tokenizer.tokenizer = Tokenizer(BPE())
-            tokenizer.tokenizer.pre_tokenizer = Whitespace()
+            if Tokenizer is not None and BPE is not None and Whitespace is not None:
+                tokenizer.tokenizer = Tokenizer(BPE())
+                tokenizer.tokenizer.pre_tokenizer = Whitespace()
         else:
             # 正常训练模式
             success = tokenizer.train(training_files=None)  # 使用提取的文本训练
@@ -919,7 +931,7 @@ def collect_performance_data(dry_run=False):
             
             for _ in range(iterations):
                 start_time = time.time()
-                tokens = tokenizer.encode(text)
+                tokenizer.encode(text)
                 encode_time = time.time() - start_time
                 encode_times.append(encode_time)
             
@@ -966,8 +978,8 @@ def collect_performance_data(dry_run=False):
             plt.grid(True, linestyle='--', alpha=0.7)
             
             # 添加数据点标签
-            for i, (length, time) in enumerate(zip(lengths, times)):
-                plt.annotate(f'{time:.6f}s', (length, time), 
+            for i, (length, elapsed) in enumerate(zip(lengths, times)):
+                plt.annotate(f'{elapsed:.6f}s', (length, elapsed),
                             textcoords="offset points", 
                             xytext=(0, 10), 
                             ha='center')

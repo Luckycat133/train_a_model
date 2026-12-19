@@ -18,13 +18,6 @@ from src.quantization import (
     collect_activations,
 )
 from src.model import SimpleTransformer
-from src.config import (
-    DEFAULT_D_MODEL,
-    DEFAULT_NHEAD,
-    DEFAULT_NUM_LAYERS,
-    DEFAULT_DIM_FEEDFORWARD,
-    DEFAULT_MAX_LEN,
-)
 
 
 class TestAWQLinear:

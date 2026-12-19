@@ -13,7 +13,6 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -29,7 +28,6 @@ from src.data import (
     SFTTrainingCollator,
     SFTDatasetFactory,
     ChatTemplate,
-    DialogueFormat,
     PackedDataset,
     DynamicPackingDataset,
 )
@@ -560,7 +558,7 @@ class TestSFTDataset:
         ]
         path = create_temp_jsonl(data)
 
-        dataset = SFTDatasetFactory.create_sharegpt(
+        SFTDatasetFactory.create_sharegpt(
             data_paths=str(path),
             tokenizer=MockTokenizer(),
             context_length=128,

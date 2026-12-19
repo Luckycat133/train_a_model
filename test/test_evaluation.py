@@ -11,8 +11,6 @@ import pytest
 import json
 import tempfile
 from pathlib import Path
-from collections import Counter
-from typing import Any, Dict, List
 
 try:
     import torch
@@ -32,7 +30,6 @@ from src.evaluation.base_evaluator import (
 )
 from src.evaluation.lm_metrics import (
     LMEvaluator,
-    StreamingLMEvaluator,
     LMMETRICS,
 )
 from src.evaluation.open_evaluator import (

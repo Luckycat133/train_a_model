@@ -69,8 +69,8 @@
 
 ## 文档
 
-- [项目概览](./docs/cn/project_overview.md)
-- [目录结构说明](./docs/cn/standards/directory_structure.md)
+- [项目概览](./docs/cn/DOCS_cn.md)
+- [目录结构说明](./docs/README.md)
 - [更新日志](./changelog/cn/)
 
 ---

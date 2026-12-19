@@ -47,6 +47,7 @@ env/
 model_weights/*
 !model_weights/README.md
 quick_runs/
+.ruff_cache/
 
 # 日志文件
 *.log

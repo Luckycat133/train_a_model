@@ -15,16 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from src.model import (
     SimpleTransformer,
     ModernAttention,
-    MultiHeadLatentAttention,
-    RotaryEmbedding
-)
-from src.config import (
-    DEFAULT_D_MODEL,
-    DEFAULT_NHEAD,
-    DEFAULT_NUM_LAYERS,
-    DEFAULT_MAX_LEN,
-    MLA_LATENT_DIM,
-    MLA_NUM_LATENT_HEADS
+    MultiHeadLatentAttention
 )
 
 

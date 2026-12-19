@@ -8,7 +8,7 @@ from pathlib import Path
 # 确保我们可以导入 generate 模块
 sys.path.insert(0, str(Path(__file__).parent))
 
-from generate import load_tokenizer, load_model, generate_text
+from generate import load_tokenizer, generate_text
 import torch
 
 def test_tokenizer():
@@ -136,7 +136,7 @@ def test_manual_model_behavior():
             top_k=50,
             temperature=0.7
         )
-        print(f"✅ generate_text 函数成功运行")
+        print("✅ generate_text 函数成功运行")
         print(f"生成结果: {result}")
         return True
     except Exception as e:
@@ -189,7 +189,7 @@ def test_top_k_bounds_check():
     # 测试一个很大的 top_k 值
     try:
         large_top_k = vocab_size + 100  # 超过词汇表大小
-        result = generate_text(
+        generate_text(
             model,
             tokenizer,
             "测试",
