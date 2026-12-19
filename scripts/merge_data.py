@@ -10,6 +10,7 @@ import json
 import argparse
 import logging
 import math
+import random
 from pathlib import Path
 from typing import Dict, List, Optional
 from datetime import datetime
@@ -105,7 +106,6 @@ class DataMerger:
         if sample_size >= len(data):
             return data.copy()
 
-        import random
         return random.sample(data, sample_size)
 
     def merge_with_ratios(
@@ -153,7 +153,8 @@ class DataMerger:
 
         for category, items in category_data.items():
             sample_count = samples_per_category.get(category, len(items))
-            sampled = self.sample_by_ratio(items, sample_count / len(items))
+            # Targets are integer row counts; a float round-trip can turn 1/49 back into 0.
+            sampled = items.copy() if sample_count >= len(items) else random.sample(items, sample_count)
 
             merged.extend(sampled)
             self.category_stats[category] = {
@@ -280,7 +281,6 @@ def main():
         for items in category_data.values():
             merged_data.extend(items)
 
-    import random
     random.shuffle(merged_data)
 
     merger.save_jsonl(output_file, merged_data)
