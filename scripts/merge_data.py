@@ -12,7 +12,7 @@ import logging
 import math
 import random
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from datetime import datetime
 from collections import defaultdict
 
@@ -32,6 +32,15 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger(__name__)
+
+
+def _unique_json_object(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"重复的 JSON 字段: {key!r}")
+        obj[key] = value
+    return obj
 
 
 def _reject_nonfinite_constant(token: str) -> float:
@@ -67,6 +76,7 @@ class DataMerger:
                         continue
                     item = json.loads(
                         line,
+                        object_pairs_hook=_unique_json_object,
                         parse_constant=_reject_nonfinite_constant,
                         parse_float=_parse_finite_float,
                     )

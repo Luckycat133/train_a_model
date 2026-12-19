@@ -29,17 +29,25 @@ class MergeInvalidInputTest(unittest.TestCase):
             self.assertNotEqual(failed.returncode, 0, failed.stdout)
             self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()}, original)
             self.assertIn("sample.jsonl:2", failed.stdout + failed.stderr)
-            shard.write_bytes(valid + b'\n{"category":"example","text":"second","meta":{"scores":[-0.25,1e30]}}\n')
+            shard.write_bytes(valid + b'\n{"category":"example","text":"second","meta":{"text":"separate object","scores":[-0.25,1e30]}}\n')
             succeeded = subprocess.run(command, cwd=root, capture_output=True, text=True)
             self.assertEqual(succeeded.returncode, 0, succeeded.stderr)
             saved = (output / "merged.jsonl").read_text(encoding="utf-8").splitlines()
             self.assertEqual({json.loads(line)["text"] for line in saved}, {"first", "second"})
             second = next(json.loads(line) for line in saved if "second" in line)
             self.assertEqual(second["meta"]["scores"], [-0.25, 1e30])
+            self.assertEqual(second["meta"]["text"], "separate object")
             self.assertEqual(json.loads((output / "merge_summary.json").read_bytes())["total"], 2)
 
     def test_bad_json(self):
         self.check_input(b'{"text":\n')
+
+    def test_duplicate_keys_preserve_corpus_and_summary(self):
+        # Compare decoded names: an escaped spelling must not hide a duplicate.
+        for row in (br'{"text":"keep","text":"overwrite"}',
+                    br'{"meta":[{"score":1,"\u0073core":0}]}'):
+            with self.subTest(row=row):
+                self.check_input(row + b'\n')
 
     def test_nonfinite_number(self):
         for value in (b"NaN", b"Infinity", b"-Infinity", b"1e400", b"-1e400"):
