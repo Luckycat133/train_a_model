@@ -279,9 +279,11 @@ class DataPreparer:
             'dialogue': '对话'
         }
 
-        by_content: Dict[str, List[Dict]] = {}
-
-        for input_file in tqdm(json_files, desc="处理文件"):
+        # Plan shard ownership before writing: later merge steps consume these
+        # files by name, not the in-memory split rows.
+        jobs = []
+        owners: Dict[Path, Path] = {}
+        for input_file in json_files:
             category = "general"
             for cat, _ in category_map.items():
                 if cat in input_file.stem.lower():
@@ -292,6 +294,19 @@ class DataPreparer:
                 continue
 
             output_file = self.output_dir / f"{input_file.stem}_processed.jsonl"
+            if output_file in owners:
+                raise ValueError(
+                    f"处理分片重名: {owners[output_file].name} 与 {input_file.name} 均输出到 "
+                    f"{output_file.name}；请先重命名一个源文件"
+                )
+            owners[output_file] = input_file
+            jobs.append((input_file, output_file, category))
+        if not jobs:
+            logger.warning("输入文件均不匹配所选类别 %s，未写入输出", categories)
+            return {}
+
+        by_content: Dict[str, List[Dict]] = {}
+        for input_file, output_file, category in tqdm(jobs, desc="处理文件"):
             stats = self.convert_to_jsonl(input_file, output_file, category)
 
             logger.info(f"文件处理完成: {input_file.name}")

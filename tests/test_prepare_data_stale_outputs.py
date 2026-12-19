@@ -38,9 +38,9 @@ def _read_jsonl(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
-def _invoke(tmp_path, raw, output):
+def _invoke(tmp_path, raw, output, *flags):
     return subprocess.run(
-        [sys.executable, str(SCRIPT), "--input", str(raw), "--output", str(output)],
+        [sys.executable, str(SCRIPT), "--input", str(raw), "--output", str(output), *flags],
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -89,3 +89,41 @@ def test_successful_rerun_replaces_the_old_shard_and_uses_current_rows(tmp_path)
     summary = json.loads((output / "data_summary.json").read_text(encoding="utf-8"))
     assert summary["total_processed"] == 1
     assert sum(summary["splits"].values()) == 1
+
+
+def test_colliding_shard_names_do_not_overwrite_processed_data(tmp_path):
+    raw, output, old = _directories(tmp_path)
+    (raw / "unique.txt").write_text(NEW_CONTENT)
+    (raw / "records.txt").write_text(NEW_CONTENT)
+    (raw / "records.json").write_text(json.dumps({"content": NEW_CONTENT + "另一来源"}))
+
+    result = _invoke(tmp_path, raw, output)
+
+    assert result.returncode != 0
+    for name in ("records.json", "records.txt", "records_processed.jsonl"):
+        assert name in result.stdout + result.stderr
+    assert {p.name: p.read_bytes() for p in output.iterdir()} == old
+
+
+def test_category_filter_cannot_replace_existing_splits_with_empty_selection(tmp_path):
+    raw, output, old = _directories(tmp_path)
+    (raw / "modern.txt").write_text(NEW_CONTENT)
+
+    result = _invoke(tmp_path, raw, output, "--categories", "classical")
+
+    assert result.returncode != 0
+    assert "classical" in result.stdout + result.stderr
+    assert {p.name: p.read_bytes() for p in output.iterdir()} == old
+
+
+def test_unselected_colliding_stems_do_not_block_valid_selection(tmp_path):
+    raw, output, old = _directories(tmp_path)
+    (raw / "records.txt").write_text("not selected")
+    (raw / "records.json").write_text("not even parsed")
+    (raw / "modern.txt").write_text(NEW_CONTENT)
+
+    result = _invoke(tmp_path, raw, output, "--categories", "modern")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (output / "records_processed.jsonl").read_bytes() == old["records_processed.jsonl"]
+    assert json.loads((output / "data_summary.json").read_bytes())["total_processed"] == 1
