@@ -2,6 +2,10 @@
 
 Status: **Experimental — Preparing for Archive**  
 
+## Controlled T4 ablation workspace runner and tamper-evident manifest — 2026-12-19 (0.10.26)
+
+The Colab R4 tooling adds a pure-standard-library [ablation workspace runner](scripts/colab_r4/ablation_runner.py) (`materialize_arm_stage_plan`, `build_arm_command`, `prepare_ablation_workspace`, `verify_ablation_workspace`, and `--prepare`/`--verify-workspace` CLI) that materializes isolated `control` and `treatment` stage plans aligned with `scripts/continue_classical.py` (`repetition_weight`, `repetition_scope`, `epoch_window_shifts`, `allow_extra_window`, preserving `parent.model`/`tokenizer_sha256`), emits parser-verified `--pilot-updates` / `--full-stage` commands bound to isolated `--folder-id`/`--out`/`--journal-dir` targets, and enforces exclusive creation plus SHA-256 tamper verification (`t4-ablation-workspace-v1`); [13 offline regressions](tests/test_colab_ablation_runner.py) pass. Frozen active training source, data and checkpoints remain untouched; offline unit tests do not substitute for live T4 execution or quality acceptance.
+
 ## Controlled ablation evaluation bridge and per-seed continuation diff — 2026-12-18 (0.10.25)
 
 The classical evaluation tooling adds a pure-standard-library [ablation gate bridge](scripts/classical_eval/ablation_bridge.py) (`extract_arm_metrics`, `compare_paired_continuations`, `build_ablation_verdict`, and CLI) that binds `classical-eval-report-v1` reports and dual-domain validation receipts to identical complete checkpoint identities, computes per-`(item_id, seed)` `resolved`/`added` diffs across 7 continuation failure cues, and emits deterministic `t4-ablation-verdict-v1` artifacts (`quality_passed=false`, canonical `verdict_sha256`); [11 offline regressions](tests/test_classical_eval_ablation_bridge.py) pass. Frozen active training source, data and checkpoints remain untouched; offline unit tests do not substitute for live T4 execution or quality acceptance.

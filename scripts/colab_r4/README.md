@@ -8,6 +8,7 @@
 - [离线测试](../../tests/test_colab_r4.py) 只用合成收据、样本与临时文件。测试通过不能证明云端已恢复或生成达标。
 - [检查点复制](eval_copy.py) 纯标准库实现：按步数泛化的流目标数计算、云端检查点身份核验、本地/退役云端检查点源选择、带磁盘空间与摘要校验的独立复制、以及可注入时钟与休眠的保存窗口等待。配套[离线测试](../../tests/test_colab_eval_copy.py) 仅用合成 ID、摘要与临时文件，不含真实 Drive ID 或私有路径。
 - [受控 T4 消融计划与提升门禁](ablation_plan.py) 纯标准库实现：从已验证的父检查点构建确定性的对照 vs 处理组消融合同（`build_ablation_spec`），输出规范 JSON 与 `spec_sha256`；严格合同校验（`verify_ablation_spec`，拒绝运行 ID/目录碰撞、父检查点与数据/协议不一致、非法预算与权重/窗口参数、摘要不匹配）；配对结果的保守提升门禁（`evaluate_ablation_gate`，`old_ppl`/`new_ppl`、`cloze_top1`、`variant_acc`、`loop_count`、`short_eos_count`）。配套[离线测试](../../tests/test_colab_ablation_plan.py) 仅用合成 ID、摘要与临时文件，不含真实 Drive ID 或私有路径。CLI 提供 `--build`、`--verify`、`--gate` 三种模式。
+- [受控 T4 消融工作区执行器](ablation_runner.py) 纯标准库实现：基于 `ablation_plan.py` 合同物化对齐 `continue_classical.py` 字段的隔离 `control` / `treatment` 阶段计划（`materialize_arm_stage_plan`，映射 `repetition_weight`/`repetition_scope`/`epoch_window_shifts`/`allow_extra_window` 并保留父模型与分词器摘要）、生成绑定独立目录与 `--pilot-updates`/`--full-stage` 边界的训练命令（`build_arm_command`）、准备不可覆盖工作区与 SHA-256 清单（`prepare_ablation_workspace`）、校验防篡改与隔离边界（`verify_ablation_workspace`）。配套[离线测试](../../tests/test_colab_ablation_runner.py) 仅用合成 ID、摘要与临时文件。CLI 提供 `--prepare` 与 `--verify-workspace`。
 
 ## 0.10.12 的恢复顺序
 

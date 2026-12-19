@@ -8,6 +8,10 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 0.10.26 受控 T4 消融工作区执行器与防篡改清单（2026-12-19）
+
+新增纯标准库[受控 T4 消融工作区执行器](scripts/colab_r4/ablation_runner.py)（`materialize_arm_stage_plan`、`build_arm_command`、`prepare_ablation_workspace`、`verify_ablation_workspace`），把 `t4-ablation-plan-v1` 合同物化为对齐 `scripts/continue_classical.py` 字段的隔离 `control`/`treatment` 阶段计划（保留 `parent.model`/`tokenizer_sha256`，映射 `repetition_weight`/`repetition_scope`/`epoch_window_shifts`/`allow_extra_window`）与绑定独立目录和 `--pilot-updates`/`--full-stage` 边界的命令行，并写入不可覆盖的 `t4-ablation-workspace-v1` SHA-256 清单与防篡改校验；[离线回归](tests/test_colab_ablation_runner.py) 13 项通过。冻结训练源、数据与检查点未动；离线单元测试不替代真实 T4 运行或语义质量验收。
+
 ## 0.10.25 消融评测门控桥接与按种子配对续写对照（2026-12-18）
 
 新增纯标准库[消融评测门控桥接](scripts/classical_eval/ablation_bridge.py)（`extract_arm_metrics`、`compare_paired_continuations`、`build_ablation_verdict`），强制核验 `classical-eval-report-v1` 与双域验证回执的同一检查点身份（拒绝跨步错配、未完成回执与自比较），按 `(item_id, seed)` 统计 7 类续写故障的 `resolved`/`added` 变化并生成带 `verdict_sha256` 的规范裁决 `t4-ablation-verdict-v1`（`quality_passed=false`）；[离线回归](tests/test_classical_eval_ablation_bridge.py) 11 项通过。冻结训练源、数据与检查点未动；离线单元测试不替代真实 T4 运行或语义质量验收。

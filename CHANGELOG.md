@@ -6,6 +6,11 @@
 
 - 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
 
+## [0.10.26] - 2026-12-19
+
+- 新增纯标准库受控 T4 消融工作区执行器 `scripts/colab_r4/ablation_runner.py`（`materialize_arm_stage_plan`、`build_arm_command`、`prepare_ablation_workspace`、`verify_ablation_workspace` 与 `--prepare`/`--verify-workspace` CLI）：基于 `ablation_plan.py` 合同物化对齐 `scripts/continue_classical.py` 字段的隔离 `control`/`treatment` 阶段计划（保留 `parent.model`/`parent.tokenizer_sha256`，映射 `repetition_weight`/`repetition_scope`/`epoch_window_shifts`/`allow_extra_window` 且严禁对照组继承处理组参数）、生成经 `continue_classical.py` 参数解析核验的独立命令（`--pilot-updates` 与 `--full-stage` 显式边界、`--folder-id` 绑定）并输出防覆盖 SHA-256 清单与防篡改校验（13 项离线测试通过）。
+- 冻结活跃 R4d 训练源码、数据与检查点均保持不变；离线单元测试不替代真实 T4 消融运行或语义质量验收。
+
 ## [0.10.25] - 2026-12-18
 
 - 新增纯标准库消融评测门控桥接模块 `scripts/classical_eval/ablation_bridge.py`（`extract_arm_metrics`、`compare_paired_continuations`、`build_ablation_verdict` 与 CLI），将 `classical-eval-report-v1` 与双域验证回执按同一检查点身份（`sha256`/`fingerprint`/`updates`/`complete=true`）严格绑定后接入 `evaluate_ablation_gate`，输出不可覆盖的规范裁决 `t4-ablation-verdict-v1`（`quality_passed` 恒为 `false`，含 `verdict_sha256`）以及按 `(item_id, seed)` 拆解的 7 类续写故障配对变化与 `by_seed` 分布（11 项离线测试通过）。
