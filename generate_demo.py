@@ -8,9 +8,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import torch
 
-from train_usable_model import load_model, generate_text, CharTokenizer
+from train_usable_model import load_model, generate_text
 
 
 def main():

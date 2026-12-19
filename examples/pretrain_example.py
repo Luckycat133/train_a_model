@@ -4,7 +4,6 @@ This script demonstrates how to run pretraining experiments using the
 Lingmao Moyun configuration system.
 """
 
-import os
 import sys
 import argparse
 from pathlib import Path

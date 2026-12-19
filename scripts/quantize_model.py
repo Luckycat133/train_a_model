@@ -8,7 +8,6 @@ import argparse
 import sys
 import os
 import torch
-import torch.nn as nn
 from pathlib import Path
 
 # 添加项目根目录到路径
@@ -18,7 +17,6 @@ from src.quantization import (
     QuantizationConfig,
     quantize_model,
     collect_activations,
-    AWQLinear,
 )
 from src.model import SimpleTransformer
 from src.config import (
@@ -164,7 +162,7 @@ def main():
         has_zero_point=args.has_zero_point,
     )
     
-    print(f"\nQuantization config:")
+    print("\nQuantization config:")
     print(f"  Bits: {config.bits}")
     print(f"  Group size: {config.group_size}")
     print(f"  Symmetric: {config.symmetric}")

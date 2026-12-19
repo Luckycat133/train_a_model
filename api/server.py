@@ -5,10 +5,73 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from typing import List, Optional, Union, Generator
+from typing import List, Optional, Union
+import logging
 import torch
 import uvicorn
 import json
+from typing import Iterator
+
+logger = logging.getLogger(__name__)
+
+MAX_PROMPT_CHARS = 16384
+MAX_BATCH_PROMPTS = 32
+
+
+def _is_bool(val: object) -> bool:
+    return isinstance(val, bool)
+
+
+def validate_generation_params(
+    prompt: Union[str, List[str]],
+    max_length: Optional[int] = 100,
+    max_new_tokens: Optional[int] = None,
+    temperature: Optional[float] = 0.7,
+    top_k: Optional[int] = 50,
+    top_p: Optional[float] = 0.9,
+    repetition_penalty: Optional[float] = 1.0,
+) -> None:
+    """Validate generation request bounds without requiring FastAPI runtime."""
+    if isinstance(prompt, str):
+        if not prompt.strip():
+            raise ValueError("prompt must be non-empty")
+        if len(prompt) > MAX_PROMPT_CHARS:
+            raise ValueError(f"prompt exceeds maximum length of {MAX_PROMPT_CHARS} characters")
+    elif isinstance(prompt, list):
+        if not (1 <= len(prompt) <= MAX_BATCH_PROMPTS):
+            raise ValueError(f"prompt batch size must be between 1 and {MAX_BATCH_PROMPTS}")
+        for item in prompt:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("each prompt in batch must be a non-empty string")
+            if len(item) > MAX_PROMPT_CHARS:
+                raise ValueError(f"prompt item exceeds maximum length of {MAX_PROMPT_CHARS} characters")
+    else:
+        raise ValueError("prompt must be a string or list of strings")
+
+    if max_length is not None:
+        if _is_bool(max_length) or not (1 <= max_length <= 4096):
+            raise ValueError("max_length must be between 1 and 4096")
+    if max_new_tokens is not None:
+        if _is_bool(max_new_tokens) or not (1 <= max_new_tokens <= 2048):
+            raise ValueError("max_new_tokens must be between 1 and 2048")
+    if temperature is None or _is_bool(temperature) or not (0.0 < temperature <= 5.0):
+        raise ValueError("temperature must be greater than 0.0 and at most 5.0")
+    if top_k is None or _is_bool(top_k) or not (0 <= top_k <= 1000):
+        raise ValueError("top_k must be between 0 and 1000")
+    if top_p is None or _is_bool(top_p) or not (0.0 < top_p <= 1.0):
+        raise ValueError("top_p must be greater than 0.0 and at most 1.0")
+    if repetition_penalty is None or _is_bool(repetition_penalty) or not (0.0 < repetition_penalty <= 10.0):
+        raise ValueError("repetition_penalty must be greater than 0.0 and at most 10.0")
+
+
+def iter_sse_events(text_stream: Iterator[str]) -> Iterator[str]:
+    """Wrap an inference text stream into sanitized SSE frames."""
+    try:
+        for text in text_stream:
+            yield f"data: {json.dumps({'text': text}, ensure_ascii=False)}\n\n"
+    except Exception:
+        logger.exception("Inference failed in /generate/stream")
+        yield f"data: {json.dumps({'error': 'Internal inference error', 'done': True}, ensure_ascii=False)}\n\n"
 
 from generate import (
     load_model,
@@ -106,7 +169,23 @@ async def generate(request: GenerateRequest):
     """
     if model is None or tokenizer is None:
         raise HTTPException(status_code=500, detail="模型未加载")
-    
+
+    if request.stream:
+        raise HTTPException(status_code=400, detail="流式输出请使用 /generate/stream 接口")
+
+    try:
+        validate_generation_params(
+            prompt=request.prompt,
+            max_length=request.max_length,
+            max_new_tokens=request.max_new_tokens,
+            temperature=request.temperature,
+            top_k=request.top_k,
+            top_p=request.top_p,
+            repetition_penalty=request.repetition_penalty,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     try:
         config = GenerationConfig(
             max_length=request.max_length,
@@ -117,12 +196,9 @@ async def generate(request: GenerateRequest):
             repetition_penalty=request.repetition_penalty,
             eos_token_id=tokenizer.eos_token_id
         )
-        
-        if request.stream:
-            raise HTTPException(status_code=400, detail="流式输出请使用 /generate/stream 接口")
-        
+
         result = generate_text(model, tokenizer, request.prompt, config, device)
-        
+
         if isinstance(result, str):
             return GenerateResponse(prompt=request.prompt, text=result)
         else:
@@ -130,9 +206,12 @@ async def generate(request: GenerateRequest):
             for p, t in zip(request.prompt, result):
                 results.append(GenerateResponse(prompt=p, text=t))
             return BatchGenerateResponse(results=results)
-    
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Inference failed in /generate")
+        raise HTTPException(status_code=500, detail="Internal inference error")
 
 
 @app.post("/generate/stream")
@@ -160,10 +239,8 @@ async def generate_stream_endpoint(request: GenerateRequest):
         
         async def stream_generator():
             yield f"data: {json.dumps({'prompt': request.prompt}, ensure_ascii=False)}\n\n"
-            
-            for text in generate_stream(model, tokenizer, request.prompt, config, device):
-                yield f"data: {json.dumps({'text': text}, ensure_ascii=False)}\n\n"
-            
+            for frame in iter_sse_events(generate_stream(model, tokenizer, request.prompt, config, device)):
+                yield frame
             yield f"data: {json.dumps({'done': True}, ensure_ascii=False)}\n\n"
         
         return StreamingResponse(
@@ -176,8 +253,11 @@ async def generate_stream_endpoint(request: GenerateRequest):
             }
         )
     
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Inference failed in /generate/stream")
+        raise HTTPException(status_code=500, detail="Internal inference error")
 
 
 @app.get("/model/info")

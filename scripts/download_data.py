@@ -14,8 +14,8 @@ from pathlib import Path
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple
-import urllib.request
-import urllib.error
+import tempfile
+import urllib.parse
 
 try:
     import requests
@@ -27,10 +27,7 @@ except ImportError:
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('download.log', encoding='utf-8'),
-        logging.StreamHandler(sys.stdout)
-    ]
+    handlers=[logging.StreamHandler(sys.stdout)]
 )
 logger = logging.getLogger(__name__)
 
@@ -98,6 +95,38 @@ class DataDownloader:
         actual_hash = self._get_file_hash(file_path, algorithm)
         return actual_hash.lower() == expected_hash.lower()
 
+    def _resolve_output_path(self, filename: str) -> Optional[Path]:
+        """Validate filename and resolve inside output_dir without path traversal."""
+        if not filename or not isinstance(filename, str):
+            return None
+        if "\x00" in filename:
+            return None
+        unquoted = urllib.parse.unquote(filename)
+        if "\x00" in unquoted or "\\" in filename or "\\" in unquoted:
+            return None
+        if filename.endswith(("/", "\\")) or unquoted.endswith(("/", "\\")):
+            return None
+        for candidate in (filename, unquoted):
+            parts = Path(candidate).parts
+            if ".." in parts or any(seg == ".." for seg in candidate.split("/")):
+                return None
+            if Path(candidate).is_absolute():
+                return None
+        candidate_rel = Path(filename)
+        base_dir = self.output_dir.resolve()
+        probe = base_dir / candidate_rel
+        current = base_dir
+        for part in candidate_rel.parts:
+            if part in ("", "."):
+                continue
+            current = current / part
+            if current.is_symlink():
+                return None
+        resolved = probe.resolve()
+        if resolved == base_dir or base_dir not in resolved.parents:
+            return None
+        return resolved
+
     def download_single(
         self,
         url: str,
@@ -107,7 +136,13 @@ class DataDownloader:
         force_redownload: bool = False
     ) -> Tuple[bool, str]:
         """下载单个文件"""
-        output_path = self.output_dir / filename
+        if not url or not isinstance(url, str):
+            logger.error(f"无效的下载地址 [{filename}]: {url!r}")
+            return False, ""
+        output_path = self._resolve_output_path(filename)
+        if output_path is None:
+            logger.error(f"不安全或无效的文件名，已拒绝: {filename!r}")
+            return False, ""
 
         if not force_redownload and output_path.exists():
             if expected_hash:
@@ -139,20 +174,36 @@ class DataDownloader:
 
             logger.info(f"开始下载: {filename} ({total_size / 1024 / 1024:.2f} MB)")
             tracker = DownloadProgressTracker(total_size, desc=filename)
+            tmp_path: Optional[Path] = None
 
-            with open(output_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=self.chunk_size):
-                    if chunk:
-                        f.write(chunk)
-                        tracker.update(len(chunk))
+            try:
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    dir=output_path.parent,
+                    prefix=f".{output_path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as f:
+                    tmp_path = Path(f.name)
+                    for chunk in response.iter_content(chunk_size=self.chunk_size):
+                        if chunk:
+                            f.write(chunk)
+                            tracker.update(len(chunk))
 
-            tracker.close()
+                tracker.close()
 
-            if expected_hash:
-                if not self._verify_file(output_path, expected_hash):
-                    logger.error(f"下载后校验失败: {filename}")
-                    output_path.unlink()
-                    return False, ""
+                if expected_hash:
+                    if not self._verify_file(tmp_path, expected_hash):
+                        logger.error(f"下载后校验失败: {filename}")
+                        tmp_path.unlink(missing_ok=True)
+                        return False, ""
+
+                os.replace(tmp_path, output_path)
+                tmp_path = None
+            finally:
+                tracker.close()
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
 
             self.checkpoint[filename] = {
                 'status': 'completed',
@@ -181,8 +232,30 @@ class DataDownloader:
         results = {}
 
         def download_task(source: Dict) -> Tuple[str, Tuple[bool, str]]:
-            filename = source.get('filename', url.split('/')[-1])
-            url = source.get('url')
+            raw_url = source.get('url')
+            url = raw_url.strip() if isinstance(raw_url, str) else ''
+            raw_filename = source.get('filename')
+            if isinstance(raw_filename, str) and raw_filename.strip():
+                filename = raw_filename.strip()
+            elif url:
+                parsed_path = urllib.parse.unquote(urllib.parse.urlparse(url).path).rstrip('/')
+                filename = parsed_path.split('/')[-1] if parsed_path else ''
+            else:
+                filename = ''
+
+            if not url:
+                logger.error(f"缺少有效的 url，跳过下载: {source!r}")
+                key = filename or url or ""
+                return key, (False, "")
+
+            if not filename:
+                logger.error(f"无法从 URL 推导文件名，已拒绝: {url!r}")
+                return url, (False, "")
+
+            if self._resolve_output_path(filename) is None:
+                logger.error(f"不安全或无效的文件名，已拒绝: {filename!r}")
+                return filename, (False, "")
+
             expected_size = source.get('size')
             expected_hash = source.get('hash')
 
@@ -206,7 +279,7 @@ class DataDownloader:
                     filename, result = future.result()
                     results[filename] = result
                 except Exception as e:
-                    source = future_to_source[future]
+                    future_to_source.pop(future, None)
                     logger.error(f"任务执行失败: {e}")
 
         return results
@@ -322,6 +395,13 @@ def main():
     parser.add_argument('--list-only', action='store_true', help='仅列出可用数据源')
 
     args = parser.parse_args()
+
+    root_logger = logging.getLogger()
+    log_path = Path('download.log')
+    if not any(isinstance(h, logging.FileHandler) and Path(getattr(h, 'baseFilename', '')).resolve() == log_path.resolve() for h in root_logger.handlers):
+        file_handler = logging.FileHandler(log_path, encoding='utf-8')
+        file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+        root_logger.addHandler(file_handler)
 
     logger.info("=" * 60)
     logger.info("灵猫墨韵 - 数据下载工具")

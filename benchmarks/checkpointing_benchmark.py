@@ -17,7 +17,7 @@ import gc
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -504,7 +504,7 @@ def main():
         device = "cuda" if torch.cuda.is_available() else "cpu"
     
     print(f"\n{'#'*70}")
-    print(f"# GRADIENT CHECKPOINTING BENCHMARK")
+    print("# GRADIENT CHECKPOINTING BENCHMARK")
     print(f"# Device: {device}")
     print(f"# CUDA Available: {torch.cuda.is_available()}")
     if torch.cuda.is_available():

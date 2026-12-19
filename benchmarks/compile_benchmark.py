@@ -16,7 +16,7 @@ import torch
 import argparse
 import csv
 from pathlib import Path
-from typing import Dict, List, Tuple, Optional
+from typing import Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -162,7 +162,7 @@ def run_benchmark(
     results = []
 
     print(f"\n{'='*70}")
-    print(f"torch.compile() Performance Benchmark")
+    print("torch.compile() Performance Benchmark")
     print(f"{'='*70}")
     print(f"Model size: {model_size}")
     print(f"Configuration: d_model={config['d_model']}, layers={config['num_layers']}, "
@@ -195,18 +195,18 @@ def run_benchmark(
             is_compiled = True
             print(f"  Compilation time: {format_time(compile_time)}")
         elif mode == "none":
-            print(f"  Running eager mode (no compilation)")
+            print("  Running eager mode (no compilation)")
 
-        print(f"  Warming up...")
+        print("  Warming up...")
         _ = benchmark_model(model, batch_size, seq_len, num_iters=5, warmup_iters=5, device=device)
 
-        print(f"  Benchmarking forward pass...")
+        print("  Benchmarking forward pass...")
         forward_results = benchmark_model(
             model, batch_size, seq_len, num_iters=num_iters,
             warmup_iters=10, device=device, mode="forward_only"
         )
 
-        print(f"  Benchmarking training pass...")
+        print("  Benchmarking training pass...")
         model.train()
         training_results = benchmark_model(
             model, batch_size, seq_len, num_iters=num_iters,
@@ -230,7 +230,7 @@ def run_benchmark(
 
         results.append(result)
 
-        print(f"\n  Results:")
+        print("\n  Results:")
         print(f"    Forward pass: {format_time(forward_results['avg_time'])} per batch")
         print(f"    Forward throughput: {forward_results['throughput']:.2f} tokens/s")
         print(f"    Training pass: {format_time(training_results['avg_time'])} per batch")

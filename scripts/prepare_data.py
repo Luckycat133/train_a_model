@@ -4,7 +4,6 @@
 将原始数据转换为项目格式（JSONL），进行数据清洗、去重，添加特殊标记，生成训练/验证/测试集
 """
 
-import os
 import sys
 import re
 import json
@@ -16,7 +15,6 @@ import logging
 from pathlib import Path
 from typing import Dict, List, Set, Optional, Tuple
 from datetime import datetime
-from concurrent.futures import ProcessPoolExecutor, as_completed
 import random
 
 try:
@@ -53,12 +51,7 @@ class DataCleaner:
     """数据清洗器"""
 
     def __init__(self):
-        self.unicode_pattern = re.compile(
-            '[^\u4e00-\u9fff\u3400-\u4dbf\uff00-\uffef'
-            '\u3000-\u303f\u2000-\u206f'
-            'a-zA-Z0-9\s,.!?;:\'\"。，！？；：""''【】《》（）\(\)\[\]\{\}'
-            '\u2014\u2018\u2019\u201c\u201d\u3001\u3002\uff0c\uff0e]+'
-        )
+        self.unicode_pattern = re.compile('[^一-\u9fff㐀-䶿\uff00-\uffef\u3000-〿\u2000-\u206fa-zA-Z0-9\\s,.!?;:\'"。，！？；：""\'\'【】《》（）\\(\\)\\[\\]\\{\\}\\u2014\\u2018\\u2019\\u201c\\u201d\\u3001\\u3002\\uff0c\\uff0e]+')
         self.whitespace_pattern = re.compile(r'\s+')
         self.html_pattern = re.compile(r'<[^>]+>')
         # Keep URL separators (including IPv6 brackets); the final dash is literal.

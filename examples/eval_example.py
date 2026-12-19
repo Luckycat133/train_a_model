@@ -97,9 +97,9 @@ def load_model_for_eval(
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     
     if config is None:
-        model_config = ModelConfig()
+        _ = ModelConfig()
     else:
-        model_config = config.model
+        _ = config.model
     
     model_kwargs = config.to_model_kwargs() if config else {}
     

@@ -4,7 +4,6 @@
 合并多个数据源，支持数据混合比例配置，按比例采样
 """
 
-import os
 import sys
 import json
 import argparse
@@ -18,7 +17,7 @@ from collections import defaultdict
 
 try:
     import yaml
-    from tqdm import tqdm
+    import tqdm  # noqa: F401
 except ImportError:
     print("请安装依赖: pip install pyyaml tqdm")
     sys.exit(1)

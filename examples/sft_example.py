@@ -4,7 +4,6 @@ This script demonstrates how to run SFT experiments using the
 Lingmao Moyun configuration system.
 """
 
-import os
 import sys
 import argparse
 from pathlib import Path
@@ -86,9 +85,8 @@ def prepare_sft_dataset(input_file: str, output_file: str):
         input_file: Path to raw training data.
         output_file: Path to save the formatted SFT dataset.
     """
-    import json
     
-    print(f"\nPreparing SFT dataset...")
+    print("\nPreparing SFT dataset...")
     print(f"  Input: {input_file}")
     print(f"  Output: {output_file}")
     

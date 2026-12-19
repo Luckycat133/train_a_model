@@ -13,13 +13,13 @@ import torch
 import argparse
 import csv
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict
 
 # Add project root
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.model import ModernAttention, MultiHeadLatentAttention, SimpleTransformer
-from src.config import DEFAULT_D_MODEL, DEFAULT_NHEAD, MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS
+from src.config import MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS
 
 
 def get_memory_usage() -> int:
@@ -41,7 +41,7 @@ def benchmark_flash_attention(
 ) -> Dict[str, float]:
     """Benchmark Flash Attention vs Naive Attention."""
     print(f"\n{'='*60}")
-    print(f"Benchmarking Flash Attention vs Naive Attention")
+    print("Benchmarking Flash Attention vs Naive Attention")
     print(f"{'='*60}")
     print(f"Configuration: d_model={d_model}, heads={num_heads}, batch={batch_size}, seq_len={seq_len}")
     print(f"Device: {device}")
@@ -118,7 +118,7 @@ def benchmark_flash_attention(
         "memory_ratio": naive_mem / flash_mem if flash_mem > 0 else float('inf')
     }
     
-    print(f"\nResults:")
+    print("\nResults:")
     print(f"Flash Attention: {results['flash_time_per_iter']*1000:.2f}ms/iter, {results['flash_memory_bytes']/1024/1024:.2f}MB")
     print(f"Naive Attention: {results['naive_time_per_iter']*1000:.2f}ms/iter, {results['naive_memory_bytes']/1024/1024:.2f}MB")
     print(f"Speedup: {results['speedup']:.2f}x, Memory ratio: {results['memory_ratio']:.2f}x")
@@ -138,7 +138,7 @@ def benchmark_mla(
 ) -> Dict[str, float]:
     """Benchmark Multi-Head Latent Attention (MLA) vs Standard Attention."""
     print(f"\n{'='*60}")
-    print(f"Benchmarking MLA vs Standard Attention")
+    print("Benchmarking MLA vs Standard Attention")
     print(f"{'='*60}")
     print(f"Configuration: d_model={d_model}, heads={num_heads}, latent_dim={latent_dim}")
     print(f"batch={batch_size}, seq_len={seq_len}, device={device}")
@@ -198,7 +198,7 @@ def benchmark_mla(
         "time_ratio": std_time / mla_time if mla_time > 0 else 1.0
     }
     
-    print(f"\nResults:")
+    print("\nResults:")
     print(f"Standard: {results['standard_time_per_iter']*1000:.2f}ms/iter, KV cache: {results['standard_cache_bytes']/1024:.2f}KB")
     print(f"MLA:      {results['mla_time_per_iter']*1000:.2f}ms/iter, KV cache: {results['mla_cache_bytes']/1024:.2f}KB")
     print(f"KV cache compression: {results['cache_compression_ratio']:.2f}x")
@@ -278,7 +278,7 @@ def benchmark_full_model(
         "memory_usage_bytes": mem_usage
     }
     
-    print(f"\nResults:")
+    print("\nResults:")
     print(f"Forward pass: {results['forward_time_per_iter']*1000:.2f}ms/iter")
     print(f"Generation: {results['generation_time_per_token']*1000:.2f}ms/token")
     print(f"Memory: {results['memory_usage_bytes']/1024/1024:.2f}MB")
@@ -318,7 +318,6 @@ def run_all_benchmarks(output_file: str = None):
 
 def save_results_to_csv(results: Dict, filename: str):
     """Save benchmark results to CSV file."""
-    import csv
     from datetime import datetime
     
     filepath = Path(filename)

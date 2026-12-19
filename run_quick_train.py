@@ -64,7 +64,6 @@ def main():
     # Try generating something
     try:
         print("\nTesting generation...")
-        from src.model import SimpleTransformer
         from tokenizer import ClassicalTokenizer
         
         tokenizer = ClassicalTokenizer()

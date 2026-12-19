@@ -11,7 +11,6 @@ import json
 import base64
 import urllib.request
 import urllib.error
-import os
 from pathlib import Path
 
 GITHUB_API = "https://api.github.com"

@@ -19,16 +19,22 @@ class PackedDatasetMixedRecordsTest(unittest.TestCase):
             for extension in (".json", ".jsonl"):
                 with self.subTest(dataset=dataset_class.__name__, extension=extension):
                     with tempfile.TemporaryDirectory() as tmp:
-                        def read_first(records, name):
-                            path = Path(tmp) / (name + extension)
-                            if extension == ".json":
+                        def read_first(
+                            records,
+                            name,
+                            ext=extension,
+                            cls=dataset_class,
+                            opts=options,
+                        ):
+                            path = Path(tmp) / (name + ext)
+                            if ext == ".json":
                                 serialized = json.dumps(records, ensure_ascii=False)
                             else:
                                 serialized = "\n\n".join(
                                     json.dumps(item, ensure_ascii=False) for item in records
                                 ) + "\n"
                             path.write_text(serialized, encoding="utf-8")
-                            return dataset_class(path, context_length=49, **options)[0]
+                            return cls(path, context_length=49, **opts)[0]
 
                         expected, actual = read_first(clean, "clean"), read_first(mixed, "mixed")
                         for key in ("input_ids", "labels", "attention_mask"):

@@ -16,22 +16,7 @@ import torch.optim as optim
 from torch.utils.data import DataLoader
 
 from src.model import SimpleTransformer
-from src.dataset import LMDataset
 from src.logger import get_logger
-from src.config import (
-    DEFAULT_CONTEXT_LENGTH,
-    DEFAULT_D_MODEL,
-    DEFAULT_DIM_FEEDFORWARD,
-    DEFAULT_DROPOUT,
-    DEFAULT_NHEAD,
-    DEFAULT_NUM_LAYERS,
-    DEFAULT_VOCAB_SIZE,
-    DEFAULT_BATCH_SIZE,
-    DEFAULT_LEARNING_RATE,
-    DEFAULT_EPOCHS,
-    DEFAULT_MAX_GRAD_NORM,
-    DEFAULT_WEIGHT_DECAY,
-)
 
 logger = get_logger("LingmaoMoyun.TrainUsable")
 
@@ -129,7 +114,7 @@ def prepare_texts_from_jsonl(jsonl_path):
                 text = item.get("text", "") or item.get("content", "")
                 if text:
                     texts.append(text)
-            except:
+            except (json.JSONDecodeError, TypeError, ValueError, KeyError):
                 pass
     return texts
 

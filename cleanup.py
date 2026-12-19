@@ -8,16 +8,13 @@
 """
 
 import os
-import sys
 import time
 import shutil
 import argparse
-import json
 import re
 from pathlib import Path
 from datetime import datetime
 import logging
-from typing import List, Dict, Tuple, Set, Optional
 import fnmatch
 
 # 设置日志记录
@@ -513,7 +510,7 @@ def analyze_space_usage(min_size_mb=10, top_count=20):
     root_dirs.sort(key=lambda x: x[1], reverse=True)
     
     # 显示根目录大小
-    print(f"\n主要目录大小:")
+    print("\n主要目录大小:")
     for dir_path, size in root_dirs:
         print(f"  {dir_path.name:<25} {format_size(size):>10}")
     
@@ -572,7 +569,6 @@ def compare_directories():
     
     # 分析dataset目录中的文件类型和数量
     print("\n数据集目录内容分析:")
-    dataset_files = {}
     for ext in [".jsonl", ".txt", ".json", ".bin", ".idx"]:
         count = len(list(dataset_dir.glob(f"**/*{ext}")))
         if count > 0:
@@ -636,7 +632,7 @@ echo "清理完成!"
             with open(script_path, "w") as f:
                 f.write(script_content)
             os.chmod(script_path, 0o755)
-            logger.info(f"脚本已创建并设置可执行权限")
+            logger.info("脚本已创建并设置可执行权限")
         except Exception as e:
             logger.error(f"无法创建清理脚本: {e}")
     return script_path

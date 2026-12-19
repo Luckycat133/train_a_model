@@ -1,15 +1,12 @@
 import torch
-import torch.nn as nn
 import argparse
-import os
 import json
 import logging
 from tqdm import tqdm
 from datetime import datetime
 from pathlib import Path
 import time
-from functools import lru_cache
-from typing import List, Optional, Tuple, Union, Generator
+from typing import List, Optional, Union, Generator
 from dataclasses import dataclass
 
 from src.model import SimpleTransformer as LingmaoLM
@@ -467,7 +464,6 @@ def generate_stream(model, tokenizer, prompt: str,
     else:
         stopping_criteria = {eos_token_id}
     
-    generated_text_so_far = ""
     last_yielded_pos = len(prompt)
     
     with torch.no_grad():
@@ -508,7 +504,6 @@ def generate_stream(model, tokenizer, prompt: str,
             if len(current_text) > last_yielded_pos:
                 new_text = current_text[last_yielded_pos:]
                 yield new_text
-                generated_text_so_far = current_text
                 last_yielded_pos = len(current_text)
 
 
