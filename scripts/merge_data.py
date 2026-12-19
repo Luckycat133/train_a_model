@@ -217,8 +217,18 @@ def main():
 
     merger = DataMerger(input_dir=args.input, output_dir=args.output)
 
-    jsonl_files = list(Path(args.input).glob('*.jsonl'))
-    jsonl_files = [f for f in jsonl_files if f.stem not in ['train', 'val', 'test']]
+    output_file = merger.output_dir / 'merged.jsonl'
+    same_directory = merger.input_dir.resolve() == merger.output_dir.resolve()
+    jsonl_files = []
+    for shard in merger.input_dir.glob('*.jsonl'):
+        # A prior in-place result is not an input. A file with that name in a
+        # separate input directory, however, can be a perfectly valid shard.
+        if same_directory and shard.name == output_file.name:
+            continue
+        if output_file.exists() and shard.exists() and output_file.samefile(shard):
+            parser.error(f"输出文件与输入分片指向同一文件: {shard}")
+        if shard.stem not in {'train', 'val', 'test'}:
+            jsonl_files.append(shard)
 
     if not jsonl_files:
         logger.warning(f"在 {args.input} 中没有找到数据文件")
@@ -269,7 +279,6 @@ def main():
     import random
     random.shuffle(merged_data)
 
-    output_file = merger.output_dir / 'merged.jsonl'
     merger.save_jsonl(output_file, merged_data)
 
     logger.info("\n" + "=" * 60)
