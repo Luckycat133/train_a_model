@@ -6,6 +6,12 @@
 
 - 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
 
+## [0.10.27] - 2026-12-19
+
+- 新增纯标准库端到端离线消融编排与结果审计模块 `scripts/colab_r4/ablation_orchestrator.py`（`plan_and_prepare_ablation`、`audit_ablation_outcome` 与 `--prepare-bundle`/`--audit-outcome` CLI）：串联 `ablation_plan.py`、`ablation_runner.py` 与 `scripts/classical_eval/ablation_bridge.py`，输出防覆盖 `t4-ablation-bundle-v1` 回执（含 `spec_sha256`/`manifest_sha256`/`bundle_sha256`）并在结果审计前强制校验工作区完整性、双臂检查点防碰撞及数据身份一致，产出 `quality_passed` 恒为 `false` 的 `t4-ablation-audit-v1` 确定性裁决（13 项离线测试通过）。
+- 新增纯标准库遍末边界与消融启动前就绪检查模块 `scripts/colab_r4/readiness_check.py`（`check_epoch_boundary_readiness`、`check_ablation_preflight` 与 `--check-epoch`/`--check-ablation-preflight` CLI）：以参数化目标更新步数核验完整检查点摘要/计数、进度余量及活跃/陈旧运行冲突，并联合 `verify_ablation_workspace` 核对父检查点一致与双臂目录/运行 ID 隔离，输出规范 `t4-readiness-report-v1` JSON（就绪返回退出码 `0`，未就绪返回 `2`；42 项离线测试通过）。
+- 冻结活跃 R4d 训练源码、数据与检查点均保持不变；离线单元测试不替代真实 T4 消融运行或语义质量验收。
+
 ## [0.10.26] - 2026-12-19
 
 - 新增纯标准库受控 T4 消融工作区执行器 `scripts/colab_r4/ablation_runner.py`（`materialize_arm_stage_plan`、`build_arm_command`、`prepare_ablation_workspace`、`verify_ablation_workspace` 与 `--prepare`/`--verify-workspace` CLI）：基于 `ablation_plan.py` 合同物化对齐 `scripts/continue_classical.py` 字段的隔离 `control`/`treatment` 阶段计划（保留 `parent.model`/`parent.tokenizer_sha256`，映射 `repetition_weight`/`repetition_scope`/`epoch_window_shifts`/`allow_extra_window` 且严禁对照组继承处理组参数）、生成经 `continue_classical.py` 参数解析核验的独立命令（`--pilot-updates` 与 `--full-stage` 显式边界、`--folder-id` 绑定）并输出防覆盖 SHA-256 清单与防篡改校验（13 项离线测试通过）。

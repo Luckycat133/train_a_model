@@ -8,6 +8,10 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 0.10.27 受控 T4 消融端到端编排与启动前就绪检查（2026-12-19）
+
+新增纯标准库[消融端到端编排与审计器](scripts/colab_r4/ablation_orchestrator.py)（`plan_and_prepare_ablation`、`audit_ablation_outcome`，串联 `ablation_plan.py`、`ablation_runner.py` 与 `ablation_bridge.py`，输出不可覆盖的 `t4-ablation-bundle-v1` 回执与 `quality_passed=false` 的 `t4-ablation-audit-v1` 确定性裁决；[离线回归](tests/test_colab_ablation_orchestrator.py) 13 项通过）以及[遍末边界与消融启动前就绪检查](scripts/colab_r4/readiness_check.py)（`check_epoch_boundary_readiness`、`check_ablation_preflight`，核验检查点完整性、目标更新进度、运行冲突、父检查点一致性与双臂隔离，输出 `t4-readiness-report-v1` 并按就绪状态返回 `0`/`2`；[离线回归](tests/test_colab_readiness_check.py) 42 项通过）。冻结训练源、数据与检查点未动；离线单元测试不替代真实 T4 运行或语义质量验收。
+
 ## 0.10.26 受控 T4 消融工作区执行器与防篡改清单（2026-12-19）
 
 新增纯标准库[受控 T4 消融工作区执行器](scripts/colab_r4/ablation_runner.py)（`materialize_arm_stage_plan`、`build_arm_command`、`prepare_ablation_workspace`、`verify_ablation_workspace`），把 `t4-ablation-plan-v1` 合同物化为对齐 `scripts/continue_classical.py` 字段的隔离 `control`/`treatment` 阶段计划（保留 `parent.model`/`tokenizer_sha256`，映射 `repetition_weight`/`repetition_scope`/`epoch_window_shifts`/`allow_extra_window`）与绑定独立目录和 `--pilot-updates`/`--full-stage` 边界的命令行，并写入不可覆盖的 `t4-ablation-workspace-v1` SHA-256 清单与防篡改校验；[离线回归](tests/test_colab_ablation_runner.py) 13 项通过。冻结训练源、数据与检查点未动；离线单元测试不替代真实 T4 运行或语义质量验收。
