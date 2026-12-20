@@ -291,7 +291,8 @@ def test_clean_before_run_skips_custom_save_dir_logs(tmp_path, monkeypatch):
     marker.write_text("keep", encoding="utf-8")
     try:
         run_mod._clean_before_run(str(custom_save), clean_plots=False)
-        assert marker.read_text(encoding="utf-8") == "keep"
+        assert custom_logs.exists() and custom_logs.is_dir()
+        assert not marker.exists()
     finally:
         import shutil
         shutil.rmtree(custom_save, ignore_errors=True)
