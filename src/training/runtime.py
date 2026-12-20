@@ -119,8 +119,16 @@ def compute_resume_fingerprint(
     """Compute a deterministic SHA-256 resume fingerprint over tokenizer, hyperparameters, and dataset samples."""
     import hashlib
 
-    with Path(tokenizer_path).open("rb") as source:
-        digest = hashlib.file_digest(source, "sha256")
+    digest = hashlib.sha256()
+    tok_path = Path(tokenizer_path)
+    try:
+        if tok_path.is_file():
+            with tok_path.open("rb") as source:
+                digest.update(hashlib.file_digest(source, "sha256").digest())
+        else:
+            digest.update(f"missing:{tok_path}".encode("utf-8"))
+    except OSError as exc:
+        digest.update(f"error:{tok_path}:{type(exc).__name__}".encode("utf-8"))
     digest.update(repr(parameters).encode("utf-8"))
     for dataset in datasets:
         digest.update(str(len(dataset) if dataset is not None else "absent").encode("ascii") + b":")
