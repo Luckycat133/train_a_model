@@ -41,7 +41,8 @@ logger = get_logger("LingmaoMoyun")
 
 def _clean_before_run(model_save_dir: str, clean_plots: bool = True) -> None:
     """Delete old log directories and optionally plot files before training."""
-    log_dir = Path("logs") / "train_model"
+    repo_root = Path(__file__).resolve().parent.parent
+    log_dir = repo_root / "logs" / "train_model"
     if log_dir.exists():
         shutil.rmtree(log_dir)
         log_dir.mkdir(parents=True, exist_ok=True)

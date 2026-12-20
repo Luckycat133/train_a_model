@@ -176,6 +176,13 @@ class LMDataset(Dataset):
                 self.token_chunks.append(content)
                 new_chunks += 1
 
+                if new_chunks % 1000 == 0 and _track_memory() > 2048:
+                    logger.warning(
+                        "Memory usage exceeded 2 GB limit while reading %s, stopping early",
+                        file_path,
+                    )
+                    break
+
                 if (
                     self.max_chunks is not None
                     and len(self.token_chunks) >= self.max_chunks

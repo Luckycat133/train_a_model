@@ -14,7 +14,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional, Tuple, List
 from dataclasses import dataclass
+import logging
 import warnings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -190,10 +193,10 @@ class AWQLinear(nn.Module):
         normalized = []
         for act in input_activations:
             if act.shape[-1] != in_features:
-                warnings.warn(
-                    f"Skipping activation tensor with feature dim {act.shape[-1]} != weight in_features {in_features}",
-                    UserWarning,
-                    stacklevel=2,
+                logger.debug(
+                    "Skipping activation tensor with feature dim %d != weight in_features %d",
+                    act.shape[-1],
+                    in_features,
                 )
                 continue
             normalized.append(act.reshape(-1, in_features).to(device=weight.device, dtype=torch.float32))

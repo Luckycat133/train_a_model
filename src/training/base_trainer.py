@@ -108,7 +108,11 @@ class BaseTrainer(ABC):
         return resolve_device()
 
     def _setup_signal_handlers(self) -> None:
+        trainer_ref = self
+
         def handler(sig: int, frame) -> None:
+            trainer_ref.terminate_training = True
+            trainer_ref.save_checkpoint_signal = True
             BaseTrainer.TERMINATE_TRAINING = True
             BaseTrainer.SAVE_CHECKPOINT_SIGNAL = True
             logger.warning("Termination signal received - will save checkpoint and exit")

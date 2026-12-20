@@ -81,7 +81,7 @@ except ImportError:
                 "dim_feedforward": 3072,
                 "dropout": 0.1,
                 "max_len": 1024,
-                "vocab_size": 50000,
+                "vocab_size": 30000,
                 "num_kv_heads": None,
                 "head_dim": 64,
                 "use_weight_tying": True,

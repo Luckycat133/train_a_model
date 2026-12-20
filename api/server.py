@@ -127,7 +127,7 @@ async def startup_event():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     
     tokenizer_path = os.getenv("TOKENIZER_PATH", "tokenizer.json")
-    model_path = os.getenv("MODEL_PATH", "model_weights/best_model_v0.4.pt")
+    model_path = os.getenv("MODEL_PATH", "model_weights/lingmao_moyun_best.pt")
     if not os.path.exists(model_path):
         raise FileNotFoundError(f"模型文件不存在: {model_path}")
     

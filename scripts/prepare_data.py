@@ -218,8 +218,9 @@ class DataPreparer:
                 if content:
                     cleaned = self.cleaner.clean_text(content)
                     if cleaned:
-                        item['content'] = cleaned
-                        cleaned_items.append(item)
+                        item_copy = dict(item)
+                        item_copy['content'] = cleaned
+                        cleaned_items.append(item_copy)
 
             stats['cleaned'] = len(cleaned_items)
 

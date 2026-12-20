@@ -85,10 +85,23 @@ class DataDownloader:
         return {}
 
     def _save_checkpoint(self):
-        """保存断点续传信息"""
+        """原子保存断点续传信息"""
         try:
-            with open(self.checkpoint_file, 'w', encoding='utf-8') as f:
-                json.dump(self.checkpoint, f, indent=2, ensure_ascii=False)
+            fd, tmp_path = tempfile.mkstemp(
+                dir=str(self.output_dir),
+                prefix=".download_checkpoint_",
+                suffix=".tmp",
+            )
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump(self.checkpoint, f, indent=2, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, self.checkpoint_file)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+                raise
         except Exception as e:
             logger.error(f"无法保存断点文件: {e}")
 
