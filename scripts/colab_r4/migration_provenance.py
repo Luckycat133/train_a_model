@@ -117,6 +117,23 @@ def _compute_runtime_diff(
     return diff, changed_keys
 
 
+def _normalize_run_id(value: str) -> str:
+    return value.strip()
+
+
+def _normalize_fingerprint(value: str) -> str:
+    return value.strip().lower()
+
+
+def _normalize_namespace(value: str) -> str:
+    text = value.strip().lower()
+    if "://" in text:
+        scheme, rest = text.split("://", 1)
+        rest = re.sub(r"/+", "/", rest).rstrip("/")
+        return f"{scheme}://{rest}"
+    return re.sub(r"/+", "/", text).rstrip("/")
+
+
 def build_migration_receipt(
     *,
     parent_run_id: str,
@@ -167,9 +184,9 @@ def build_migration_receipt(
             "reason": reason,
         },
         "isolation": {
-            "distinct_run_id": parent_run_id != target_run_id,
-            "distinct_fingerprint": parent_fingerprint != target_fingerprint,
-            "distinct_namespace": parent_namespace != target_namespace,
+            "distinct_run_id": _normalize_run_id(parent_run_id) != _normalize_run_id(target_run_id),
+            "distinct_fingerprint": _normalize_fingerprint(parent_fingerprint) != _normalize_fingerprint(target_fingerprint),
+            "distinct_namespace": _normalize_namespace(parent_namespace) != _normalize_namespace(target_namespace),
             "parent_checkpoint_immutable": True,
         },
     }
@@ -215,8 +232,16 @@ def verify_migration_provenance(
         )
 
     # Canonical receipt_sha256 verification when present.
-    receipt_sha = receipt.get("receipt_sha256")
-    if receipt_sha is not None:
+    if "receipt_sha256" not in receipt or receipt.get("receipt_sha256") is None:
+        warnings.append(
+            _make_warning(
+                "missing-receipt-sha256",
+                "receipt_sha256",
+                "receipt_sha256 is omitted; integrity digest could not be verified",
+            )
+        )
+    else:
+        receipt_sha = receipt.get("receipt_sha256")
         if not _is_hex64(receipt_sha):
             errors.append(
                 _make_error("invalid-sha256", "receipt_sha256", "receipt_sha256 must be lowercase 64-hex")
@@ -341,13 +366,13 @@ def verify_migration_provenance(
 
     # Isolation invariants (detect run/fingerprint/namespace reuse).
     if _is_non_empty_str(parent_run_id) and _is_non_empty_str(target_run_id):
-        if parent_run_id == target_run_id:
+        if _normalize_run_id(parent_run_id) == _normalize_run_id(target_run_id):
             errors.append(
                 _make_error("run-id-collision", "target.run_id", "target.run_id must differ from parent.run_id")
             )
 
     if _is_lowercase_hex(parent_fp) and _is_lowercase_hex(target_fp):
-        if parent_fp == target_fp:
+        if _normalize_fingerprint(parent_fp) == _normalize_fingerprint(target_fp):
             errors.append(
                 _make_error(
                     "fingerprint-reuse",
@@ -357,7 +382,7 @@ def verify_migration_provenance(
             )
 
     if _is_non_empty_str(parent_ns) and _is_non_empty_str(target_ns):
-        if parent_ns == target_ns:
+        if _normalize_namespace(parent_ns) == _normalize_namespace(target_ns):
             errors.append(
                 _make_error(
                     "namespace-collision",
@@ -508,6 +533,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             rendered = json.dumps(receipt, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
             if args.out:
                 out_path = Path(args.out)
+                if out_path.exists():
+                    raise MigrationProvenanceError(
+                        "output-exists",
+                        f"refusing to overwrite existing file: {out_path}",
+                    )
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_text(rendered, encoding="utf-8")
             else:

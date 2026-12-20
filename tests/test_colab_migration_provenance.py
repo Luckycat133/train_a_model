@@ -205,3 +205,56 @@ def test_cli_build_and_verify_exit_codes(tmp_path: Path, capsys):
     capsys.readouterr()
     rc_io = main(["verify-migration", str(tmp_path / "missing.json")])
     assert rc_io == 2
+
+
+def test_reject_whitespace_and_uri_normalized_collisions():
+    run_receipt = _make_valid_receipt(target_run_id=" run-stage-a ")
+    run_report = verify_migration_provenance(run_receipt)
+    assert run_report["ok"] is False
+    assert any(e["code"] == "run-id-collision" for e in run_report["errors"])
+
+    ns_receipt = _make_valid_receipt(
+        parent_namespace="synth://ns/stage-a/",
+        target_namespace="SYNTH://NS//stage-a",
+    )
+    ns_report = verify_migration_provenance(ns_receipt)
+    assert ns_report["ok"] is False
+    assert any(e["code"] == "namespace-collision" for e in ns_report["errors"])
+
+
+def test_parent_sha256_starting_with_one_has_no_leak_false_positive():
+    sha_one = "1" + "a" * 63
+    receipt = _make_valid_receipt(parent_sha256=sha_one)
+    report = verify_migration_provenance(receipt, expected_parent_sha256=sha_one)
+    assert report["ok"] is True
+    assert report["errors"] == []
+
+
+def test_missing_receipt_sha256_emits_warning():
+    receipt = _make_valid_receipt()
+    del receipt["receipt_sha256"]
+    report = verify_migration_provenance(receipt)
+    assert report["ok"] is True
+    assert any(w["code"] == "missing-receipt-sha256" for w in report["warnings"])
+
+
+def test_cli_build_receipt_exclusive_out_refuses_overwrite(tmp_path: Path, capsys):
+    out_path = tmp_path / "existing.json"
+    out_path.write_text("{}", encoding="utf-8")
+    capsys.readouterr()
+    rc = main([
+        "build-receipt",
+        "--parent-run-id", "run-a",
+        "--parent-updates", "500",
+        "--parent-tokens", "100000",
+        "--parent-sha256", PARENT_SHA,
+        "--parent-fingerprint", PARENT_FP,
+        "--parent-namespace", "synth://ns/a",
+        "--target-run-id", "run-b",
+        "--target-fingerprint", TARGET_FP,
+        "--target-namespace", "synth://ns/b",
+        "--out", str(out_path),
+    ])
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert "output-exists" in captured.err
