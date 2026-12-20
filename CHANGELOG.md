@@ -6,6 +6,12 @@
 
 - 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
 
+## [0.10.29] - 2026-12-20
+
+- 新增纯标准库阶段回执与配额账本 Schema 校验器 `scripts/colab_r4/receipt_validator.py`（`validate_receipt_payload`、`validate_manifest_payload`、`validate_quota_ledger_payload`、`validate_bundle_payload`、`scan_text_for_leaks` 与 `validate-receipt`/`validate-manifest`/`validate-quota-ledger`/`validate-bundle`/`leak-scan` CLI）：核验阶段/验证回执、消融清单与配额账本 JSON/JSONL 的 Schema 一致性、步数/时间戳单调性、`explicit_limit` 布尔语义与 `kind=="limit"` 匹配及公仓泄漏扫描（排除标准 32/40/64 位小写十六进制摘要误报），输出带 `report_sha256` 的 `t4-receipt-validation-v1` 报告（14 项离线测试通过）。
+- 新增纯标准库离线消融产物确定性归档与防篡改校验器 `scripts/colab_r4/ablation_archive.py`（`pack_ablation_archive`、`verify_ablation_archive`、`inspect_ablation_archive` 与 `pack`/`verify`/`inspect` CLI）：将消融契约、清单、预演报告、面板趋势与审计裁决打包为目录或固定时间戳（`2020-01-01 00:00:00`）的字节级可复现 `.zip` 归档，生成 `archive-index.json`（`t4-ablation-archive-index-v1`）与 `SHA256SUMS`，并在校验时拒绝 zip 路径穿越、重复条目与目录符号链接，核验摘要/大小/Schema 与按角色对齐的跨产物身份一致性（`t4-ablation-archive-verify-v1`，`quality_passed=false`；12 项离线测试通过）。
+- 冻结活跃 R4d 训练源码、数据与检查点均保持不变；离线单元测试与归档校验不替代真实 T4 消融运行或语义质量验收。
+
 ## [0.10.28] - 2026-12-20
 
 - 新增纯标准库受控 T4 消融离线预演报告生成器 `scripts/colab_r4/ablation_dry_run_report.py`（`build_ablation_dry_run_report`、`render_dry_run_markdown`、`verify_dry_run_report` 与 `--generate`/`--verify-report` CLI）：联合 `readiness_check.py`、`ablation_orchestrator.py` 与 `ablation_runner.py` 校验遍末边界就绪、消融工作区启动前检查与可选 `t4-ablation-bundle-v1` 回执，提取 `control`/`treatment` 阶段计划差异（含非预期分歧告警）与双臂命令，输出防篡改 `t4-ablation-dry-run-report-v1` JSON（`quality_passed` 恒为 `false`、`offline_dry_run=true`、`report_sha256`）及确定性 Markdown 启动清单，支持原子独占 `--json-out`/`--md-out`（9 项离线测试通过）。

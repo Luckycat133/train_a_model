@@ -2,6 +2,10 @@
 
 ## 当前维护入口 — 2026-12-13
 
+### 0.10.29 回执与配额账本校验器及确定性消融归档
+
+新增纯标准库[阶段回执与配额账本 Schema 校验器](scripts/colab_r4/receipt_validator.py)（输出 `t4-receipt-validation-v1`，核验回执/清单/配额账本单调性、`explicit_limit` 语义与公仓泄漏，[离线回归](tests/test_colab_receipt_validator.py) 14 项通过）与[离线消融产物确定性归档与校验器](scripts/colab_r4/ablation_archive.py)（输出 `t4-ablation-archive-index-v1` 与 `t4-ablation-archive-verify-v1`，支持目录与固定时间戳 `.zip` 打包、路径穿越/符号链接拒绝与跨产物身份核验，[离线回归](tests/test_colab_ablation_archive.py) 12 项通过）。冻结训练源/数据/检查点保持不变；离线测试与归档校验不替代真实 T4 消融运行或质量验收。
+
 ### 0.10.28 消融离线预演报告与跨检查点面板回归趋势
 
 新增纯标准库[消融离线预演报告生成器](scripts/colab_r4/ablation_dry_run_report.py)（联合 `readiness_check.py`、`ablation_orchestrator.py` 与 `ablation_runner.py` 输出 `t4-ablation-dry-run-report-v1` 与 Markdown 启动清单，[离线回归](tests/test_colab_ablation_dry_run_report.py) 9 项通过）与[跨检查点面板回归趋势分析](scripts/classical_eval/panel_regression.py)（基于 `panels.diagnose()` 输出 `classical-panel-snapshot-v1`、`classical-panel-comparison-v1` 与 `classical-panel-trend-v1`，[离线回归](tests/test_classical_eval_panel_regression.py) 10 项通过）。冻结训练源/数据/检查点保持不变；离线测试与预演报告不替代真实 T4 消融运行或质量验收。

@@ -8,6 +8,10 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 0.10.29 回执与配额账本校验器及确定性消融归档（2026-12-20）
+
+新增纯标准库[阶段回执与配额账本 Schema 校验器](scripts/colab_r4/receipt_validator.py)（`validate_receipt_payload`、`validate_manifest_payload`、`validate_quota_ledger_payload`、`validate_bundle_payload`、`scan_text_for_leaks`，核验 Schema 版本、步数/时间戳单调性、`explicit_limit` 与 `kind=="limit"` 一致性及公仓泄漏，输出 `t4-receipt-validation-v1` 报告；[离线回归](tests/test_colab_receipt_validator.py) 14 项通过）以及[离线消融产物确定性归档与防篡改校验器](scripts/colab_r4/ablation_archive.py)（`pack_ablation_archive`、`verify_ablation_archive`、`inspect_ablation_archive`，支持目录与固定时间戳 `.zip` 字节级复现打包、路径穿越/重复条目/符号链接拒绝、摘要与 `SHA256SUMS` 校验及按角色对齐的跨产物身份一致性核查，输出 `t4-ablation-archive-index-v1` 与 `quality_passed=false` 的 `t4-ablation-archive-verify-v1`；[离线回归](tests/test_colab_ablation_archive.py) 12 项通过）。冻结训练源、数据与检查点未动；离线单元测试与归档校验不替代真实 T4 运行或语义质量验收。
+
 ## 0.10.28 消融离线预演报告与跨检查点面板回归趋势（2026-12-20）
 
 新增纯标准库[受控 T4 消融离线预演报告生成器](scripts/colab_r4/ablation_dry_run_report.py)（`build_ablation_dry_run_report`、`render_dry_run_markdown`、`verify_dry_run_report`，联合 `readiness_check.py`、`ablation_orchestrator.py` 与 `ablation_runner.py` 汇总遍末就绪、工作区启动前核验、双臂阶段计划差异与命令，输出带 `report_sha256` 且 `quality_passed=false` 的 `t4-ablation-dry-run-report-v1` 及 Markdown 清单；[离线回归](tests/test_colab_ablation_dry_run_report.py) 9 项通过）以及[跨检查点面板回归趋势工具](scripts/classical_eval/panel_regression.py)（`analyze_panel_snapshot`、`compare_panel_snapshots`、`summarize_panel_trend`，基于 `panels.diagnose()` 输出 `classical-panel-snapshot-v1`、`classical-panel-comparison-v1` 与严格递增步数的 `classical-panel-trend-v1`，均保持 `quality_passed=false`；[离线回归](tests/test_classical_eval_panel_regression.py) 10 项通过）。冻结训练源、数据与检查点未动；离线单元测试与预演报告不替代真实 T4 运行或语义质量验收。
