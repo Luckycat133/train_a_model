@@ -156,6 +156,19 @@ class DataMerger:
             ratios = {k: v / total_ratio for k, v in ratios.items()}
             total_ratio = 1.0
 
+        if total_target is not None:
+            if total_target < 0:
+                raise ValueError("total_target 不能为负数")
+            if total_target == 0:
+                for category, ratio in ratios.items():
+                    if category in category_data:
+                        self.category_stats[category] = {
+                            'original': len(category_data[category]),
+                            'sampled': 0,
+                            'ratio': ratio,
+                        }
+                return merged
+
         for category, ratio in ratios.items():
             if category not in category_data:
                 logger.warning(f"类别 {category} 没有可用数据")
@@ -163,7 +176,15 @@ class DataMerger:
 
             category_items = category_data[category]
             effective_ratio = ratio if total_ratio == 1.0 else ratio / total_ratio
-            sampled_items = self.sample_by_ratio(category_items, effective_ratio)
+            if total_target is not None:
+                sample_size = min(len(category_items), int(total_target * effective_ratio))
+                sampled_items = (
+                    category_items.copy()
+                    if sample_size >= len(category_items)
+                    else random.sample(category_items, sample_size)
+                )
+            else:
+                sampled_items = self.sample_by_ratio(category_items, effective_ratio)
 
             merged.extend(sampled_items)
             self.category_stats[category] = {
@@ -181,6 +202,9 @@ class DataMerger:
     ) -> List[Dict]:
         """创建均衡数据集"""
         merged = []
+
+        if not category_data:
+            return merged
 
         if samples_per_category is None:
             min_size = min(len(items) for items in category_data.values())

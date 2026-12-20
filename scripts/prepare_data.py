@@ -204,6 +204,10 @@ class DataPreparer:
 
         try:
             if input_file.suffix == '.json':
+                max_json_bytes = 64 * 1024 * 1024
+                file_size = input_file.stat().st_size
+                if file_size > max_json_bytes:
+                    raise ValueError(f"JSON 文件超过大小上限 ({file_size} > {max_json_bytes} 字节): {input_file}")
                 with open(input_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
 

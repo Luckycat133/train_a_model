@@ -55,6 +55,7 @@ class DataDownloader:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.chunk_size = chunk_size
+        self._session_lock = threading.Lock()
         self.session = requests.Session()
         self.session.headers.update({
             'User-Agent': 'LingmaoMoYun-DataDownloader/1.0'
@@ -66,7 +67,8 @@ class DataDownloader:
 
     def close(self) -> None:
         """Close underlying HTTP session."""
-        self.session.close()
+        with self._session_lock:
+            self.session.close()
 
     def __enter__(self):
         return self
@@ -194,7 +196,8 @@ class DataDownloader:
                 return True, output_path
 
         try:
-            response = self.session.get(url, stream=True, timeout=60)
+            with self._session_lock:
+                response = self.session.get(url, stream=True, timeout=60)
             response.raise_for_status()
 
             total_size = int(response.headers.get('content-length', 0))

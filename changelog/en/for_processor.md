@@ -16,12 +16,12 @@
 
 - **Implemented PII Redaction**:
     - Integrated `presidio` library (`presidio-analyzer`, `presidio-anonymizer`) for detecting and redacting Personal Identifiable Information.
-    - Replaced the placeholder `pii_redactor` function in `processor.py` with the actual implementation using Presidio.
+    - Implemented PII redaction in `processor.py` using Presidio.
     - Utilized `spacy` models (e.g., `en_core_web_lg`) to support PII detection.
     - Added PII redaction configurations (enable toggle, entity list, redaction method, replacement tag, Spacy model) to `config/config.yaml` and command-line arguments.
     - Updated `requirements.txt` to include `presidio-analyzer`, `presidio-anonymizer`, and `spacy`.
 - **Implemented Harmful Content Filtering (Infrastructure)**:
-    - Added `check_harmful_content` function in `processor.py` to determine if text is harmful (currently includes placeholder logic, pending model/API integration).
+    - Added `check_harmful_content` function in `processor.py` to determine if text is harmful (historical v2.4.0 note; later removed in the same release).
     - Incorporated this filtering step into the `clean_text` workflow.
     - Added harmful content filtering configurations (enable toggle, model path, confidence threshold) to `config/config.yaml` and command-line arguments.
     - Updated `requirements.txt` to include `transformers` (if not already present or version needs update).

@@ -51,7 +51,7 @@ def _clean_before_run(model_save_dir: str, clean_plots: bool = True) -> None:
     # and when no other run/checkpoint artifacts exist outside that run scope.
     default_save_dir = (repo_root / MODEL_SAVE_DIR).resolve()
     run_scoped_log_dir = resolved_save / "logs"
-    if run_scoped_log_dir.exists() and run_scoped_log_dir.is_dir():
+    if resolved_save != default_save_dir and run_scoped_log_dir.exists() and run_scoped_log_dir.is_dir():
         if resolved_save == repo_root or repo_root not in resolved_save.parents:
             logger.warning(f"Refusing to clean unsafe run-scoped log directory: {run_scoped_log_dir}")
         else:

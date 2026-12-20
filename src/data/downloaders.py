@@ -33,6 +33,7 @@ _DEFAULT_HEADERS = {
 DEFAULT_MAX_ARCHIVE_MEMBER_BYTES = 512 * 1024 * 1024
 DEFAULT_MAX_ARCHIVE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 DEFAULT_MAX_ARCHIVE_MEMBERS = 4096
+DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 
 
 def safe_target_path(base_dir: Union[str, Path], relative_name: Union[str, Path]) -> Path:
@@ -342,7 +343,8 @@ class BaseDownloader(ABC):
         return self._stats.copy()
 
     def _make_request(
-        self, url: str, headers: Optional[Dict[str, str]] = None, params: Optional[Dict[str, Any]] = None
+        self, url: str, headers: Optional[Dict[str, str]] = None, params: Optional[Dict[str, Any]] = None,
+        max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     ) -> Optional[bytes]:
         if params:
             url = f"{url}?{urllib.parse.urlencode(params)}"
@@ -351,7 +353,17 @@ class BaseDownloader(ABC):
         for attempt in range(self.max_retries):
             try:
                 with urlopen(Request(url, headers=merged_headers), timeout=self.timeout) as response:
-                    return response.read()
+                    chunks: List[bytes] = []
+                    total = 0
+                    while True:
+                        chunk = response.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError(f"Response exceeds max size ({max_bytes} bytes): {url}")
+                        chunks.append(chunk)
+                    return b"".join(chunks)
             except (URLError, HTTPError) as exc:
                 logger.warning(f"请求失败（第{attempt + 1}次尝试）: {url}, 错误: {exc}")
                 if attempt < self.max_retries - 1 and self.backoff_base > 0:

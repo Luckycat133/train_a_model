@@ -278,3 +278,106 @@ def test_api_server_routes_and_sse_wiring():
     assert ("POST", "/generate/stream") in route_paths
     assert ("GET", "/model/info") in route_paths
     assert stream_endpoint_calls_iter_sse
+
+
+def test_clean_before_run_skips_custom_save_dir_logs(tmp_path, monkeypatch):
+    from src import run as run_mod
+
+    repo_root = Path(run_mod.__file__).resolve().parent.parent
+    custom_save = repo_root / "tmp_custom_run_dir"
+    custom_logs = custom_save / "logs"
+    custom_logs.mkdir(parents=True, exist_ok=True)
+    marker = custom_logs / "keep.log"
+    marker.write_text("keep", encoding="utf-8")
+    try:
+        run_mod._clean_before_run(str(custom_save), clean_plots=False)
+        assert marker.read_text(encoding="utf-8") == "keep"
+    finally:
+        import shutil
+        shutil.rmtree(custom_save, ignore_errors=True)
+
+
+def test_merge_data_total_target_and_empty_balanced():
+    mod = _load_module_from_path("merge_data_test_rework", "scripts/merge_data.py")
+    merger = mod.DataMerger(input_dir="/tmp", output_dir="/tmp")
+    data = {"a": [{"id": i} for i in range(10)], "b": [{"id": i} for i in range(10)]}
+    merged = merger.merge_with_ratios(data, {"a": 0.5, "b": 0.5}, total_target=6)
+    assert len(merged) == 6
+    assert merger.create_balanced_dataset({}) == []
+
+
+def test_downloaders_response_size_guard_and_checksum_rollback(tmp_path, monkeypatch):
+    from src.data import downloaders as dl_mod
+
+    class _FakeResp:
+        def __init__(self, payload: bytes, status: int = 200, headers: Optional[dict] = None):
+            self._payload = payload
+            self.status = status
+            self.headers = headers or {}
+            self._offset = 0
+
+        def getcode(self):
+            return self.status
+
+        def read(self, n: int = -1):
+            if self._offset >= len(self._payload):
+                return b""
+            chunk = self._payload[self._offset:self._offset + n]
+            self._offset += len(chunk)
+            return chunk
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _DummyDL(dl_mod.BaseDownloader):
+        def fetch_data(self, **kwargs):
+            return iter(())
+
+        def parse_item(self, raw_item):
+            return raw_item
+
+    dl = _DummyDL(output_dir=str(tmp_path), max_retries=1)
+    monkeypatch.setattr(dl_mod, "urlopen", lambda req, timeout=30: _FakeResp(b"0123456789"))
+    with pytest.raises(ValueError, match="max size"):
+        dl._make_request("https://example.com/big", max_bytes=5)
+
+    monkeypatch.setattr(dl_mod, "urlopen", lambda req, timeout=30: _FakeResp(b"bad-payload"))
+    with pytest.raises(ValueError, match="Checksum verification failed"):
+        dl.download_file("https://example.com/f.bin", "f.bin", expected_hash="0" * 64)
+    assert not (tmp_path / "f.bin.part").exists()
+    assert not (tmp_path / "f.bin").exists()
+
+
+def test_checkpoint_manager_save_final_accelerate_single_rank(tmp_path):
+    from src.training.checkpoint_manager import CheckpointManager, TrainingStats
+
+    class _FakeAccel:
+        num_processes = 1
+        process_index = 0
+        is_main_process = True
+        is_local_main_process = True
+        project_configuration = None
+
+        def wait_for_everyone(self):
+            return None
+
+        def save_state(self, output_dir: str):
+            out = Path(output_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "model.safetensors").write_bytes(b"weights")
+            (out / "optimizer.bin").write_bytes(b"opt")
+            (out / "scheduler.bin").write_bytes(b"sched")
+            (out / "random_states_0.pkl").write_bytes(b"rng")
+            return str(out)
+
+    mgr = CheckpointManager(save_dir=str(tmp_path))
+    stats = TrainingStats(current_epoch=1, current_step=10, optimizer_updates=10)
+    contract = {"arch": "test"}
+    final_dir = mgr._save_final_accelerate(_FakeAccel(), contract, stats)
+    assert final_dir.name == "final"
+    assert (final_dir / "trainer-manifest.json").is_file()
+    mgr.validate_accelerate(final_dir, contract)
+
