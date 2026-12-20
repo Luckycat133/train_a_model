@@ -4,7 +4,7 @@ Status: **Experimental — Preparing for Archive**
 
 ## Current engineering evidence — 2026-12-21
 
-Branch head: `0c7e197` (`fix(audit): resolve rework items across config, api, scripts, dataset, and trainer`) on `refactor/audit-20261220` (superseding the earlier `213b060` audit note; subsequent rework edits in this turn are pending commit). The 2026-11-15 audit preserved below is a historical snapshot. Its statements about missing MLA and unverified CPU training describe that earlier commit, not the current branch. The project remains experimental; bounded engineering tests do not establish production model quality, corpus rights, GPU performance, or archive completion.
+Branch head: `55da8a6` (`fix(audit): address config import, accelerate sync guard, and fingerprint path safety`) on `refactor/audit-20261220` (superseding the earlier `0c7e197` and `213b060` audit notes; subsequent rework edits in this turn are pending commit). The 2026-11-15 audit preserved below is a historical snapshot. Its statements about missing MLA and unverified CPU training describe that earlier commit, not the current branch. The project remains experimental; bounded engineering tests do not establish production model quality, corpus rights, GPU performance, or archive completion.
 
 The GitHub Actions run [46243864424](https://github.com/Luckycat133/train_a_model/actions/runs/46243864424) was rechecked against commit `4003de4914eb10178fe057710cabd57991ce828b`: all three jobs succeeded. The [workflow](.github/workflows/ci.yml) and [README](README.md#验证范围与入口) define the scope:
 
