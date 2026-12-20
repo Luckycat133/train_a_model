@@ -13,6 +13,7 @@ from scripts.classical_eval.panel_regression import TREND_FORMAT as PANEL_TREND_
 from scripts.colab_r4.ablation_archive import (
     ARCHIVE_INDEX_FORMAT,
     ARCHIVE_VERIFY_FORMAT,
+    AblationArchiveError,
     inspect_ablation_archive,
     main as archive_main,
     pack_ablation_archive,
@@ -197,14 +198,125 @@ def test_zip_slip_path_traversal_rejected(tmp_path: Path) -> None:
     good_zip = tmp_path / "good.zip"
     pack_ablation_archive(good_zip, ablation_spec=fx["spec"])
 
-    evil_zip = tmp_path / "evil.zip"
-    with zipfile.ZipFile(good_zip, "r") as src, zipfile.ZipFile(evil_zip, "w") as dst:
+    for evil_name in ("../escape.txt", "extra\\win.json", "/etc/passwd"):
+        evil_zip = tmp_path / f"evil-{abs(hash(evil_name))}.zip"
+        with zipfile.ZipFile(good_zip, "r") as src, zipfile.ZipFile(evil_zip, "w") as dst:
+            for item in src.infolist():
+                dst.writestr(item, src.read(item.filename))
+            dst.writestr(evil_name, "pwn")
+        with pytest.raises(AblationArchiveError) as exc_info:
+            verify_ablation_archive(evil_zip)
+        assert exc_info.value.code == "path-traversal"
+
+    # Valid zip directory entry "extra/" passes.
+    dir_zip = tmp_path / "with-dir.zip"
+    with zipfile.ZipFile(good_zip, "r") as src, zipfile.ZipFile(dir_zip, "w") as dst:
         for item in src.infolist():
             dst.writestr(item, src.read(item.filename))
-        dst.writestr("../escape.txt", "pwn")
+        dir_info = zipfile.ZipInfo("extra/")
+        dst.writestr(dir_info, b"")
+    report = verify_ablation_archive(dir_zip)
+    assert report["valid"] is True
 
-    with pytest.raises(Exception):
-        verify_ablation_archive(evil_zip)
+
+def test_duplicate_zip_member_rejected(tmp_path: Path) -> None:
+    fx = _make_fixtures(tmp_path)
+    good_zip = tmp_path / "good.zip"
+    pack_ablation_archive(good_zip, ablation_spec=fx["spec"])
+
+    dup_zip = tmp_path / "dup.zip"
+    with zipfile.ZipFile(good_zip, "r") as src, zipfile.ZipFile(dup_zip, "w") as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            dst.writestr(item, data)
+            dst.writestr(item, data)
+
+    with pytest.raises(AblationArchiveError) as exc_info:
+        verify_ablation_archive(dup_zip)
+    assert exc_info.value.code == "duplicate-entry"
+
+
+def test_symlinked_file_in_directory_bundle_rejected(tmp_path: Path) -> None:
+    fx = _make_fixtures(tmp_path)
+    bundle = tmp_path / "bundle-symlink"
+    pack_ablation_archive(bundle, ablation_spec=fx["spec"])
+
+    target = tmp_path / "outside.txt"
+    target.write_text("secret", encoding="utf-8")
+    (bundle / "leak.txt").symlink_to(target)
+
+    with pytest.raises(AblationArchiveError) as exc_info:
+        verify_ablation_archive(bundle)
+    assert exc_info.value.code == "symlink-forbidden"
+
+
+def test_sha256sums_tampering_detection(tmp_path: Path) -> None:
+    fx = _make_fixtures(tmp_path)
+    bundle = tmp_path / "bundle-sums"
+    pack_ablation_archive(bundle, ablation_spec=fx["spec"])
+
+    sums_path = bundle / "SHA256SUMS"
+    sums_text = sums_path.read_text(encoding="utf-8")
+    flipped = ("0" if sums_text[0] != "0" else "1") + sums_text[1:]
+    sums_path.write_text(flipped, encoding="utf-8")
+
+    report = verify_ablation_archive(bundle)
+    assert report["valid"] is False
+    assert any(e["code"] == "sums-index-mismatch" for e in report["errors"])
+
+    # Malformed SHA256SUMS line.
+    sums_path.write_text("not-a-valid-line\n", encoding="utf-8")
+    bad_report = verify_ablation_archive(bundle)
+    assert bad_report["valid"] is False
+    assert any(e["code"] == "invalid-sums" for e in bad_report["errors"])
+
+
+def test_archive_index_tampering_detection(tmp_path: Path) -> None:
+    fx = _make_fixtures(tmp_path)
+    bundle = tmp_path / "bundle-index"
+    pack_ablation_archive(bundle, ablation_spec=fx["spec"])
+
+    index_path = bundle / "archive-index.json"
+    index_obj = json.loads(index_path.read_text(encoding="utf-8"))
+    index_obj["artifact_count"] = 999
+    index_path.write_text(json.dumps(index_obj), encoding="utf-8")
+
+    report = verify_ablation_archive(bundle)
+    assert report["valid"] is False
+    assert any(e["code"] == "index-tampered" for e in report["errors"])
+
+
+def test_role_aware_run_id_mismatch_detection(tmp_path: Path) -> None:
+    fx = _make_fixtures(tmp_path)
+    spec_obj = json.loads(fx["spec"].read_text(encoding="utf-8"))
+    verdict_obj = json.loads(fx["verdict"].read_text(encoding="utf-8"))
+    verdict_obj["arms"]["control"]["run_id"] = "run-ctrl-WRONG"
+    bad_verdict = tmp_path / "bad-verdict.json"
+    bad_verdict.write_text(json.dumps(verdict_obj, sort_keys=True), encoding="utf-8")
+
+    bundle = tmp_path / "bundle-run-mismatch"
+    pack_ablation_archive(bundle, ablation_spec=fx["spec"], audit_verdict=bad_verdict)
+    report = verify_ablation_archive(bundle)
+    assert report["valid"] is False
+    assert any(e["code"] == "run-id-mismatch" for e in report["errors"])
+    assert spec_obj["control"]["run_id"] == "run-ctrl-001"
+
+
+def test_cli_zip_dir_conflict_and_overwrite_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    fx = _make_fixtures(tmp_path)
+    out_zip = tmp_path / "conflict.zip"
+
+    rc_conflict = archive_main(["pack", "--out", str(out_zip), "--zip", "--dir", "--ablation-spec", str(fx["spec"])])
+    assert rc_conflict == 2
+    assert "cannot specify both --zip and --dir" in capsys.readouterr().err
+
+    rc_first = archive_main(["pack", "--out", str(out_zip), "--ablation-spec", str(fx["spec"])])
+    assert rc_first == 0
+    capsys.readouterr()
+
+    rc_dup = archive_main(["pack", "--out", str(out_zip), "--ablation-spec", str(fx["spec"])])
+    assert rc_dup == 2
+    assert "output-exists" in capsys.readouterr().err
 
 
 def test_schema_and_run_id_mismatch_detection(tmp_path: Path) -> None:

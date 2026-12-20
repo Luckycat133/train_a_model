@@ -133,21 +133,37 @@ def _try_parse_json_object(data: bytes) -> Optional[Dict[str, Any]]:
         return None
     return parsed if isinstance(parsed, dict) else None
 
-def _extract_run_ids(obj: Dict[str, Any]) -> List[str]:
-    found: List[str] = []
-    for key in ("run_id", "source_run_id", "control_run_id", "treatment_run_id"):
-        val = obj.get(key)
-        if isinstance(val, str) and val.strip():
-            found.append(val)
-    for section in ("parent", "control", "treatment"):
-        sub = obj.get(section)
-        if isinstance(sub, dict):
-            val = sub.get("run_id")
+def _extract_role_run_ids(obj: Dict[str, Any]) -> Dict[str, List[str]]:
+    roles: Dict[str, List[str]] = {"source": [], "control": [], "treatment": []}
+    source_val = obj.get("source_run_id")
+    if isinstance(source_val, str) and source_val.strip():
+        roles["source"].append(source_val)
+    control_val = obj.get("control_run_id")
+    if isinstance(control_val, str) and control_val.strip():
+        roles["control"].append(control_val)
+    treatment_val = obj.get("treatment_run_id")
+    if isinstance(treatment_val, str) and treatment_val.strip():
+        roles["treatment"].append(treatment_val)
+
+    parent = obj.get("parent")
+    if isinstance(parent, dict):
+        for key in ("run_id", "source_run_id"):
+            val = parent.get(key)
             if isinstance(val, str) and val.strip():
-                found.append(val)
-            src_val = sub.get("source_run_id")
-            if isinstance(src_val, str) and src_val.strip():
-                found.append(src_val)
+                roles["source"].append(val)
+
+    control = obj.get("control")
+    if isinstance(control, dict):
+        val = control.get("run_id")
+        if isinstance(val, str) and val.strip():
+            roles["control"].append(val)
+
+    treatment = obj.get("treatment")
+    if isinstance(treatment, dict):
+        val = treatment.get("run_id")
+        if isinstance(val, str) and val.strip():
+            roles["treatment"].append(val)
+
     arms = obj.get("arms")
     if isinstance(arms, dict):
         for arm_name in ("control", "treatment"):
@@ -155,8 +171,9 @@ def _extract_run_ids(obj: Dict[str, Any]) -> List[str]:
             if isinstance(arm_obj, dict):
                 val = arm_obj.get("run_id")
                 if isinstance(val, str) and val.strip():
-                    found.append(val)
-    return found
+                    roles[arm_name].append(val)
+
+    return roles
 
 def _extract_spec_sha256(obj: Dict[str, Any]) -> Optional[str]:
     val = obj.get("spec_sha256")
@@ -308,6 +325,8 @@ def pack_ablation_archive(
     }
 
 def _load_archive_entries(archive_path: Path) -> Tuple[str, Dict[str, bytes]]:
+    if archive_path.is_symlink():
+        raise AblationArchiveError("symlink-forbidden", f"archive path must not be a symlink: {archive_path}")
     if not archive_path.exists():
         raise AblationArchiveError("missing-archive", f"archive does not exist: {archive_path}")
     if archive_path.is_file():
@@ -315,9 +334,12 @@ def _load_archive_entries(archive_path: Path) -> Tuple[str, Dict[str, bytes]]:
         try:
             with zipfile.ZipFile(archive_path, mode="r") as zf:
                 for info in zf.infolist():
-                    name = _validate_member_path(info.filename)
                     if info.is_dir():
+                        stripped = info.filename.rstrip("/")
+                        if stripped:
+                            _validate_member_path(stripped)
                         continue
+                    name = _validate_member_path(info.filename)
                     if name in entries:
                         raise AblationArchiveError("duplicate-entry", f"duplicate zip entry: {name}")
                     entries[name] = zf.read(info)
@@ -327,9 +349,18 @@ def _load_archive_entries(archive_path: Path) -> Tuple[str, Dict[str, bytes]]:
 
     if archive_path.is_dir():
         entries = {}
-        for root_dir, _dirs, files in os.walk(archive_path):
+        for root_dir, _dirs, files in os.walk(archive_path, followlinks=False):
+            root_path = Path(root_dir)
+            if root_path.is_symlink():
+                raise AblationArchiveError("symlink-forbidden", f"symlinked directory in archive: {root_path}")
+            for d in _dirs:
+                d_path = root_path / d
+                if d_path.is_symlink():
+                    raise AblationArchiveError("symlink-forbidden", f"symlinked subdirectory in archive: {d_path}")
             for fname in files:
-                full = Path(root_dir) / fname
+                full = root_path / fname
+                if full.is_symlink():
+                    raise AblationArchiveError("symlink-forbidden", f"symlinked file in archive: {full}")
                 rel = full.relative_to(archive_path).as_posix()
                 rel = _validate_member_path(rel)
                 entries[rel] = full.read_bytes()
@@ -442,7 +473,7 @@ def verify_ablation_archive(archive_path: Union[str, Path]) -> Dict[str, Any]:
     # Cross-artifact consistency checks when present.
     spec_sha_values: List[Tuple[str, str]] = []
     data_id_values: List[Tuple[str, str]] = []
-    run_id_sets: List[Tuple[str, set]] = []
+    role_run_ids: Dict[str, List[Tuple[str, str]]] = {"source": [], "control": [], "treatment": []}
 
     for slot, obj in sorted(parsed_slots.items()):
         s_sha = _extract_spec_sha256(obj)
@@ -451,24 +482,25 @@ def verify_ablation_archive(archive_path: Union[str, Path]) -> Dict[str, Any]:
         d_id = _extract_data_identity(obj)
         if d_id is not None:
             data_id_values.append((slot, d_id))
-        r_ids = _extract_run_ids(obj)
-        if r_ids:
-            run_id_sets.append((slot, set(r_ids)))
+        extracted = _extract_role_run_ids(obj)
+        for role in ("source", "control", "treatment"):
+            for r_id in extracted[role]:
+                role_run_ids[role].append((slot, r_id))
 
     if len({sha for _slot, sha in spec_sha_values}) > 1:
         fail("spec-sha-mismatch", "archive", f"conflicting spec_sha256 across slots: {spec_sha_values}")
     if len({did for _slot, did in data_id_values}) > 1:
         fail("data-identity-mismatch", "archive", f"conflicting data_identity across slots: {data_id_values}")
 
-    if len(run_id_sets) >= 2:
-        anchor_slot, anchor_ids = run_id_sets[0]
-        for other_slot, other_ids in run_id_sets[1:]:
-            if not (anchor_ids & other_ids):
-                fail(
-                    "run-id-mismatch",
-                    "archive",
-                    f"no shared run_id between {anchor_slot} ({sorted(anchor_ids)}) and {other_slot} ({sorted(other_ids)})",
-                )
+    for role in ("source", "control", "treatment"):
+        pairs = sorted(set(role_run_ids[role]))
+        distinct_ids = sorted({r_id for _slot, r_id in pairs})
+        if len(distinct_ids) > 1:
+            fail(
+                "run-id-mismatch",
+                "archive",
+                f"conflicting {role} run_id across slots: {pairs}",
+            )
 
     valid = len(errors) == 0
     result_body: Dict[str, Any] = {
