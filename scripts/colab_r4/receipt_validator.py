@@ -23,7 +23,9 @@ REPORT_FORMAT = "t4-receipt-validation-v1"
 SUPPORTED_RECEIPT_FORMATS = (
     "t4-stage-receipt-v1",
     "t4-validation-receipt-v1",
-    "t4-ablation-bundle-v1",
+    "t4-ablation-audit-v1",
+    "t4-ablation-dry-run-report-v1",
+    "t4-readiness-report-v1",
 )
 SUPPORTED_MANIFEST_FORMATS = (
     "t4-ablation-workspace-v1",
@@ -38,6 +40,7 @@ SUPPORTED_BUNDLE_FORMATS = (
 )
 
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+_HEX_DIGEST_RE = re.compile(r"^[0-9a-f]{32}$|^[0-9a-f]{40}$|^[0-9a-f]{64}$")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _LOCAL_HOME_RE = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+")
 _DRIVE_ID_RE = re.compile(r"\b(?:1[A-Za-z0-9_-]{25,}|0B[A-Za-z0-9_-]{20,})\b")
@@ -72,8 +75,10 @@ def _canonical_json_bytes(payload: Any) -> bytes:
         separators=(",", ":"),
     ).encode("utf-8")
 
+
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
 
 def _parse_timestamp_epoch(value: Any) -> Optional[float]:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -91,17 +96,20 @@ def _parse_timestamp_epoch(value: Any) -> Optional[float]:
         dt = dt.replace(tzinfo=_dt.timezone.utc)
     return dt.timestamp()
 
+
 def _make_error(code: str, field: str, message: str, artifact: Optional[str] = None) -> Dict[str, Any]:
     entry: Dict[str, Any] = {"code": code, "field": field, "message": message}
     if artifact is not None:
         entry["artifact"] = artifact
     return entry
 
+
 def _make_warning(code: str, field: str, message: str, artifact: Optional[str] = None) -> Dict[str, Any]:
     entry: Dict[str, Any] = {"code": code, "field": field, "message": message}
     if artifact is not None:
         entry["artifact"] = artifact
     return entry
+
 
 def _build_report(
     command: str,
@@ -120,6 +128,7 @@ def _build_report(
     body["report_sha256"] = _sha256_bytes(_canonical_json_bytes(body))
     return body
 
+
 def _load_json_object(path: Path, label: str) -> Dict[str, Any]:
     try:
         raw = path.read_text(encoding="utf-8")
@@ -129,6 +138,7 @@ def _load_json_object(path: Path, label: str) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise ReceiptValidationError("io-error", f"{label} at {path} must be a JSON object")
     return data
+
 
 def _load_quota_ledger_payload(path: Path) -> Tuple[str, Dict[str, Any], List[Dict[str, Any]]]:
     try:
@@ -162,8 +172,15 @@ def _load_quota_ledger_payload(path: Path) -> Tuple[str, Dict[str, Any], List[Di
     if not isinstance(obj, dict):
         raise ReceiptValidationError("io-error", f"quota ledger at {path} must be a JSON object")
     records_raw = obj.get("records", obj.get("entries", []))
-    records = [r for r in records_raw if isinstance(r, dict)] if isinstance(records_raw, list) else []
+    if not isinstance(records_raw, list):
+        raise ReceiptValidationError("io-error", f"quota ledger records/entries at {path} must be a list")
+    records: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(records_raw):
+        if not isinstance(entry, dict):
+            raise ReceiptValidationError("io-error", f"quota ledger record {idx} must be an object")
+        records.append(entry)
     return "json", obj, records
+
 
 def scan_text_for_leaks(text: str, *, artifact: Optional[str] = None) -> List[Dict[str, Any]]:
     """Scan text for email addresses, local home paths, Drive IDs, and tokens."""
@@ -173,10 +190,14 @@ def scan_text_for_leaks(text: str, *, artifact: Optional[str] = None) -> List[Di
     for match in _LOCAL_HOME_RE.finditer(text):
         findings.append(_make_error("leak-home-path", "text", f"local home path detected: {match.group(0)}", artifact))
     for match in _DRIVE_ID_RE.finditer(text):
-        findings.append(_make_error("leak-drive-id", "text", f"Drive-like identifier detected: {match.group(0)}", artifact))
+        candidate = match.group(0)
+        if _HEX_DIGEST_RE.match(candidate):
+            continue
+        findings.append(_make_error("leak-drive-id", "text", f"Drive-like identifier detected: {candidate}", artifact))
     for match in _TOKEN_RE.finditer(text):
         findings.append(_make_error("leak-credential", "text", "credential-like token detected", artifact))
     return findings
+
 
 def validate_receipt_payload(payload: Dict[str, Any], *, artifact: str = "receipt") -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     errors: List[Dict[str, Any]] = []
@@ -220,6 +241,7 @@ def validate_receipt_payload(payload: Dict[str, Any], *, artifact: str = "receip
     errors.extend(scan_text_for_leaks(json.dumps(payload, ensure_ascii=False), artifact=artifact))
     return errors, warnings
 
+
 def validate_manifest_payload(payload: Dict[str, Any], *, artifact: str = "manifest") -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     errors: List[Dict[str, Any]] = []
     warnings: List[Dict[str, Any]] = []
@@ -248,6 +270,15 @@ def validate_manifest_payload(payload: Dict[str, Any], *, artifact: str = "manif
     errors.extend(scan_text_for_leaks(json.dumps(payload, ensure_ascii=False), artifact=artifact))
     return errors, warnings
 
+
+def _is_positive_limit_value(value: Any) -> bool:
+    if type(value) is bool:
+        return value is True
+    if _is_strict_int(value):
+        return value > 0
+    return False
+
+
 def validate_quota_ledger_payload(
     payload: Dict[str, Any],
     records: List[Dict[str, Any]],
@@ -262,8 +293,13 @@ def validate_quota_ledger_payload(
         errors.append(_make_error("schema-mismatch", "format", f"unsupported quota ledger format: {fmt!r}", artifact))
 
     counts = payload.get("counts")
-    if counts is not None and not isinstance(counts, dict):
-        errors.append(_make_error("invalid-type", "counts", "counts must be an object", artifact))
+    if counts is not None:
+        if not isinstance(counts, dict):
+            errors.append(_make_error("invalid-type", "counts", "counts must be an object", artifact))
+        else:
+            for k, v in counts.items():
+                if not _is_strict_int(v) or v < 0:
+                    errors.append(_make_error("invalid-type", f"counts.{k}", "count value must be a non-negative int", artifact))
 
     intervals = payload.get("closed_observation_intervals")
     if intervals is not None:
@@ -271,8 +307,20 @@ def validate_quota_ledger_payload(
             errors.append(_make_error("invalid-type", "closed_observation_intervals", "must be a list", artifact))
         else:
             for idx, iv in enumerate(intervals):
+                if isinstance(iv, dict):
+                    gap = iv.get("gap_minutes")
+                    if gap is not None and (not isinstance(gap, (int, float)) or isinstance(gap, bool) or gap < 0):
+                        errors.append(_make_error("invalid-interval", f"closed_observation_intervals[{idx}].gap_minutes", "gap_minutes must be non-negative", artifact))
+                    t0_raw = iv.get("last_explicit_limit", iv.get("start"))
+                    t1_raw = iv.get("first_positive_evidence", iv.get("end"))
+                    if t0_raw is not None and t1_raw is not None:
+                        t0 = _parse_timestamp_epoch(t0_raw)
+                        t1 = _parse_timestamp_epoch(t1_raw)
+                        if t0 is None or t1 is None or t1 < t0:
+                            errors.append(_make_error("invalid-interval", f"closed_observation_intervals[{idx}]", "interval timestamps invalid or reversed", artifact))
+                    continue
                 if not isinstance(iv, (list, tuple)) or len(iv) != 2:
-                    errors.append(_make_error("invalid-interval", f"closed_observation_intervals[{idx}]", "interval must be [start, end]", artifact))
+                    errors.append(_make_error("invalid-interval", f"closed_observation_intervals[{idx}]", "interval must be [start, end] or dict", artifact))
                     continue
                 t0 = _parse_timestamp_epoch(iv[0])
                 t1 = _parse_timestamp_epoch(iv[1])
@@ -282,7 +330,11 @@ def validate_quota_ledger_payload(
     prev_ts: Optional[float] = None
     prev_step: Optional[int] = None
     for idx, rec in enumerate(records):
-        ts_raw = rec.get("timestamp", rec.get("ts"))
+        if not isinstance(rec, dict):
+            errors.append(_make_error("invalid-type", f"records[{idx}]", "record must be an object", artifact))
+            continue
+
+        ts_raw = rec.get("at", rec.get("timestamp", rec.get("ts")))
         if ts_raw is not None:
             ts = _parse_timestamp_epoch(ts_raw)
             if ts is None:
@@ -302,14 +354,17 @@ def validate_quota_ledger_payload(
                 prev_step = step_raw
 
         kind = rec.get("kind")
-        has_explicit_limit = "explicit_limit" in rec and rec["explicit_limit"] is not None
-        if kind == "limit" and not has_explicit_limit:
-            errors.append(_make_error("limit-consistency", f"records[{idx}].explicit_limit", "kind=='limit' requires explicit_limit", artifact))
-        if has_explicit_limit and kind != "limit":
-            errors.append(_make_error("limit-consistency", f"records[{idx}].kind", "explicit_limit requires kind=='limit'", artifact))
+        explicit_limit = rec.get("explicit_limit")
+        if kind == "limit":
+            if not _is_positive_limit_value(explicit_limit):
+                errors.append(_make_error("limit-consistency", f"records[{idx}].explicit_limit", "kind=='limit' requires explicit_limit to be True or a positive int", artifact))
+        else:
+            if _is_positive_limit_value(explicit_limit):
+                errors.append(_make_error("limit-consistency", f"records[{idx}].kind", "positive/True explicit_limit requires kind=='limit'", artifact))
 
     errors.extend(scan_text_for_leaks(json.dumps(payload, ensure_ascii=False), artifact=artifact))
     return errors, warnings
+
 
 def validate_bundle_payload(payload: Dict[str, Any], *, artifact: str = "bundle") -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     errors: List[Dict[str, Any]] = []
@@ -324,11 +379,12 @@ def validate_bundle_payload(payload: Dict[str, Any], *, artifact: str = "bundle"
         if not _is_hex64(val):
             errors.append(_make_error("invalid-sha256", digest_field, f"{digest_field} must be lowercase 64-hex", artifact))
 
-    if "quality_passed" in payload and payload.get("quality_passed") is not False:
-        warnings.append(_make_warning("quality-flag", "quality_passed", "quality_passed is not False", artifact))
+    if "quality_passed" in payload and type(payload.get("quality_passed")) is not bool:
+        errors.append(_make_error("invalid-type", "quality_passed", "quality_passed must be a boolean", artifact))
 
     errors.extend(scan_text_for_leaks(json.dumps(payload, ensure_ascii=False), artifact=artifact))
     return errors, warnings
+
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -353,6 +409,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_l.add_argument("path", type=Path)
 
     return p
+
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_parser()
@@ -399,6 +456,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sys.stdout.write(json.dumps(report, sort_keys=True, indent=2) + "\n")
     return 0 if report["ok"] else 1
+
 
 if __name__ == "__main__":
     sys.exit(main())
