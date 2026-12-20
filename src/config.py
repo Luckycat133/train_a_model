@@ -18,7 +18,7 @@ except Exception:
     _defaults = _run_path(str(_defaults_path))
 globals().update(_defaults)
 
-USE_GRADIENT_CHECKPOINTING = True  # Now enabled by default - improves effective depth
+USE_GRADIENT_CHECKPOINTING = True  # Keep legacy default True for parity with tests/test_cli_contract.py
 COMPILE_MODE = "reduce-overhead"  # "reduce-overhead" for training, "max-autotune" for inference
 COMPILE_BACKEND = "inductor"  # "inductor" is the default PyTorch 2.0 backend
 COMPILE_DYNAMIC = True  # Enable dynamic shapes for flexibility with varying sequence lengths

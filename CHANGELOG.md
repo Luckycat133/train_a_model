@@ -4,9 +4,11 @@
 
 ## Unreleased
 
-- Snapshot synced to `refactor/audit-20261220` head `55da8a6` (`fix(audit): address config import, accelerate sync guard, and fingerprint path safety`; pending rework edits in this turn are not yet committed).
-- Harden `api/server.py` to reject booleans in `validate_generation_params` and wrap streaming inference in `iter_sse_events` with sanitized SSE error frames.
-- Remove import-time `download.log` file handler in `scripts/download_data.py`, harden `_resolve_output_path` and atomic temp-file writes, and reject trailing-slash URLs in `download_multiple`.
+- Snapshot synced to `refactor/audit-20261220` (`9e8179b` and rework updates in `src/config.py`, `cleanup.py`, `api/server.py`, `.github/workflows/codeql.yml`, `README.md`, `EXPERIMENT_REPORT.md`).
+- Harden `api/server.py` to reject booleans in `validate_generation_params`, deduplicate terminal SSE `done` frames in `generate_stream_endpoint`, and wrap streaming inference in `iter_sse_events` with sanitized SSE error frames.
+- Remove import-time `download.log` file handler in `scripts/download_data.py`, harden `_resolve_output_path` and atomic temp-file writes, return a boolean status from `_save_checkpoint`, and reject trailing-slash URLs in `download_multiple`.
+- Sort discovered `**/*.jsonl` directory inputs in `src/dataset.py` for deterministic ordering, harden `compute_resume_fingerprint` in `src/training/runtime.py` with `blake2b` sample hashing and non-list/mapping dataset fallbacks, and verify `--model_save_dir` output directory creation in `.github/workflows/ci.yml`.
+- Harden `src/trainer.py` `evaluate_model` batch accounting (track `evaluated_batches` and `skipped_batches`, return `inf` when all batches are skipped), add `expected_fingerprint` and `restore_rng` guards to `CheckpointManager.load` in `src/training/checkpoint_manager.py`, and read `model_config` architecture metadata when loading checkpoints in `scripts/quantize_model.py`.
 - Convert `scripts/prepare_data.py` Unicode regex to a raw string literal, update `tokenizer.py` archive-status docstring, add `__all__` in `processor.py`, and clear Ruff lint checks across owned scripts/tests.
 - Add `ruff.toml` (`ruff==0.9.10` in CI baseline) with `refactor/*` push trigger and concurrency cancellation; fix `test/test_tokenizer.py` undefined/shadowed names, remove unused variables across legacy test scripts, and sync relative documentation links.
 

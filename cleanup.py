@@ -17,33 +17,37 @@ from datetime import datetime
 import logging
 import fnmatch
 
-# 设置日志记录
-# 设置文件日志 - 保留完整信息
-log_dir = Path("logs")
-log_dir.mkdir(exist_ok=True, parents=True)
-log_file = log_dir / f"cleanup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
-
-# 配置基础日志
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S',
-    handlers=[
-        logging.FileHandler(log_file, encoding="utf-8")
-    ]
-)
-
-# 获取日志记录器
-logger = logging.getLogger("cleanup")
-
-# 添加控制台处理器 - 仅显示消息内容
-console_handler = logging.StreamHandler()
-console_handler.setLevel(logging.INFO)
-console_handler.setFormatter(logging.Formatter("%(message)s"))
-logger.addHandler(console_handler)
-
 # 项目根目录（绝对路径）
 PROJECT_ROOT = Path(__file__).resolve().parent
+
+# 日志记录器（延迟初始化文件处理器，避免导入时创建目录或文件）
+logger = logging.getLogger("cleanup")
+_logging_configured = False
+
+
+def _ensure_logging_configured(log_dir_override=None) -> None:
+    """按需配置日志目录、文件处理器与控制台处理器。"""
+    global _logging_configured
+    if _logging_configured:
+        return
+    log_dir = Path(log_dir_override) if log_dir_override is not None else (PROJECT_ROOT / "logs")
+    log_dir.mkdir(exist_ok=True, parents=True)
+    log_file = log_dir / f"cleanup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+
+    logger.setLevel(logging.INFO)
+    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler.setLevel(logging.INFO)
+    file_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+    logger.addHandler(file_handler)
+
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(logging.INFO)
+    console_handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(console_handler)
+    _logging_configured = True
+
+# 共享排除目录集合
+EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".tox", "venv", ".venv", "node_modules"}
 
 # 安全文件列表 - 这些文件/目录不会被删除
 PROTECTED_FILES = {
@@ -97,15 +101,25 @@ def format_size(size_bytes):
     return f"{size_bytes:.2f} {size_names[i]}"
 
 def get_dir_size(path):
-    """获取目录的总大小"""
+    """获取目录的总大小（跳过符号链接以避免环路）"""
     path = validate_path(Path(path))
     total = 0
+    visited = set()
     with os.scandir(path) as it:
         for entry in it:
-            if entry.is_file():
-                total += entry.stat().st_size
-            elif entry.is_dir():
-                total += get_dir_size(entry.path)
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_file(follow_symlinks=False):
+                    total += entry.stat(follow_symlinks=False).st_size
+                elif entry.is_dir(follow_symlinks=False):
+                    real_entry = os.path.realpath(entry.path)
+                    if real_entry in visited:
+                        continue
+                    visited.add(real_entry)
+                    total += get_dir_size(entry.path)
+            except OSError:
+                continue
     return total
 
 def scan_large_files(min_size_mb=100, include_dirs=None, exclude_patterns=None):
@@ -121,10 +135,9 @@ def scan_large_files(min_size_mb=100, include_dirs=None, exclude_patterns=None):
     # 转换排除模式为正则表达式
     exclude_regex = [re.compile(fnmatch.translate(pattern)) for pattern in exclude_patterns]
     
-    EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".tox", "venv", ".venv", "node_modules"}
     for directory in include_dirs:
         dir_path = validate_path(Path(directory))
-        for root, dirs, files in os.walk(dir_path):
+        for root, dirs, files in os.walk(dir_path, followlinks=False):
             # Filter out excluded directories in-place (prunes traversal)
             dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS]
 
@@ -493,13 +506,11 @@ def analyze_space_usage(min_size_mb=10, top_count=20):
     print("空间使用情况分析")
     print("=" * 60)
     
-    EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".tox", "venv", ".venv", "node_modules"}
-    
     # 分析根目录大小
     root_dirs = []
     for item in os.listdir(PROJECT_ROOT):
         item_path = PROJECT_ROOT / item
-        if item_path.is_dir():
+        if item_path.is_dir() and not item_path.is_symlink():
             try:
                 size = get_dir_size(item_path)
                 root_dirs.append((item_path, size))
@@ -524,7 +535,7 @@ def analyze_space_usage(min_size_mb=10, top_count=20):
     # 分析不同类型的文件
     print("\n按文件类型的空间使用:")
     file_types = {}
-    for root, dirs, files in os.walk(PROJECT_ROOT):
+    for root, dirs, files in os.walk(PROJECT_ROOT, followlinks=False):
         dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS]
         for file in files:
             try:

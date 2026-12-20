@@ -142,13 +142,18 @@ async def startup_event():
     if not os.path.exists(tokenizer_path):
         raise FileNotFoundError(f"分词器文件不存在: {tokenizer_path}")
 
-    model_path = os.getenv("MODEL_PATH", "model_weights/lingmao_moyun_best.pt")
-    if not os.path.exists(model_path):
-        candidate_model = repo_root / model_path
-        if candidate_model.exists():
-            model_path = str(candidate_model)
+    model_path_env = os.getenv("MODEL_PATH")
+    if model_path_env:
+        model_candidate = Path(model_path_env)
+        if model_candidate.is_absolute():
+            model_path = str(model_candidate)
+        elif model_candidate.exists():
+            model_path = str(model_candidate.resolve())
         else:
-            raise FileNotFoundError(f"模型文件不存在: {model_path}")
+            model_path = str((repo_root / model_candidate).resolve())
+    else:
+        default_model = repo_root / "model_weights/lingmao_moyun_best.pt"
+        model_path = str(default_model if default_model.exists() else Path("model_weights/lingmao_moyun_best.pt"))
     
     tokenizer = load_tokenizer(tokenizer_path)
     if tokenizer is None:
