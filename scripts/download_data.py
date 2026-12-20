@@ -86,7 +86,7 @@ class DataDownloader:
                 logger.warning(f"无法加载断点文件: {e}")
         return {}
 
-    def _save_checkpoint(self) -> None:
+    def _save_checkpoint(self) -> bool:
         """原子保存断点续传信息（调用方须持有 _checkpoint_lock）。"""
         tmp_path: Optional[str] = None
         try:
@@ -102,6 +102,7 @@ class DataDownloader:
                     os.fsync(f.fileno())
                 os.replace(tmp_path, self.checkpoint_file)
                 tmp_path = None
+                return True
             except Exception:
                 if tmp_path is not None and os.path.exists(tmp_path):
                     try:
@@ -111,6 +112,7 @@ class DataDownloader:
                 raise
         except (OSError, TypeError, ValueError) as e:
             logger.error(f"无法保存断点文件: {e}")
+            return False
 
     def _get_file_hash(self, file_path: Path, algorithm: str = 'sha256') -> str:
         """计算文件哈希值"""

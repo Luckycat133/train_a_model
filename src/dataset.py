@@ -113,7 +113,7 @@ class LMDataset(Dataset):
             raise FileNotFoundError(f"Data path does not exist: {data_path}")
 
         if path.is_dir():
-            files: Iterable[Path] = path.glob("**/*.jsonl")
+            files: Iterable[Path] = sorted(path.glob("**/*.jsonl"))
             logger.info(f"Loading JSONL files from directory {path}")
         else:
             files = [path]

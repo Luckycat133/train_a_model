@@ -273,9 +273,13 @@ async def generate_stream_endpoint(request: GenerateRequest):
         
         async def stream_generator():
             yield f"data: {json.dumps({'prompt': request.prompt}, ensure_ascii=False)}\n\n"
+            saw_done = False
             for frame in iter_sse_events(generate_stream(model, tokenizer, request.prompt, config, device)):
+                if '"done": true' in frame.lower() or '"done":true' in frame.lower():
+                    saw_done = True
                 yield frame
-            yield f"data: {json.dumps({'done': True}, ensure_ascii=False)}\n\n"
+            if not saw_done:
+                yield f"data: {json.dumps({'done': True}, ensure_ascii=False)}\n\n"
         
         return StreamingResponse(
             stream_generator(),

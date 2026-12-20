@@ -112,6 +112,7 @@ jobs:
       - name: Run the public CPU smoke and complete offline test suite
         run: |
           python -m src.run --quick --no_cuda --model_save_dir "${RUNNER_TEMP}/train-smoke"
+          test -d "${RUNNER_TEMP}/train-smoke"
           python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests test
 
       - name: Package the verified benchmark

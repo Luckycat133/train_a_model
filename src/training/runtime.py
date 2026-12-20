@@ -133,9 +133,12 @@ def compute_resume_fingerprint(
     for dataset in datasets:
         digest.update(str(len(dataset) if dataset is not None else "absent").encode("ascii") + b":")
         if dataset is not None:
-            for sample in getattr(dataset, "samples", ()):
-                digest.update(sample["input_ids"].tobytes())
-                digest.update(sample["target_ids"].tobytes())
+            samples = getattr(dataset, "samples", ())
+            sample_hasher = hashlib.blake2b(digest_size=16)
+            for sample in samples:
+                sample_hasher.update(sample["input_ids"].tobytes())
+                sample_hasher.update(sample["target_ids"].tobytes())
+            digest.update(sample_hasher.digest())
     return digest.hexdigest()
 
 
