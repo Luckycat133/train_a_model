@@ -195,9 +195,13 @@ class CheckpointManager:
 
     def load(
         self, path: str, model: nn.Module, optimizer: Optional[Optimizer] = None,
-        scheduler: Optional[LambdaLR] = None, device: Optional[torch.device] = None
+        scheduler: Optional[LambdaLR] = None, device: Optional[torch.device] = None, *,
+        expected_fingerprint: Optional[str] = None, restore_rng: bool = False
     ) -> tuple[int, int, float, Dict[str, Any]]:
-        ckpt = torch.load(path, map_location=device or torch.device("cpu"), weights_only=True)
+        resolved_device = device or torch.device("cpu")
+        ckpt = torch.load(path, map_location=resolved_device, weights_only=True)
+        if expected_fingerprint is not None and ckpt.get("resume_fingerprint") != expected_fingerprint:
+            raise ValueError("Checkpoint fingerprint does not match expected training contract")
         model.load_state_dict(ckpt["model_state_dict"])
         if optimizer and ckpt.get("optimizer_state_dict") is not None:
             try:
@@ -209,6 +213,15 @@ class CheckpointManager:
                 scheduler.load_state_dict(ckpt["scheduler_state_dict"])
             except Exception as exc:
                 logger.warning(f"Could not restore scheduler state: {exc}")
+        if restore_rng and torch is not None:
+            cpu_rng_state = ckpt.get("cpu_rng_state")
+            if cpu_rng_state is not None:
+                torch.set_rng_state(cpu_rng_state.cpu() if hasattr(cpu_rng_state, "cpu") else cpu_rng_state)
+            cuda_rng_state = ckpt.get("cuda_rng_state")
+            if resolved_device.type == "cuda" and cuda_rng_state is not None and torch.cuda.is_available():
+                torch.cuda.set_rng_state_all([
+                    state.cpu() if hasattr(state, "cpu") else state for state in cuda_rng_state
+                ])
         extra_state = {k: v for k, v in ckpt.items() if k not in self._CORE_KEYS}
         return ckpt.get("epoch", 0), ckpt.get("step", 0), ckpt.get("best_loss", float("inf")), extra_state
 
