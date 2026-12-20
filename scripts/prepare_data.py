@@ -23,15 +23,25 @@ except ImportError:
     print("请安装依赖: pip install tqdm")
     sys.exit(1)
 
+logger = logging.getLogger(__name__)
+
+
+def _resolve_log_path(filename: str) -> str:
+    log_path = Path(filename)
+    if not log_path.is_absolute():
+        log_path = Path(__file__).resolve().parent.parent / log_path
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    return str(log_path)
+
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('prepare_data.log', encoding='utf-8'),
+        logging.FileHandler(_resolve_log_path('prepare_data.log'), encoding='utf-8'),
         logging.StreamHandler(sys.stdout)
     ]
 )
-logger = logging.getLogger(__name__)
 
 
 SPECIAL_TOKENS = {
@@ -96,7 +106,7 @@ class DataCleaner:
             if not content:
                 continue
 
-            content_hash = hashlib.md5(content.encode('utf-8')).hexdigest()
+            content_hash = hashlib.blake2b(content.encode('utf-8'), digest_size=16).hexdigest()
 
             if content_hash not in seen_hashes:
                 seen_hashes.add(content_hash)
@@ -222,7 +232,7 @@ class DataPreparer:
             final_items = []
             for item in filtered_items:
                 output_item = {
-                    'id': hashlib.md5(item.get('content', '').encode()).hexdigest()[:16],
+                    'id': hashlib.blake2b(item.get('content', '').encode('utf-8'), digest_size=16).hexdigest(),
                     'category': category,
                     'content': self.add_special_tokens(item['content']),
                     'source': item.get('source', str(input_file.name)),

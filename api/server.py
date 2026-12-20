@@ -128,6 +128,8 @@ async def startup_event():
     
     tokenizer_path = os.getenv("TOKENIZER_PATH", "tokenizer.json")
     model_path = os.getenv("MODEL_PATH", "model_weights/best_model_v0.4.pt")
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"模型文件不存在: {model_path}")
     
     tokenizer = load_tokenizer(tokenizer_path)
     if tokenizer is None:

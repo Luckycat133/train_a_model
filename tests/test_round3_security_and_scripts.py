@@ -17,42 +17,49 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def _load_download_data_module(module_name: str):
     """Load scripts/download_data.py with stubbed optional requests/tqdm modules."""
     path = REPO_ROOT / "scripts/download_data.py"
-    source = path.read_text(encoding="utf-8")
-    guard = (
-        "try:\n"
-        "    import requests\n"
-        "    from tqdm import tqdm\n"
-        "except ImportError:\n"
-        "    print(\"请安装依赖: pip install requests tqdm\")\n"
-        "    sys.exit(1)"
+    dummy_requests = types.SimpleNamespace(
+        Session=type(
+            "_DummySession",
+            (),
+            {
+                "__init__": lambda self: setattr(self, "headers", {}),
+                "get": lambda self, *a, **kw: types.SimpleNamespace(
+                    raise_for_status=lambda: None,
+                    iter_content=lambda chunk_size=8192: [],
+                ),
+            },
+        ),
+        exceptions=types.SimpleNamespace(RequestException=Exception),
     )
-    replacement = (
-        "try:\n"
-        "    import requests\n"
-        "    from tqdm import tqdm\n"
-        "except ImportError:\n"
-        "    class _DummyResponse:\n"
-        "        def raise_for_status(self): pass\n"
-        "        def iter_content(self, chunk_size=8192): return []\n"
-        "    class _DummySession:\n"
-        "        def __init__(self): self.headers = {}\n"
-        "        def get(self, *a, **kw): return _DummyResponse()\n"
-        "    class _DummyReqExc:\n"
-        "        class RequestException(Exception): pass\n"
-        "    requests = types.SimpleNamespace(Session=_DummySession, exceptions=_DummyReqExc)\n"
-        "    class tqdm:\n"
-        "        def __init__(self, *a, **kw): pass\n"
-        "        def update(self, *a, **kw): pass\n"
-        "        def close(self): pass"
+    dummy_tqdm_mod = types.ModuleType("tqdm")
+    dummy_tqdm_mod.tqdm = type(
+        "_DummyTqdm",
+        (),
+        {
+            "__init__": lambda self, *a, **kw: None,
+            "update": lambda self, *a, **kw: None,
+            "close": lambda self: None,
+        },
     )
-    assert guard in source
-    patched_source = source.replace(guard, replacement, 1)
     module = types.ModuleType(module_name)
     module.__file__ = str(path)
-    env = {"__name__": module_name, "__file__": str(path), "types": types}
-    exec(compile(patched_source, str(path), "exec"), env)
-    for k, v in env.items():
-        setattr(module, k, v)
+    spec = importlib.util.spec_from_loader(module_name, loader=None)
+    assert spec is not None
+    module.__spec__ = spec
+    with patch.dict(
+        sys.modules,
+        {"requests": dummy_requests, "tqdm": dummy_tqdm_mod},
+    ):
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
+        # Drop sys.exit(1) inside the optional import fallback for unit testing.
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler) and isinstance(node.type, ast.Name) and node.type.id == "ImportError":
+                node.body = [stmt for stmt in node.body if not isinstance(stmt, ast.Expr) or not (isinstance(stmt.value, ast.Call) and getattr(stmt.value.func, "attr", None) == "exit")]
+                if not node.body:
+                    node.body = [ast.Pass()]
+        code = compile(tree, str(path), "exec")
+        exec(code, module.__dict__)
     sys.modules[module_name] = module
     return module
 
@@ -233,3 +240,30 @@ def test_api_server_validate_generation_params():
         validate([])
     with pytest.raises(ValueError):
         validate("x" * 20000)
+
+
+def test_api_server_routes_and_sse_wiring():
+    api_path = REPO_ROOT / "api/server.py"
+    source = api_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(api_path))
+
+    route_paths = set()
+    stream_endpoint_calls_iter_sse = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AsyncFunctionDef):
+            for dec in node.decorator_list:
+                if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute):
+                    if getattr(dec.func.value, "id", None) == "app" and dec.func.attr in {"get", "post"}:
+                        if dec.args and isinstance(dec.args[0], ast.Constant) and isinstance(dec.args[0].value, str):
+                            route_paths.add((dec.func.attr.upper(), dec.args[0].value))
+            if node.name == "generate_stream_endpoint":
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call) and getattr(sub.func, "id", None) == "iter_sse_events":
+                        stream_endpoint_calls_iter_sse = True
+
+    assert ("GET", "/") in route_paths
+    assert ("GET", "/health") in route_paths
+    assert ("POST", "/generate") in route_paths
+    assert ("POST", "/generate/stream") in route_paths
+    assert ("GET", "/model/info") in route_paths
+    assert stream_endpoint_calls_iter_sse

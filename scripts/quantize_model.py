@@ -174,8 +174,10 @@ def main():
     if args.activation_aware:
         print("\nCollecting activations...")
         if args.dataset_path:
-            # 这里应该加载真实数据集，暂时使用 dummy 数据
-            print(f"Warning: Using dummy dataset. Real dataset at {args.dataset_path} not implemented yet.")
+            dataset_path = Path(args.dataset_path)
+            if not dataset_path.exists():
+                raise FileNotFoundError(f"Dataset path not found: {args.dataset_path}")
+            print(f"Warning: Using dummy dataset. Real dataset loading for {args.dataset_path} not implemented yet.")
         dataloader = create_dummy_dataloader(args.vocab_size)
         activations = collect_activations(model, dataloader, num_samples=8, device=device)
         print(f"Collected activations from {len(activations)} layers")

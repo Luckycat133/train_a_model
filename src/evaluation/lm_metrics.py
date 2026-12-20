@@ -24,6 +24,12 @@ except Exception:
     F = None
     nn = None
 
+if torch is None:
+    class _TorchFallback:
+        Tensor = Any
+
+    torch = _TorchFallback()
+
 from src.evaluation.base_evaluator import (
     BaseEvaluator,
     EvaluationResult,
@@ -96,25 +102,25 @@ class LMMETRICS:
         return _nats_to_bits(-avg_log_prob)
     
     @staticmethod
-    def cross_entropy_loss(logits: torch.Tensor, targets: torch.Tensor) -> float:
+    def cross_entropy_loss(logits: Any, targets: Any) -> float:
         """Calculate cross-entropy loss.
-        
+
         Args:
             logits: Model predictions (logits)
             targets: Ground truth targets
-            
+
         Returns:
             Cross-entropy loss value
         """
         if torch is None:
             return float("inf")
-        
+
         loss_fn = nn.CrossEntropyLoss()
         loss = loss_fn(logits, targets)
         return loss.item()
-    
+
     @staticmethod
-    def token_accuracy(predictions: torch.Tensor, targets: torch.Tensor) -> float:
+    def token_accuracy(predictions: Any, targets: Any) -> float:
         """Calculate token-level accuracy.
         
         Args:

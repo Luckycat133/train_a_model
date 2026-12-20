@@ -22,15 +22,25 @@ except ImportError:
     print("请安装依赖: pip install pyyaml tqdm")
     sys.exit(1)
 
+logger = logging.getLogger(__name__)
+
+
+def _resolve_log_path(filename: str) -> str:
+    log_path = Path(filename)
+    if not log_path.is_absolute():
+        log_path = Path(__file__).resolve().parent.parent / log_path
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    return str(log_path)
+
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('merge_data.log', encoding='utf-8'),
+        logging.FileHandler(_resolve_log_path('merge_data.log'), encoding='utf-8'),
         logging.StreamHandler(sys.stdout)
     ]
 )
-logger = logging.getLogger(__name__)
 
 
 def _unique_json_object(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
@@ -127,9 +137,13 @@ class DataMerger:
         merged = []
         total_ratio = sum(ratios.values())
 
+        if total_ratio <= 0:
+            return merged
+
         if total_ratio > 1.0:
             logger.warning(f"比例总和 {total_ratio} 超过 1.0，将进行归一化")
             ratios = {k: v / total_ratio for k, v in ratios.items()}
+            total_ratio = 1.0
 
         for category, ratio in ratios.items():
             if category not in category_data:
@@ -137,7 +151,8 @@ class DataMerger:
                 continue
 
             category_items = category_data[category]
-            sampled_items = self.sample_by_ratio(category_items, ratio / sum(ratios.values()))
+            effective_ratio = ratio if total_ratio == 1.0 else ratio / total_ratio
+            sampled_items = self.sample_by_ratio(category_items, effective_ratio)
 
             merged.extend(sampled_items)
             self.category_stats[category] = {

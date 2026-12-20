@@ -310,7 +310,7 @@ class BaseDownloader(ABC):
                             if attempt == self.max_retries - 1:
                                 os.fsync(out_f.fileno())
                     except Exception:
-                        part_path.unlink(missing_ok=True)
+                        logger.warning(f"写入分片失败，保留已有 .part 进度以便续传: {part_path}")
                         raise
                     completed = True
                     break

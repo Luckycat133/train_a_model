@@ -157,8 +157,9 @@ def main() -> None:
             if expected_type is float and (isinstance(value, bool) or not isinstance(value, (int, float))):
                 parser.error(f"Config key '{key}' expects a number")
         parser.set_defaults(**config_overrides)
-
-    args = parser.parse_args()
+        args = parser.parse_args()
+    else:
+        args = parser.parse_args()
     _apply_quick_preset(args)
     if args.resume:
         args.auto_resume = True
