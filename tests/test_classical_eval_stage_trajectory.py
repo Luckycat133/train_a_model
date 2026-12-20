@@ -253,3 +253,65 @@ def test_subprocess_invocation(tmp_path: Path) -> None:
     assert proc.returncode == 0
     payload = json.loads(proc.stdout)
     assert payload["format"] == TRAJECTORY_FORMAT
+
+
+def test_receipt_fallback_in_normalize_milestone() -> None:
+    wrapped = {
+        "receipt": {
+            "updates": 500,
+            "run_id": "colab-r4-s1",
+            "sha256": _SHA_A,
+            "complete": True,
+        },
+        "splits": {
+            "old": {"nll": 2.1, "ppl": 8.2, "targets": 1000},
+            "new": {"nll": 2.9, "ppl": 18.1, "targets": 500},
+        },
+    }
+    norm = normalize_milestone(wrapped, 0)
+    assert norm["step"] == 500
+    assert norm["run_id"] == "colab-r4-s1"
+    assert norm["checkpoint_sha256"] == _SHA_A
+
+
+def test_cumulative_drift_alerts_on_three_milestones() -> None:
+    # Each step increases old_ppl by +0.3% (<= 0.5% threshold), new_ppl by +0.6% (<= 1.0%),
+    # and rep4 by +0.006 (<= 0.01). Over 3 milestones, cumulative drift exceeds thresholds.
+    m1 = _milestone(100, "r1", old_ppl=100.0, new_ppl=100.0, panel={"mean_rep4": 0.050})
+    m2 = _milestone(200, "r2", old_ppl=100.3, new_ppl=100.6, panel={"mean_rep4": 0.056})
+    m3 = _milestone(300, "r3", old_ppl=100.6, new_ppl=101.2, panel={"mean_rep4": 0.062})
+    report = compare_stage_trajectory([m1, m2, m3])
+    codes = [a["code"] for a in report["alerts"]]
+    assert "old-ppl-regression" not in codes
+    assert "new-ppl-regression" not in codes
+    assert "rep4-regression" not in codes
+    assert "cumulative-old-ppl-regression" in codes
+    assert "cumulative-new-ppl-regression" in codes
+    assert "cumulative-rep4-regression" in codes
+    assert report["regression_detected"] is True
+
+
+def test_rejects_invalid_panel_snapshot_mean_rep8() -> None:
+    snap = {
+        "format": PANEL_SNAPSHOT_FORMAT,
+        "rep4": {"mean": 0.05},
+        "mean_rep8": -0.1,
+    }
+    with pytest.raises(StageTrajectoryError) as exc:
+        normalize_milestone(_milestone(10, "r1", panel_snapshot=snap), 0)
+    assert exc.value.code == "invalid-panel-snapshot"
+
+
+def test_verify_rejects_inconsistent_milestone_count_and_regression_flag() -> None:
+    report = compare_stage_trajectory([_milestone(10, "r1"), _milestone(20, "r2")])
+    bad_count = dict(report)
+    bad_count["milestone_count"] = 99
+    ok, errors = verify_stage_trajectory(bad_count)
+    assert ok is False
+    assert any("milestone_count" in e for e in errors)
+
+    bad_flag = dict(report)
+    bad_flag["regression_detected"] = True
+    ok2, errors2 = verify_stage_trajectory(bad_flag)
+    assert ok2 is False
+    assert any("regression_detected" in e for e in errors2)

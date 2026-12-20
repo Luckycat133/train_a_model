@@ -105,7 +105,12 @@ def _parse_panel_metrics(raw: Dict[str, Any], label: str) -> Optional[Dict[str, 
             raise StageTrajectoryError("invalid-panel-snapshot", f"{label} panel_snapshot missing finite rep4.mean")
         mean_rep4 = float(rep4["mean"])
         mean_rep8: Optional[float] = None
-        if "mean_rep8" in panel_snap and _is_finite_non_negative_number(panel_snap.get("mean_rep8")):
+        if "mean_rep8" in panel_snap and panel_snap.get("mean_rep8") is not None:
+            if not _is_finite_non_negative_number(panel_snap.get("mean_rep8")):
+                raise StageTrajectoryError(
+                    "invalid-panel-snapshot",
+                    f"{label} panel_snapshot 'mean_rep8' must be a finite non-negative number",
+                )
             mean_rep8 = float(panel_snap["mean_rep8"])
         flagged_count: Optional[int] = None
         if isinstance(cue_counts, dict):
@@ -154,15 +159,24 @@ def normalize_milestone(milestone: Any, index: int = 0) -> Dict[str, Any]:
     if not isinstance(milestone, dict):
         raise StageTrajectoryError("invalid-milestone", f"{label} must be a JSON object")
 
+    receipt = milestone.get("receipt")
+    receipt_dict = receipt if isinstance(receipt, dict) else {}
+
     step = milestone.get("step")
+    if step is None and "updates" in receipt_dict:
+        step = receipt_dict.get("updates")
     if not _is_strict_int_ge_zero(step):
         raise StageTrajectoryError("invalid-step", f"{label} 'step' must be a strict int >= 0")
 
     run_id = milestone.get("run_id")
+    if run_id is None and isinstance(receipt_dict.get("run_id"), str):
+        run_id = receipt_dict.get("run_id")
     if not isinstance(run_id, str) or not run_id.strip():
         raise StageTrajectoryError("invalid-run-id", f"{label} 'run_id' must be a non-empty string")
 
     ckpt_sha = milestone.get("checkpoint_sha256")
+    if ckpt_sha is None and "sha256" in receipt_dict:
+        ckpt_sha = receipt_dict.get("sha256")
     if ckpt_sha is not None and not _is_hex64(ckpt_sha):
         raise StageTrajectoryError("invalid-checkpoint-sha", f"{label} 'checkpoint_sha256' must be lowercase 64-hex")
 
@@ -333,6 +347,40 @@ def compare_stage_trajectory(
     if first.get("panel") is not None and last.get("panel") is not None:
         cumulative["rep4_delta"] = last["panel"]["mean_rep4"] - first["panel"]["mean_rep4"]
 
+    if len(points) >= 3:
+        cum_old_rel = float(cumulative["old_ppl_rel_pct"])
+        cum_new_rel = float(cumulative["new_ppl_rel_pct"])
+        if cum_old_rel > float(max_old_ppl_rel_pct):
+            alerts.append(
+                {
+                    "code": "cumulative-old-ppl-regression",
+                    "from_step": first["step"],
+                    "to_step": last["step"],
+                    "rel_pct": cum_old_rel,
+                    "threshold_pct": float(max_old_ppl_rel_pct),
+                }
+            )
+        if cum_new_rel > float(max_new_ppl_rel_pct):
+            alerts.append(
+                {
+                    "code": "cumulative-new-ppl-regression",
+                    "from_step": first["step"],
+                    "to_step": last["step"],
+                    "rel_pct": cum_new_rel,
+                    "threshold_pct": float(max_new_ppl_rel_pct),
+                }
+            )
+        if "rep4_delta" in cumulative and float(cumulative["rep4_delta"]) > float(max_rep4_abs_increase):
+            alerts.append(
+                {
+                    "code": "cumulative-rep4-regression",
+                    "from_step": first["step"],
+                    "to_step": last["step"],
+                    "abs_delta": float(cumulative["rep4_delta"]),
+                    "threshold_abs": float(max_rep4_abs_increase),
+                }
+            )
+
     best_old_point = min(points, key=lambda p: (p["splits"]["old"]["ppl"], p["step"]))
     best_new_point = min(points, key=lambda p: (p["splits"]["new"]["ppl"], p["step"]))
     panel_points = [p for p in points if p.get("panel") is not None]
@@ -408,6 +456,20 @@ def verify_stage_trajectory(report: Dict[str, Any]) -> Tuple[bool, List[str]]:
         errors.append(f"unexpected format: {report.get('format')!r}")
     if report.get("quality_passed") is not False:
         errors.append("quality_passed must be False")
+    milestones = report.get("milestones")
+    milestone_count = report.get("milestone_count")
+    if not isinstance(milestones, list):
+        errors.append("milestones must be a list")
+    elif type(milestone_count) is not int or milestone_count != len(milestones):
+        errors.append("milestone_count does not match milestones length")
+
+    alerts = report.get("alerts")
+    regression_detected = report.get("regression_detected")
+    if not isinstance(alerts, list):
+        errors.append("alerts must be a list")
+    elif type(regression_detected) is not bool or regression_detected != bool(alerts):
+        errors.append("regression_detected does not match bool(alerts)")
+
     digest = report.get("trajectory_sha256")
     if not _is_hex64(digest):
         errors.append("trajectory_sha256 must be lowercase 64-hex")
