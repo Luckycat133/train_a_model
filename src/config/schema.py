@@ -33,8 +33,14 @@ class ModelConfig(BaseModel):
     @field_validator('num_kv_heads')
     @classmethod
     def validate_kv_heads(cls, v, info):
-        if v is not None and v.nhead > info.data['nhead']:
-            raise ValueError(f"num_kv_heads ({v}) cannot exceed nhead ({info.data['nhead']})")
+        if v is None:
+            return v
+        nhead = info.data.get('nhead')
+        if nhead is not None:
+            if v > nhead:
+                raise ValueError(f"num_kv_heads ({v}) cannot exceed nhead ({nhead})")
+            if nhead % v != 0:
+                raise ValueError(f"nhead ({nhead}) must be divisible by num_kv_heads ({v})")
         return v
 
 

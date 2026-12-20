@@ -15,6 +15,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple
 import tempfile
+import threading
 import urllib.parse
 
 try:
@@ -60,7 +61,18 @@ class DataDownloader:
         })
 
         self.checkpoint_file = self.output_dir / "download_checkpoint.json"
+        self._checkpoint_lock = threading.Lock()
         self.checkpoint = self._load_checkpoint()
+
+    def close(self) -> None:
+        """Close underlying HTTP session."""
+        self.session.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
 
     def _load_checkpoint(self) -> Dict:
         """加载断点续传信息"""
@@ -148,12 +160,13 @@ class DataDownloader:
             if expected_hash:
                 if self._verify_file(output_path, expected_hash):
                     logger.info(f"文件已存在且校验通过: {filename}")
-                    self.checkpoint[filename] = {
-                        'status': 'completed',
-                        'hash': expected_hash,
-                        'timestamp': datetime.now().isoformat()
-                    }
-                    self._save_checkpoint()
+                    with self._checkpoint_lock:
+                        self.checkpoint[filename] = {
+                            'status': 'completed',
+                            'hash': expected_hash,
+                            'timestamp': datetime.now().isoformat()
+                        }
+                        self._save_checkpoint()
                     return True, output_path
                 else:
                     logger.warning(f"文件存在但校验失败，将重新下载: {filename}")
@@ -205,13 +218,14 @@ class DataDownloader:
                 if tmp_path is not None:
                     tmp_path.unlink(missing_ok=True)
 
-            self.checkpoint[filename] = {
-                'status': 'completed',
-                'hash': expected_hash or self._get_file_hash(output_path),
-                'size': total_size,
-                'timestamp': datetime.now().isoformat()
-            }
-            self._save_checkpoint()
+            with self._checkpoint_lock:
+                self.checkpoint[filename] = {
+                    'status': 'completed',
+                    'hash': expected_hash or self._get_file_hash(output_path),
+                    'size': total_size,
+                    'timestamp': datetime.now().isoformat()
+                }
+                self._save_checkpoint()
 
             logger.info(f"下载完成: {filename}")
             return True, output_path

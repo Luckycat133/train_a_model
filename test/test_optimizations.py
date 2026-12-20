@@ -17,8 +17,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger("性能测试")
 
+import pytest
+
 # 导入优化后的组件
 from tokenizer import ClassicalTokenizer
+pytest.importorskip("chardet")
 from processor import MemoryPool
 from train_model import LMDataset
 

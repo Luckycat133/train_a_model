@@ -207,8 +207,8 @@ class CheckpointManager:
         if scheduler and ckpt.get("scheduler_state_dict") is not None:
             try:
                 scheduler.load_state_dict(ckpt["scheduler_state_dict"])
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(f"Could not restore scheduler state: {exc}")
         extra_state = {k: v for k, v in ckpt.items() if k not in self._CORE_KEYS}
         return ckpt.get("epoch", 0), ckpt.get("step", 0), ckpt.get("best_loss", float("inf")), extra_state
 
@@ -224,7 +224,7 @@ class CheckpointManager:
                 Path(filename).name,
             )
             if match is None:
-                break
+                continue
             progress.append((int(match[1]), int(match[2]), filename))
         if len(progress) == len(files):
             return max(progress)[2]

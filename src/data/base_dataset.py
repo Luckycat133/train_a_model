@@ -274,23 +274,33 @@ class StreamingDataset(BaseDataset):
     
     def __iter__(self) -> Iterator[Dict[str, Any]]:
         """Iterate over samples in streaming mode."""
-        while True:
-            self._ensure_file_open()
-            current_path = self.data_paths[self._current_path_index]
-            
-            try:
-                item = next(self._file_iterators[current_path])
-                processed = self._process_single_item(item)
-                if processed is not None:
-                    samples = processed if isinstance(processed, list) else [processed]
-                    for sample in samples:
-                        yield sample
-            except StopIteration:
-                self._file_iterators.pop(current_path, None)
-                self._current_path_index += 1
-                
-                if self._current_path_index >= len(self.data_paths):
-                    break
+        try:
+            while True:
+                self._ensure_file_open()
+                current_path = self.data_paths[self._current_path_index]
+
+                try:
+                    item = next(self._file_iterators[current_path])
+                    processed = self._process_single_item(item)
+                    if processed is not None:
+                        samples = processed if isinstance(processed, list) else [processed]
+                        for sample in samples:
+                            yield sample
+                except StopIteration:
+                    iterator = self._file_iterators.pop(current_path, None)
+                    close_fn = getattr(iterator, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                    self._current_path_index += 1
+
+                    if self._current_path_index >= len(self.data_paths):
+                        break
+        finally:
+            for iterator in list(self._file_iterators.values()):
+                close_fn = getattr(iterator, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            self._file_iterators.clear()
     
     def __len__(self) -> int:
         """Streaming dataset doesn't have a fixed length."""
@@ -354,25 +364,27 @@ class WeightedMixingDataset(BaseDataset):
         
         if not cumulative_indices:
             logger.warning("No samples available in weighted mixing")
+            self._samples = []
             return
-        
+
         total_samples = len(cumulative_indices)
         sample_weights = []
         for ds_idx, weight in enumerate(self.weights):
             num_ds_samples = len(self.datasets[ds_idx])
             sample_weights.extend([weight] * num_ds_samples)
-        
-        if sum(sample_weights) > 0:
-            sample_weights = [w / sum(sample_weights) for w in sample_weights]
-        
+
+        weight_sum = sum(sample_weights)
+        if weight_sum > 0:
+            sample_weights = [w / weight_sum for w in sample_weights]
+
         if self.replacement:
-            if not any(sample_weights):
+            if weight_sum <= 0 or not any(w > 0 for w in sample_weights):
                 raise ValueError("No non-empty dataset has positive sampling weight")
             indices = self.rng.choice(
                 total_samples,
                 size=total_samples,
                 replace=True,
-                p=sample_weights if sum(sample_weights) > 0 else None,
+                p=sample_weights,
             )
             self._samples = [cumulative_indices[i] for i in indices]
         else:

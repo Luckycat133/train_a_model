@@ -131,83 +131,47 @@ class AWQLinear(nn.Module):
         qweight, zero_points = self._quantize_weight_core(weight, scales)
         
         # 保存量化结果
+        if qweight.dtype != torch.int8 and ((qweight < -128).any() or (qweight > 127).any()):
+            raise ValueError("Quantized weight values exceed int8 range [-128, 127]")
         self.qweight.copy_(qweight.to(torch.int8))
         self.scales.copy_(scales.to(torch.float32))
-        
+
         if self.config.has_zero_point and zero_points is not None:
+            if zero_points.dtype != torch.int8 and ((zero_points < -128).any() or (zero_points > 127).any()):
+                raise ValueError("Zero point values exceed int8 range [-128, 127]")
             self.zero_points.copy_(zero_points.to(torch.int8))
         
         self._quantized = True
     
+    def _compute_group_scales(self, tensor: torch.Tensor) -> torch.Tensor:
+        """计算分组量化缩放因子"""
+        out_features, _ = tensor.shape
+        tensor_reshaped = tensor.view(out_features, self.num_groups, self.group_size)
+
+        qmax = 2 ** (self.bits - 1) - 1
+        qmin = -2 ** (self.bits - 1)
+
+        if self.config.symmetric:
+            max_val = tensor_reshaped.abs().max(dim=-1)[0]
+            scales = max_val / qmax
+        else:
+            min_val = tensor_reshaped.min(dim=-1)[0]
+            max_val = tensor_reshaped.max(dim=-1)[0]
+            scales = (max_val - min_val) / (qmax - qmin)
+
+        return torch.clamp(scales, min=1e-8)
+
     def _compute_basic_scales(self, weight: torch.Tensor) -> torch.Tensor:
         """基础缩放因子计算 - 仅使用权重"""
-        out_features, in_features = weight.shape
-        
-        # 按组重塑权重
-        weight_reshaped = weight.view(out_features, self.num_groups, self.group_size)
-        
-        # 计算量化边界
-        qmax = 2 ** (self.bits - 1) - 1
-        qmin = -2 ** (self.bits - 1)
-        
-        # 计算每组的缩放因子
-        if self.config.symmetric:
-            # 对称量化：scale = max(abs(w)) / qmax
-            max_val = weight_reshaped.abs().max(dim=-1)[0]
-            scales = max_val / qmax
-        else:
-            # 非对称量化：scale = (max - min) / (qmax - qmin)
-            min_val = weight_reshaped.min(dim=-1)[0]
-            max_val = weight_reshaped.max(dim=-1)[0]
-            scales = (max_val - min_val) / (qmax - qmin)
-        
-        # 避免除以零
-        scales = torch.clamp(scales, min=1e-8)
-        
-        return scales
-    
-    def _compute_activation_aware_scales(
-        self,
-        weight: torch.Tensor,
-        input_activations: List[torch.Tensor],
-    ) -> torch.Tensor:
+        return self._compute_group_scales(weight)
+
+    def _compute_activation_aware_scales(self, weight: torch.Tensor, input_activations: List[torch.Tensor]) -> torch.Tensor:
         """激活感知缩放因子计算 - AWQ 的核心"""
-        out_features, in_features = weight.shape
-        
-        # 计算激活的统计信息
-        # AWQ 的核心思想：对激活值大的维度分配更多量化精度
-        acts_list = []
-        for act in input_activations:
-            # 展平批次和序列维度
-            act_flat = act.view(-1, in_features)
-            acts_list.append(act_flat)
-        
-        all_acts = torch.cat(acts_list, dim=0)
-        
-        # 计算每个输入维度的重要性（平均激活幅度）
+        _, in_features = weight.shape
+        all_acts = torch.cat([act.view(-1, in_features) for act in input_activations], dim=0)
         act_importance = all_acts.abs().mean(dim=0)
-        
-        # 计算带权重的缩放因子
-        # 对激活大的维度，缩放因子更小（保留更多精度）
         weighted_weight = weight * act_importance.unsqueeze(0)
-        
-        # 使用权重后的权重计算缩放因子
-        weight_reshaped = weighted_weight.view(out_features, self.num_groups, self.group_size)
-        
-        qmax = 2 ** (self.bits - 1) - 1
-        qmin = -2 ** (self.bits - 1)
-        
-        if self.config.symmetric:
-            max_val = weight_reshaped.abs().max(dim=-1)[0]
-            scales = max_val / qmax
-        else:
-            min_val = weight_reshaped.min(dim=-1)[0]
-            max_val = weight_reshaped.max(dim=-1)[0]
-            scales = (max_val - min_val) / (qmax - qmin)
-        
-        scales = torch.clamp(scales, min=1e-8)
-        
-        return scales
+        return self._compute_group_scales(weighted_weight)
     
     def _quantize_weight_core(
         self,
@@ -368,33 +332,34 @@ def collect_activations(
     # 前向传播收集激活
     model.eval()
     samples_collected = 0
-    
-    with torch.no_grad():
-        for batch in dataloader:
-            if samples_collected >= num_samples:
-                break
-            
-            # 处理批次
-            if isinstance(batch, dict):
-                input_ids = batch.get('input_ids')
-                if input_ids is not None:
+
+    try:
+        with torch.no_grad():
+            for batch in dataloader:
+                if samples_collected >= num_samples:
+                    break
+
+                # 处理批次
+                if isinstance(batch, dict):
+                    input_ids = batch.get('input_ids')
+                    if input_ids is not None:
+                        if device:
+                            input_ids = input_ids.to(device)
+                        model(input_ids)
+                elif isinstance(batch, torch.Tensor):
                     if device:
-                        input_ids = input_ids.to(device)
-                    model(input_ids)
-            elif isinstance(batch, torch.Tensor):
-                if device:
-                    batch = batch.to(device)
-                model(batch)
-            elif isinstance(batch, list) and len(batch) > 0:
-                # 处理列表批次
-                if device:
-                    batch = [b.to(device) for b in batch]
-                model(batch[0])
-            
-            samples_collected += 1
-    
-    # 移除钩子
-    for hook in hooks:
-        hook.remove()
-    
+                        batch = batch.to(device)
+                    model(batch)
+                elif isinstance(batch, list) and len(batch) > 0:
+                    # 处理列表批次
+                    if device:
+                        batch = [b.to(device) for b in batch]
+                    model(batch[0])
+
+                samples_collected += 1
+    finally:
+        # 移除钩子
+        for hook in hooks:
+            hook.remove()
+
     return activations

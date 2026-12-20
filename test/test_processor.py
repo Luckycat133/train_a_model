@@ -1,4 +1,6 @@
 import pytest
+
+pytest.importorskip("chardet")
 from processors.processor import load_config, detect_encoding, clean_text, read_data
 
 @pytest.fixture

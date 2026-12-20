@@ -16,7 +16,10 @@ import tempfile
 import shutil
 import random
 import pytest
-import matplotlib.pyplot as plt
+try:
+    import matplotlib.pyplot as plt
+except ImportError:
+    plt = None
 from pathlib import Path
 from datetime import datetime
 

@@ -30,6 +30,11 @@ _DEFAULT_HEADERS = {
 }
 
 
+DEFAULT_MAX_ARCHIVE_MEMBER_BYTES = 512 * 1024 * 1024
+DEFAULT_MAX_ARCHIVE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+DEFAULT_MAX_ARCHIVE_MEMBERS = 4096
+
+
 def safe_target_path(base_dir: Union[str, Path], relative_name: Union[str, Path]) -> Path:
     """Resolve ``relative_name`` inside ``base_dir``, rejecting traversal, absolute paths, and symlink escapes."""
     raw = str(relative_name)
@@ -40,6 +45,13 @@ def safe_target_path(base_dir: Union[str, Path], relative_name: Union[str, Path]
         raise ValueError(f"Target path escapes output directory: {relative_name}")
     root = Path(base_dir).resolve()
     candidate = root / rel
+    current = root
+    for part in rel.parts:
+        if part in ("", "."):
+            continue
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"Target path escapes output directory: {relative_name}")
     resolved = candidate.resolve()
     if resolved != root and root not in resolved.parents:
         raise ValueError(f"Target path escapes output directory: {relative_name}")
@@ -54,21 +66,34 @@ def verify_checksum(file_path: Union[str, Path], expected_hash: str, algorithm: 
     return sha256_file(target, algorithm=algorithm).lower() == expected_hash.strip().lower()
 
 
-def extract_archive(archive_path: Union[str, Path], extract_dir: Union[str, Path]) -> List[Path]:
+def extract_archive(
+    archive_path: Union[str, Path],
+    extract_dir: Union[str, Path],
+    *,
+    max_member_bytes: int = DEFAULT_MAX_ARCHIVE_MEMBER_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_ARCHIVE_TOTAL_BYTES,
+    max_members: int = DEFAULT_MAX_ARCHIVE_MEMBERS,
+) -> List[Path]:
     """Unpack ``.zip`` or ``.tar*`` archives into ``extract_dir`` while blocking ZipSlip/TarSlip traversal."""
     src = Path(archive_path)
     dest_root = Path(extract_dir)
     dest_root.mkdir(parents=True, exist_ok=True)
     resolved_root = dest_root.resolve()
     extracted: List[Path] = []
+    total_bytes = 0
 
     if zipfile.is_zipfile(src):
         with zipfile.ZipFile(src, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > max_members:
+                raise ValueError(f"Archive member count ({len(infos)}) exceeds limit ({max_members})")
             targets: List[Tuple[zipfile.ZipInfo, Path]] = []
-            for info in zf.infolist():
+            for info in infos:
                 mode = (info.external_attr >> 16) & 0o170000
                 if mode == 0o120000:
                     raise ValueError(f"Archive symlink entry rejected: {info.filename}")
+                if info.file_size > max_member_bytes:
+                    raise ValueError(f"Archive member exceeds size limit: {info.filename}")
                 target = safe_target_path(resolved_root, info.filename)
                 targets.append((info, target))
             for info, target in targets:
@@ -76,18 +101,28 @@ def extract_archive(archive_path: Union[str, Path], extract_dir: Union[str, Path
                     target.mkdir(parents=True, exist_ok=True)
                 else:
                     target.parent.mkdir(parents=True, exist_ok=True)
+                    member_bytes = 0
                     with zf.open(info, "r") as src_f, open(target, "wb") as dst_f:
                         while chunk := src_f.read(65536):
+                            member_bytes += len(chunk)
+                            total_bytes += len(chunk)
+                            if member_bytes > max_member_bytes or total_bytes > max_total_bytes:
+                                raise ValueError(f"Archive extraction exceeded size limit on: {info.filename}")
                             dst_f.write(chunk)
                     extracted.append(target)
         return extracted
 
     if tarfile.is_tarfile(src):
         with tarfile.open(src, "r:*") as tf:
+            members = tf.getmembers()
+            if len(members) > max_members:
+                raise ValueError(f"Archive member count ({len(members)}) exceeds limit ({max_members})")
             tar_targets: List[Tuple[tarfile.TarInfo, Path]] = []
-            for member in tf.getmembers():
+            for member in members:
                 if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo():
                     raise ValueError(f"Unsafe tar member rejected: {member.name}")
+                if member.isfile() and member.size > max_member_bytes:
+                    raise ValueError(f"Archive member exceeds size limit: {member.name}")
                 target = safe_target_path(resolved_root, member.name)
                 tar_targets.append((member, target))
             for member, target in tar_targets:
@@ -97,8 +132,13 @@ def extract_archive(archive_path: Union[str, Path], extract_dir: Union[str, Path
                     target.parent.mkdir(parents=True, exist_ok=True)
                     reader = tf.extractfile(member)
                     if reader is not None:
+                        member_bytes = 0
                         with reader, open(target, "wb") as dst_f:
                             while chunk := reader.read(65536):
+                                member_bytes += len(chunk)
+                                total_bytes += len(chunk)
+                                if member_bytes > max_member_bytes or total_bytes > max_total_bytes:
+                                    raise ValueError(f"Archive extraction exceeded size limit on: {member.name}")
                                 dst_f.write(chunk)
                         extracted.append(target)
         return extracted
@@ -196,7 +236,24 @@ class BaseDownloader(ABC):
             try:
                 with urlopen(Request(url, headers=req_headers), timeout=self.timeout) as resp:
                     status = getattr(resp, "status", None) or resp.getcode() or 200
-                    mode = "ab" if (offset > 0 and status == 206) else "wb"
+                    resp_headers = getattr(resp, "headers", None)
+                    content_range = resp_headers.get("Content-Range", "") if resp_headers is not None else ""
+                    resumed = False
+                    if offset > 0 and status == 206:
+                        expected_prefix = f"bytes {offset}-"
+                        if not content_range or content_range.startswith(expected_prefix):
+                            resumed = True
+                        else:
+                            logger.warning(
+                                f"Invalid Content-Range '{content_range}' for offset {offset}; restarting download: {url}"
+                            )
+                            part_path.unlink(missing_ok=True)
+                    elif offset > 0 and status != 206:
+                        logger.warning(
+                            f"Server ignored Range request (status={status}); discarding stale .part file: {url}"
+                        )
+                        part_path.unlink(missing_ok=True)
+                    mode = "ab" if resumed else "wb"
                     with open(part_path, mode) as out_f:
                         while chunk := resp.read(65536):
                             out_f.write(chunk)

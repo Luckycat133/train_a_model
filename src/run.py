@@ -136,12 +136,26 @@ def main() -> None:
 
     config_probe, _ = parser.parse_known_args()
     if config_probe.config:
-        with open(config_probe.config, encoding="utf-8") as f:
-            config_overrides = yaml.safe_load(f) or {}
+        config_path = Path(config_probe.config)
+        if not config_path.is_file():
+            parser.error(f"Config file not found: {config_path}")
+        with open(config_path, encoding="utf-8") as f:
+            config_overrides = yaml.safe_load(f)
+        if config_overrides is None:
+            config_overrides = {}
+        if not isinstance(config_overrides, dict):
+            parser.error("Config file must contain a YAML mapping")
         valid_destinations = {action.dest for action in parser._actions}
         unknown_keys = sorted(set(config_overrides) - valid_destinations)
         if unknown_keys:
             parser.error("Unknown config keys: " + ", ".join(unknown_keys))
+        type_map = {action.dest: action.type for action in parser._actions if action.type is not None}
+        for key, value in config_overrides.items():
+            expected_type = type_map.get(key)
+            if expected_type is int and (isinstance(value, bool) or not isinstance(value, int)):
+                parser.error(f"Config key '{key}' expects an integer")
+            if expected_type is float and (isinstance(value, bool) or not isinstance(value, (int, float))):
+                parser.error(f"Config key '{key}' expects a number")
         parser.set_defaults(**config_overrides)
 
     args = parser.parse_args()
