@@ -6,6 +6,12 @@
 
 - 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
 
+## [0.10.30] - 2026-12-20
+
+- 新增纯标准库跨运行时权重迁移溯源校验器 `scripts/colab_r4/migration_provenance.py`（`build_migration_receipt`、`verify_migration_provenance` 与 `build-receipt`/`verify-migration` CLI）：构建并核验跨运行时（如 cuDNN/CUDA/PyTorch 漂移）仅迁移权重的 `t4-migration-receipt-v1` 与 `t4-migration-provenance-v1`（`quality_passed=false`），强制检查父检查点完整与摘要一致、`migration_mode=="weights_only"`、禁止携带优化器/调度器/数据流状态、归一化 `run_id`/`fingerprint`/`namespace` 防碰撞、运行时差异摘要及公仓泄漏扫描，支持 `--out` 独占写入（18 项离线测试通过）。
+- 新增纯标准库双域验证与面板跨里程碑轨迹对照工具 `scripts/classical_eval/stage_trajectory.py`（`normalize_milestone`、`compare_stage_trajectory`、`render_trajectory_markdown`、`verify_stage_trajectory` 与 `--compare-trajectory`/`--verify` CLI）：支持直接兼容真实双域验证回执 `receipt.{updates,run_id,sha256}` 与 `classical-panel-snapshot-v1`，强制步数严格递增并检查评估目标数漂移，提供逐步与多步累计回归告警、确定性 Markdown 摘要与防篡改 `trajectory_sha256`（`quality_passed=false`；19 项离线测试通过）。
+- 冻结活跃 R4d 训练源码、数据与检查点均保持不变；离线单元测试与溯源/轨迹工具不替代真实 T4 运行或语义质量验收。
+
 ## [0.10.29] - 2026-12-20
 
 - 新增纯标准库阶段回执与配额账本 Schema 校验器 `scripts/colab_r4/receipt_validator.py`（`validate_receipt_payload`、`validate_manifest_payload`、`validate_quota_ledger_payload`、`validate_bundle_payload`、`scan_text_for_leaks` 与 `validate-receipt`/`validate-manifest`/`validate-quota-ledger`/`validate-bundle`/`leak-scan` CLI）：核验阶段/验证回执、消融清单与配额账本 JSON/JSONL 的 Schema 一致性、步数/时间戳单调性、`explicit_limit` 布尔语义与 `kind=="limit"` 匹配及公仓泄漏扫描（排除标准 32/40/64 位小写十六进制摘要误报），输出带 `report_sha256` 的 `t4-receipt-validation-v1` 报告（14 项离线测试通过）。

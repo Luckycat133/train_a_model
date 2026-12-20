@@ -2,6 +2,10 @@
 
 ## 当前维护入口 — 2026-12-13
 
+### 0.10.30 跨运行时权重迁移溯源与双域阶段轨迹对照
+
+新增纯标准库[跨运行时权重迁移溯源校验器](scripts/colab_r4/migration_provenance.py)（输出 `t4-migration-receipt-v1` 与 `t4-migration-provenance-v1`，校验 `weights_only` 无状态携带与归一化隔离防碰撞，[离线回归](tests/test_colab_migration_provenance.py) 18 项通过）与[双域验证及面板轨迹对照工具](scripts/classical_eval/stage_trajectory.py)（输出 `classical-stage-trajectory-v1`，支持逐步与累计回归告警及 Markdown 摘要，[离线回归](tests/test_classical_eval_stage_trajectory.py) 19 项通过）。冻结训练源/数据/检查点保持不变；离线测试不替代真实 T4 消融运行或质量验收。
+
 ### 0.10.29 回执与配额账本校验器及确定性消融归档
 
 新增纯标准库[阶段回执与配额账本 Schema 校验器](scripts/colab_r4/receipt_validator.py)（输出 `t4-receipt-validation-v1`，核验回执/清单/配额账本单调性、`explicit_limit` 语义与公仓泄漏，[离线回归](tests/test_colab_receipt_validator.py) 14 项通过）与[离线消融产物确定性归档与校验器](scripts/colab_r4/ablation_archive.py)（输出 `t4-ablation-archive-index-v1` 与 `t4-ablation-archive-verify-v1`，支持目录与固定时间戳 `.zip` 打包、路径穿越/符号链接拒绝与跨产物身份核验，[离线回归](tests/test_colab_ablation_archive.py) 12 项通过）。冻结训练源/数据/检查点保持不变；离线测试与归档校验不替代真实 T4 消融运行或质量验收。

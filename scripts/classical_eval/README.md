@@ -64,3 +64,7 @@ python -B -m scripts.classical_eval.panels "$ARCHIVE"/shared-*-samples-*.json \
 ## 跨检查点面板回归对照与趋势分析（`panel_regression.py`）
 
 基于 `panels.diagnose()` 对单个检查点样本生成确定性 `classical-panel-snapshot-v1` 快照（`analyze_panel_snapshot`，汇总 `loop`、`short_eos`、`periodic_review`、`book_title_dense`、`alternating_template`、`refrain_repeat` 计数/比率与 `rep4` 统计，附带 `snapshot_sha256`）；支持两快照按题号配对对照（`compare_panel_snapshots` 输出 `classical-panel-comparison-v1`，统计每类线索的 `resolved`/`added`/`unchanged`、`rep4` 变化、`regressed_cues`/`improved_cues`）以及按严格递增 `updates` 串联 ≥2 个快照的跨步趋势摘要（`summarize_panel_trend` 输出 `classical-panel-trend-v1`，含 `trend_sha256` 与 `worst_regression`）。所有输出均保持 `quality_passed=false`，CLI 提供 `--compare` 与 `--trend` 并以独占写入方式保护 `--out`。
+
+## 双域验证与面板跨里程碑轨迹对照（`stage_trajectory.py`）
+
+纯标准库实现跨里程碑双域验证（`old`/`new` 域 NLL/PPL 与 `targets` 计数）及可选面板重复率（支持内联 `panel` 或 `classical-panel-snapshot-v1` 与真实验证回执 `receipt.{updates,run_id,sha256}` 兼容）轨迹对比（`compare_stage_trajectory`、`render_trajectory_markdown`、`verify_stage_trajectory`）：强制步数严格递增，计算逐步及首尾累计变化、最优点定位并按保守阈值发出相邻与累计回归告警（`old-ppl-regression`、`new-ppl-regression`、`rep4-regression`、`cumulative-*-regression`、`split-targets-changed`），输出带 `trajectory_sha256` 且 `quality_passed=false` 的 `classical-stage-trajectory-v1` 报告。CLI 提供 `--compare-trajectory`（原子独占 `--json-out`/`--md-out`）与 `--verify`，按清洁/告警/输入错误返回 `0`/`1`/`2`。
