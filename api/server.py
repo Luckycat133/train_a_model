@@ -225,6 +225,19 @@ async def generate_stream_endpoint(request: GenerateRequest):
     
     if isinstance(request.prompt, list):
         raise HTTPException(status_code=400, detail="流式生成不支持批量输入")
+
+    try:
+        validate_generation_params(
+            prompt=request.prompt,
+            max_length=request.max_length,
+            max_new_tokens=request.max_new_tokens,
+            temperature=request.temperature,
+            top_k=request.top_k,
+            top_p=request.top_p,
+            repetition_penalty=request.repetition_penalty,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     
     try:
         config = GenerationConfig(
