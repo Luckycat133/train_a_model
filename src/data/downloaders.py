@@ -75,14 +75,15 @@ def _remove_extracted_artifacts(dest_root: Path, extracted: List[Path]) -> None:
         except OSError:
             pass
     resolved_root = dest_root.resolve()
-    dirs = sorted(
-        (p for p in dest_root.rglob("*") if p.is_dir() and not p.is_symlink()),
-        key=lambda p: len(p.parts),
-        reverse=True,
-    )
-    for directory in dirs:
+    dirs = {
+        p
+        for item in extracted
+        for p in item.parents
+        if p != dest_root and (dest_root in p.parents or p == dest_root)
+    }
+    for directory in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
         try:
-            if directory.resolve() == resolved_root:
+            if directory.is_symlink() or directory.resolve() == resolved_root:
                 continue
             directory.rmdir()
         except OSError:
@@ -264,12 +265,14 @@ class BaseDownloader(ABC):
             target.unlink()
 
         part_path = target.with_name(f"{target.name}.part")
+        if part_path.is_symlink():
+            raise ValueError(f"Refusing to use symlink part path: {part_path}")
         if not resume and part_path.exists():
             part_path.unlink()
 
         completed = False
         for attempt in range(self.max_retries):
-            offset = part_path.stat().st_size if (resume and part_path.is_file()) else 0
+            offset = part_path.stat().st_size if (resume and part_path.is_file() and not part_path.is_symlink()) else 0
             req_headers = {**_DEFAULT_HEADERS, **(headers or {})}
             if offset > 0:
                 req_headers["Range"] = f"bytes={offset}-"
@@ -293,14 +296,24 @@ class BaseDownloader(ABC):
                             f"Server ignored Range request (status={status}); discarding stale .part file: {url}"
                         )
                         part_path.unlink(missing_ok=True)
-                    mode = "ab" if resumed else "wb"
-                    with open(part_path, mode) as out_f:
-                        while chunk := resp.read(65536):
-                            out_f.write(chunk)
-                        out_f.flush()
-                        os.fsync(out_f.fileno())
-                completed = True
-                break
+                    if part_path.is_symlink():
+                        raise ValueError(f"Refusing to write to symlink part path: {part_path}")
+                    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if resumed else os.O_TRUNC)
+                    if hasattr(os, "O_NOFOLLOW"):
+                        flags |= os.O_NOFOLLOW
+                    fd = os.open(part_path, flags, 0o644)
+                    try:
+                        with os.fdopen(fd, "ab" if resumed else "wb") as out_f:
+                            while chunk := resp.read(65536):
+                                out_f.write(chunk)
+                            out_f.flush()
+                            if attempt == self.max_retries - 1:
+                                os.fsync(out_f.fileno())
+                    except Exception:
+                        part_path.unlink(missing_ok=True)
+                        raise
+                    completed = True
+                    break
             except (URLError, HTTPError) as exc:
                 logger.warning(f"文件下载失败（第{attempt + 1}次尝试）: {url}, 错误: {exc}")
                 if attempt < self.max_retries - 1 and self.backoff_base > 0:
@@ -315,6 +328,8 @@ class BaseDownloader(ABC):
             self._stats["total_failed"] += 1
             raise ValueError(f"Checksum verification failed for {filename}")
 
+        if target.is_symlink():
+            raise ValueError(f"Refusing to replace symlink target: {target}")
         os.replace(part_path, target)
         size = target.stat().st_size
         self._stats["total_downloaded"] += 1

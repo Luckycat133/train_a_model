@@ -352,7 +352,7 @@ class CheckpointManager:
             if type(manifest.get(key)) is not int or manifest[key] < 0:
                 raise ValueError("Checkpoint has invalid completed-epoch progress")
         artifacts = manifest.get("artifacts")
-        required = {"optimizer.bin", "scheduler.bin", "random_states_0.pkl", "custom_checkpoint_0.pkl"}
+        required = {"optimizer.bin", "scheduler.bin"}
         if (
             not isinstance(artifacts, dict) or not required.issubset(artifacts)
             or not {"model.safetensors", "pytorch_model.bin"}.intersection(artifacts)

@@ -14,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional, Tuple, List
 from dataclasses import dataclass
+import warnings
 
 
 @dataclass
@@ -168,7 +169,21 @@ class AWQLinear(nn.Module):
     def _compute_activation_aware_scales(self, weight: torch.Tensor, input_activations: List[torch.Tensor]) -> torch.Tensor:
         """激活感知缩放因子计算 - AWQ 的核心"""
         _, in_features = weight.shape
-        all_acts = torch.cat([act.view(-1, in_features) for act in input_activations], dim=0)
+        if not input_activations:
+            return self._compute_group_scales(weight)
+        normalized = []
+        for act in input_activations:
+            if act.shape[-1] != in_features:
+                warnings.warn(
+                    f"Skipping activation tensor with feature dim {act.shape[-1]} != weight in_features {in_features}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                continue
+            normalized.append(act.reshape(-1, in_features).to(device=weight.device, dtype=torch.float32))
+        if not normalized:
+            return self._compute_group_scales(weight)
+        all_acts = torch.cat(normalized, dim=0)
         act_importance = all_acts.abs().mean(dim=0)
         weighted_weight = weight * act_importance.unsqueeze(0)
         return self._compute_group_scales(weighted_weight)
