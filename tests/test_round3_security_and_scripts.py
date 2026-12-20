@@ -1,7 +1,9 @@
 """Round 3 security and script hygiene tests for Team 1B owned modules."""
 
 import ast
+import importlib.machinery
 import importlib.util
+import subprocess
 import sys
 import types
 import warnings
@@ -50,18 +52,27 @@ def _load_download_data_module(module_name: str):
         sys.modules,
         {"requests": dummy_requests, "tqdm": dummy_tqdm_mod},
     ):
-        source = path.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(path))
-        # Drop sys.exit(1) inside the optional import fallback for unit testing.
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ExceptHandler) and isinstance(node.type, ast.Name) and node.type.id == "ImportError":
-                node.body = [stmt for stmt in node.body if not isinstance(stmt, ast.Expr) or not (isinstance(stmt.value, ast.Call) and getattr(stmt.value.func, "attr", None) == "exit")]
-                if not node.body:
-                    node.body = [ast.Pass()]
-        code = compile(tree, str(path), "exec")
-        exec(code, module.__dict__)
+        loader = importlib.machinery.SourceFileLoader(module_name, str(path))
+        loader.exec_module(module)
     sys.modules[module_name] = module
     return module
+
+
+def test_download_data_exits_when_optional_deps_missing():
+    """Verify real ImportError fallback exits non-zero in a clean subprocess without AST stripping."""
+    script_path = REPO_ROOT / "scripts/download_data.py"
+    code = (
+        "import runpy, sys; "
+        "sys.modules['requests'] = None; "
+        "runpy.run_path(sys.argv[1], run_name='__main__')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(script_path)],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+    )
+    assert proc.returncode != 0
 
 
 def _load_module_from_path(module_name: str, relative_path: str):

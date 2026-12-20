@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- Snapshot synced to `refactor/audit-20261220` head `213b060` (`fix(audit): harden downloader resume, guard quantization dims, and relax manifest checks`).
+- Snapshot synced to `refactor/audit-20261220` head `0c7e197` (`fix(audit): resolve rework items across config, api, scripts, dataset, and trainer`; pending rework edits in this turn are not yet committed).
 - Harden `api/server.py` to reject booleans in `validate_generation_params` and wrap streaming inference in `iter_sse_events` with sanitized SSE error frames.
 - Remove import-time `download.log` file handler in `scripts/download_data.py`, harden `_resolve_output_path` and atomic temp-file writes, and reject trailing-slash URLs in `download_multiple`.
 - Convert `scripts/prepare_data.py` Unicode regex to a raw string literal, update `tokenizer.py` archive-status docstring, add `__all__` in `processor.py`, and clear Ruff lint checks across owned scripts/tests.

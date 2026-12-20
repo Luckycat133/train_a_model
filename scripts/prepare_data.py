@@ -34,14 +34,25 @@ def _resolve_log_path(filename: str) -> str:
     return str(log_path)
 
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler(_resolve_log_path('prepare_data.log'), encoding='utf-8'),
-        logging.StreamHandler(sys.stdout)
-    ]
-)
+def _configure_logging(log_filename: str = "prepare_data.log") -> None:
+    root_logger = logging.getLogger()
+    log_path = Path(_resolve_log_path(log_filename))
+    if not root_logger.handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            handlers=[logging.StreamHandler(sys.stdout)],
+        )
+    resolved_log_path = log_path.resolve()
+    has_file_handler = any(
+        isinstance(h, logging.FileHandler)
+        and Path(getattr(h, 'baseFilename', '')).resolve() == resolved_log_path
+        for h in root_logger.handlers
+    )
+    if not has_file_handler:
+        file_handler = logging.FileHandler(resolved_log_path, encoding='utf-8')
+        file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+        root_logger.addHandler(file_handler)
 
 
 SPECIAL_TOKENS = {
@@ -390,6 +401,7 @@ def main():
     parser.add_argument('--workers', type=int, default=1, help='并行处理线程数')
 
     args = parser.parse_args()
+    _configure_logging('prepare_data.log')
 
     categories = None
     if 'all' not in args.categories:

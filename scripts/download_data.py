@@ -84,8 +84,9 @@ class DataDownloader:
                 logger.warning(f"无法加载断点文件: {e}")
         return {}
 
-    def _save_checkpoint(self):
-        """原子保存断点续传信息"""
+    def _save_checkpoint(self) -> None:
+        """原子保存断点续传信息（调用方须持有 _checkpoint_lock）。"""
+        tmp_path: Optional[str] = None
         try:
             fd, tmp_path = tempfile.mkstemp(
                 dir=str(self.output_dir),
@@ -98,11 +99,15 @@ class DataDownloader:
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(tmp_path, self.checkpoint_file)
+                tmp_path = None
             except Exception:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
+                if tmp_path is not None and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
                 raise
-        except Exception as e:
+        except (OSError, TypeError, ValueError) as e:
             logger.error(f"无法保存断点文件: {e}")
 
     def _get_file_hash(self, file_path: Path, algorithm: str = 'sha256') -> str:

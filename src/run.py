@@ -40,25 +40,44 @@ logger = get_logger("LingmaoMoyun")
 
 
 def _clean_before_run(model_save_dir: str, clean_plots: bool = True) -> None:
-    """Delete old log directories and optionally plot files before training."""
+    """Delete run-scoped stale logs and optionally plot files before training."""
     repo_root = Path(__file__).resolve().parent.parent
+    save_path = Path(model_save_dir)
+    resolved_save = save_path.resolve()
     log_dir = repo_root / "logs" / "train_model"
-    if log_dir.exists():
-        shutil.rmtree(log_dir)
-        log_dir.mkdir(parents=True, exist_ok=True)
-        logger.info(f"Cleaned log directory: {log_dir}")
+    resolved_log_dir = log_dir.resolve()
+
+    # Only clean shared logs/train_model when targeting the default repo-local save directory
+    # and when no other run/checkpoint artifacts exist outside that run scope.
+    default_save_dir = (repo_root / MODEL_SAVE_DIR).resolve()
+    run_scoped_log_dir = resolved_save / "logs"
+    if run_scoped_log_dir.exists() and run_scoped_log_dir.is_dir():
+        if resolved_save == repo_root or repo_root not in resolved_save.parents:
+            logger.warning(f"Refusing to clean unsafe run-scoped log directory: {run_scoped_log_dir}")
+        else:
+            shutil.rmtree(run_scoped_log_dir)
+            run_scoped_log_dir.mkdir(parents=True, exist_ok=True)
+            logger.info(f"Cleaned run-scoped log directory: {run_scoped_log_dir}")
+    elif resolved_save == default_save_dir and resolved_log_dir.exists():
+        if resolved_log_dir == repo_root or repo_root not in resolved_log_dir.parents:
+            logger.warning(f"Refusing to clean unsafe log directory: {resolved_log_dir}")
+        else:
+            shutil.rmtree(resolved_log_dir)
+            resolved_log_dir.mkdir(parents=True, exist_ok=True)
+            logger.info(f"Cleaned log directory: {resolved_log_dir}")
 
     if clean_plots:
-        plot_dir = Path(model_save_dir)
-        removed = 0
-        for pf in plot_dir.glob("training_stats_*.png"):
-            try:
-                pf.unlink()
-                removed += 1
-            except OSError:
-                pass
-        if removed:
-            logger.info(f"Removed {removed} old plot file(s)")
+        plot_dir = resolved_save
+        if plot_dir.exists() and plot_dir.is_dir():
+            removed = 0
+            for pf in plot_dir.glob("training_stats_*.png"):
+                try:
+                    pf.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+            if removed:
+                logger.info(f"Removed {removed} old plot file(s)")
 
 
 def _apply_quick_preset(args: argparse.Namespace) -> None:

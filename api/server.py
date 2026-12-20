@@ -2,6 +2,7 @@ import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -126,10 +127,28 @@ async def startup_event():
     
     device = "cuda" if torch.cuda.is_available() else "cpu"
     
-    tokenizer_path = os.getenv("TOKENIZER_PATH", "tokenizer.json")
+    repo_root = Path(__file__).resolve().parent.parent
+    tokenizer_env = os.getenv("TOKENIZER_PATH")
+    if tokenizer_env:
+        tokenizer_candidate = Path(tokenizer_env)
+        if not tokenizer_candidate.is_absolute():
+            tokenizer_path = str((repo_root / tokenizer_candidate) if not tokenizer_candidate.exists() and (repo_root / tokenizer_candidate).exists() else tokenizer_candidate)
+        else:
+            tokenizer_path = str(tokenizer_candidate)
+    else:
+        default_tokenizer = repo_root / "tokenizer.json"
+        tokenizer_path = str(default_tokenizer if default_tokenizer.exists() else Path("tokenizer.json"))
+
+    if not os.path.exists(tokenizer_path):
+        raise FileNotFoundError(f"分词器文件不存在: {tokenizer_path}")
+
     model_path = os.getenv("MODEL_PATH", "model_weights/lingmao_moyun_best.pt")
     if not os.path.exists(model_path):
-        raise FileNotFoundError(f"模型文件不存在: {model_path}")
+        candidate_model = repo_root / model_path
+        if candidate_model.exists():
+            model_path = str(candidate_model)
+        else:
+            raise FileNotFoundError(f"模型文件不存在: {model_path}")
     
     tokenizer = load_tokenizer(tokenizer_path)
     if tokenizer is None:

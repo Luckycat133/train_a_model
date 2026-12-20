@@ -301,4 +301,4 @@ def test_adversarial_url_angle_brackets_alias_guards_formatters_and_python_optim
         attn(x, past_key_values=(torch.randn(1, 2, 4, 8),))
     with pytest.raises(ValueError, match="Invalid MLA cache"):
         mla(x, past_key_values=(torch.randn(1, 2, 2, 4),))
-    assert VERSION == "0.9.6"
+    assert VERSION == "0.9.7"

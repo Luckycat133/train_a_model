@@ -38,6 +38,8 @@ jobs:
         run: pytest -q tests/test_cli_contract.py tests/test_data_merge.py
 
       - name: Exercise the offline data pipeline
+        # Fixture contract: copies only scripts/data_pipeline.sh, tokenizer.py, and tokenizer.json
+        # into an isolated temp dir; runs dry-run, clean, tokenize, and hardlink merge-conflict checks.
         run: |
           fixture=$(mktemp -d)
           mkdir "$fixture/scripts"
