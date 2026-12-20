@@ -2,6 +2,10 @@
 
 ## 当前维护入口 — 2026-12-13
 
+### 0.10.28 消融离线预演报告与跨检查点面板回归趋势
+
+新增纯标准库[消融离线预演报告生成器](scripts/colab_r4/ablation_dry_run_report.py)（联合 `readiness_check.py`、`ablation_orchestrator.py` 与 `ablation_runner.py` 输出 `t4-ablation-dry-run-report-v1` 与 Markdown 启动清单，[离线回归](tests/test_colab_ablation_dry_run_report.py) 9 项通过）与[跨检查点面板回归趋势分析](scripts/classical_eval/panel_regression.py)（基于 `panels.diagnose()` 输出 `classical-panel-snapshot-v1`、`classical-panel-comparison-v1` 与 `classical-panel-trend-v1`，[离线回归](tests/test_classical_eval_panel_regression.py) 10 项通过）。冻结训练源/数据/检查点保持不变；离线测试与预演报告不替代真实 T4 消融运行或质量验收。
+
 ### 0.10.27 受控 T4 消融端到端编排与启动前就绪检查
 
 新增纯标准库[消融编排与结果审计器](scripts/colab_r4/ablation_orchestrator.py)（串联 `ablation_plan.py`、`ablation_runner.py`、`ablation_bridge.py` 输出 `t4-ablation-bundle-v1` 与 `t4-ablation-audit-v1`，[离线回归](tests/test_colab_ablation_orchestrator.py) 13 项通过）与[遍末边界及消融启动前就绪检查](scripts/colab_r4/readiness_check.py)（输出 `t4-readiness-report-v1`，就绪/未就绪退出码 `0`/`2`，[离线回归](tests/test_colab_readiness_check.py) 42 项通过）。冻结训练源/数据/检查点保持不变；离线测试不替代真实 T4 消融运行或质量验收。

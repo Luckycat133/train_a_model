@@ -6,6 +6,12 @@
 
 - 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
 
+## [0.10.28] - 2026-12-20
+
+- 新增纯标准库受控 T4 消融离线预演报告生成器 `scripts/colab_r4/ablation_dry_run_report.py`（`build_ablation_dry_run_report`、`render_dry_run_markdown`、`verify_dry_run_report` 与 `--generate`/`--verify-report` CLI）：联合 `readiness_check.py`、`ablation_orchestrator.py` 与 `ablation_runner.py` 校验遍末边界就绪、消融工作区启动前检查与可选 `t4-ablation-bundle-v1` 回执，提取 `control`/`treatment` 阶段计划差异（含非预期分歧告警）与双臂命令，输出防篡改 `t4-ablation-dry-run-report-v1` JSON（`quality_passed` 恒为 `false`、`offline_dry_run=true`、`report_sha256`）及确定性 Markdown 启动清单，支持原子独占 `--json-out`/`--md-out`（9 项离线测试通过）。
+- 新增纯标准库跨检查点面板回归对照与趋势分析模块 `scripts/classical_eval/panel_regression.py`（`analyze_panel_snapshot`、`compare_panel_snapshots`、`summarize_panel_trend` 与 `--compare`/`--trend` CLI）：基于 `panels.diagnose()` 生成 `classical-panel-snapshot-v1`（统计 6 类重复/复沓线索比率及 `rep4` 汇总）、按题号配对对照 `classical-panel-comparison-v1`（`resolved`/`added`/`unchanged`、`regressed_cues`/`improved_cues`）及严格递增步数的跨步趋势 `classical-panel-trend-v1`（含 `worst_regression` 与 `trend_sha256`），全部产物保持 `quality_passed` 恒为 `false` 并支持原子独占 `--out`（10 项离线测试通过）。
+- 冻结活跃 R4d 训练源码、数据与检查点均保持不变；离线单元测试与预演报告不替代真实 T4 消融运行或语义质量验收。
+
 ## [0.10.27] - 2026-12-19
 
 - 新增纯标准库端到端离线消融编排与结果审计模块 `scripts/colab_r4/ablation_orchestrator.py`（`plan_and_prepare_ablation`、`audit_ablation_outcome` 与 `--prepare-bundle`/`--audit-outcome` CLI）：串联 `ablation_plan.py`、`ablation_runner.py` 与 `scripts/classical_eval/ablation_bridge.py`，输出防覆盖 `t4-ablation-bundle-v1` 回执（含 `spec_sha256`/`manifest_sha256`/`bundle_sha256`）并在结果审计前强制校验工作区完整性、双臂检查点防碰撞及数据身份一致，产出 `quality_passed` 恒为 `false` 的 `t4-ablation-audit-v1` 确定性裁决（13 项离线测试通过）。

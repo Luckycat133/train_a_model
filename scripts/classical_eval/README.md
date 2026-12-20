@@ -60,3 +60,7 @@ python -B -m scripts.classical_eval.panels "$ARCHIVE"/shared-*-samples-*.json \
 ## 消融门控桥接（`ablation_bridge.py`）
 
 将两臂的 `classical-eval-report-v1` 与校验回执严格绑定同一检查点身份（`checkpoint_sha256`、`fingerprint`、`updates`、`complete: true`），提取 `old_ppl`、`new_ppl`、`cloze_top1`、按作品/组加权的 `variant_acc` 与续写计数后，调用 `evaluate_ablation_gate` 生成 `t4-ablation-verdict-v1`（`quality_passed` 恒为 `false`，附带 `verdict_sha256`）。提供 `compare_paired_continuations` 按 `(item_id, seed)` 统计循环、短收束、空输出与重复模式及 `by_seed` 分组；CLI 在 `--out` 已存在时拒绝覆盖，并按 `gate.promote` 返回 `0` 或 `1`。
+
+## 跨检查点面板回归对照与趋势分析（`panel_regression.py`）
+
+基于 `panels.diagnose()` 对单个检查点样本生成确定性 `classical-panel-snapshot-v1` 快照（`analyze_panel_snapshot`，汇总 `loop`、`short_eos`、`periodic_review`、`book_title_dense`、`alternating_template`、`refrain_repeat` 计数/比率与 `rep4` 统计，附带 `snapshot_sha256`）；支持两快照按题号配对对照（`compare_panel_snapshots` 输出 `classical-panel-comparison-v1`，统计每类线索的 `resolved`/`added`/`unchanged`、`rep4` 变化、`regressed_cues`/`improved_cues`）以及按严格递增 `updates` 串联 ≥2 个快照的跨步趋势摘要（`summarize_panel_trend` 输出 `classical-panel-trend-v1`，含 `trend_sha256` 与 `worst_regression`）。所有输出均保持 `quality_passed=false`，CLI 提供 `--compare` 与 `--trend` 并以独占写入方式保护 `--out`。

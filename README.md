@@ -8,6 +8,10 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 0.10.28 消融离线预演报告与跨检查点面板回归趋势（2026-12-20）
+
+新增纯标准库[受控 T4 消融离线预演报告生成器](scripts/colab_r4/ablation_dry_run_report.py)（`build_ablation_dry_run_report`、`render_dry_run_markdown`、`verify_dry_run_report`，联合 `readiness_check.py`、`ablation_orchestrator.py` 与 `ablation_runner.py` 汇总遍末就绪、工作区启动前核验、双臂阶段计划差异与命令，输出带 `report_sha256` 且 `quality_passed=false` 的 `t4-ablation-dry-run-report-v1` 及 Markdown 清单；[离线回归](tests/test_colab_ablation_dry_run_report.py) 9 项通过）以及[跨检查点面板回归趋势工具](scripts/classical_eval/panel_regression.py)（`analyze_panel_snapshot`、`compare_panel_snapshots`、`summarize_panel_trend`，基于 `panels.diagnose()` 输出 `classical-panel-snapshot-v1`、`classical-panel-comparison-v1` 与严格递增步数的 `classical-panel-trend-v1`，均保持 `quality_passed=false`；[离线回归](tests/test_classical_eval_panel_regression.py) 10 项通过）。冻结训练源、数据与检查点未动；离线单元测试与预演报告不替代真实 T4 运行或语义质量验收。
+
 ## 0.10.27 受控 T4 消融端到端编排与启动前就绪检查（2026-12-19）
 
 新增纯标准库[消融端到端编排与审计器](scripts/colab_r4/ablation_orchestrator.py)（`plan_and_prepare_ablation`、`audit_ablation_outcome`，串联 `ablation_plan.py`、`ablation_runner.py` 与 `ablation_bridge.py`，输出不可覆盖的 `t4-ablation-bundle-v1` 回执与 `quality_passed=false` 的 `t4-ablation-audit-v1` 确定性裁决；[离线回归](tests/test_colab_ablation_orchestrator.py) 13 项通过）以及[遍末边界与消融启动前就绪检查](scripts/colab_r4/readiness_check.py)（`check_epoch_boundary_readiness`、`check_ablation_preflight`，核验检查点完整性、目标更新进度、运行冲突、父检查点一致性与双臂隔离，输出 `t4-readiness-report-v1` 并按就绪状态返回 `0`/`2`；[离线回归](tests/test_colab_readiness_check.py) 42 项通过）。冻结训练源、数据与检查点未动；离线单元测试不替代真实 T4 运行或语义质量验收。
