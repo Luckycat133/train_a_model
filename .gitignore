@@ -2,7 +2,6 @@
 __pycache__/
 *.py[cod]
 *$py.class
-**/__pycache__/
 .cache/
 
 # 系统文件
@@ -60,9 +59,6 @@ quick_runs/
 
 # 日志文件
 *.log
-logs/**/
-logs/train_model/*.log
-logs/**/*.log
 
 # Jupyter notebooks缓存
 .ipynb_checkpoints/

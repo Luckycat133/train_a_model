@@ -232,8 +232,6 @@ class DataDownloader:
 
         except requests.exceptions.RequestException as e:
             logger.error(f"下载失败 [{filename}]: {e}")
-            if output_path.exists():
-                output_path.unlink()
             return False, ""
 
     def download_multiple(

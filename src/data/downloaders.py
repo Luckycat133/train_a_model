@@ -66,6 +66,38 @@ def verify_checksum(file_path: Union[str, Path], expected_hash: str, algorithm: 
     return sha256_file(target, algorithm=algorithm).lower() == expected_hash.strip().lower()
 
 
+def _remove_extracted_artifacts(dest_root: Path, extracted: List[Path]) -> None:
+    """Best-effort rollback of files written during a failed archive extraction."""
+    for item in reversed(extracted):
+        try:
+            if item.is_symlink() or item.is_file():
+                item.unlink(missing_ok=True)
+        except OSError:
+            pass
+    resolved_root = dest_root.resolve()
+    dirs = sorted(
+        (p for p in dest_root.rglob("*") if p.is_dir() and not p.is_symlink()),
+        key=lambda p: len(p.parts),
+        reverse=True,
+    )
+    for directory in dirs:
+        try:
+            if directory.resolve() == resolved_root:
+                continue
+            directory.rmdir()
+        except OSError:
+            pass
+
+
+def _open_nofollow_write(target: Path):
+    """Open a regular file inside the destination tree without following symlinks."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(target, flags, 0o644)
+    return os.fdopen(fd, "wb")
+
+
 def extract_archive(
     archive_path: Union[str, Path],
     extract_dir: Union[str, Path],
@@ -96,20 +128,24 @@ def extract_archive(
                     raise ValueError(f"Archive member exceeds size limit: {info.filename}")
                 target = safe_target_path(resolved_root, info.filename)
                 targets.append((info, target))
-            for info, target in targets:
-                if info.is_dir():
-                    target.mkdir(parents=True, exist_ok=True)
-                else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    member_bytes = 0
-                    with zf.open(info, "r") as src_f, open(target, "wb") as dst_f:
-                        while chunk := src_f.read(65536):
-                            member_bytes += len(chunk)
-                            total_bytes += len(chunk)
-                            if member_bytes > max_member_bytes or total_bytes > max_total_bytes:
-                                raise ValueError(f"Archive extraction exceeded size limit on: {info.filename}")
-                            dst_f.write(chunk)
-                    extracted.append(target)
+            try:
+                for info, target in targets:
+                    if info.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        member_bytes = 0
+                        with zf.open(info, "r") as src_f, _open_nofollow_write(target) as dst_f:
+                            while chunk := src_f.read(65536):
+                                member_bytes += len(chunk)
+                                total_bytes += len(chunk)
+                                if member_bytes > max_member_bytes or total_bytes > max_total_bytes:
+                                    raise ValueError(f"Archive extraction exceeded size limit on: {info.filename}")
+                                dst_f.write(chunk)
+                        extracted.append(target)
+            except Exception:
+                _remove_extracted_artifacts(dest_root, extracted)
+                raise
         return extracted
 
     if tarfile.is_tarfile(src):
@@ -125,22 +161,26 @@ def extract_archive(
                     raise ValueError(f"Archive member exceeds size limit: {member.name}")
                 target = safe_target_path(resolved_root, member.name)
                 tar_targets.append((member, target))
-            for member, target in tar_targets:
-                if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
-                elif member.isfile():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    reader = tf.extractfile(member)
-                    if reader is not None:
-                        member_bytes = 0
-                        with reader, open(target, "wb") as dst_f:
-                            while chunk := reader.read(65536):
-                                member_bytes += len(chunk)
-                                total_bytes += len(chunk)
-                                if member_bytes > max_member_bytes or total_bytes > max_total_bytes:
-                                    raise ValueError(f"Archive extraction exceeded size limit on: {member.name}")
-                                dst_f.write(chunk)
-                        extracted.append(target)
+            try:
+                for member, target in tar_targets:
+                    if member.isdir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    elif member.isfile():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        reader = tf.extractfile(member)
+                        if reader is not None:
+                            member_bytes = 0
+                            with reader, _open_nofollow_write(target) as dst_f:
+                                while chunk := reader.read(65536):
+                                    member_bytes += len(chunk)
+                                    total_bytes += len(chunk)
+                                    if member_bytes > max_member_bytes or total_bytes > max_total_bytes:
+                                        raise ValueError(f"Archive extraction exceeded size limit on: {member.name}")
+                                    dst_f.write(chunk)
+                            extracted.append(target)
+            except Exception:
+                _remove_extracted_artifacts(dest_root, extracted)
+                raise
         return extracted
 
     raise ValueError(f"Unsupported archive format: {src}")
