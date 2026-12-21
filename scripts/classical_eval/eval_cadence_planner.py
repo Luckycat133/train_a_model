@@ -154,6 +154,22 @@ def select_eval_candidates(
 
     eligible.sort(key=lambda item: (item["updates"], item["index"]))
 
+    step_counts: Dict[int, int] = {}
+    for item in eligible:
+        step_counts[item["updates"]] = step_counts.get(item["updates"], 0) + 1
+
+    duplicate_steps = {step for step, count in step_counts.items() if count > 1}
+    if duplicate_steps:
+        deduped_eligible: List[Dict[str, Any]] = []
+        for item in eligible:
+            if item["updates"] in duplicate_steps:
+                quarantined = dict(item)
+                quarantined["reasons"] = ["duplicate-step"]
+                ineligible.append(quarantined)
+            else:
+                deduped_eligible.append(item)
+        eligible = deduped_eligible
+
     candidate_steps = set()
     latest_step: Optional[int] = eligible[-1]["updates"] if eligible else None
     for item in eligible:
@@ -232,7 +248,15 @@ def _index_arm_samples(
 def _contains_forbidden_label(text: str, forbidden: Sequence[str]) -> bool:
     lowered = text.lower()
     for label in forbidden:
-        if label and label.lower() in lowered:
+        if not label:
+            continue
+        low = label.lower()
+        is_ascii_word = bool(re.fullmatch(r"[A-Za-z0-9_]+", label))
+        if is_ascii_word:
+            pattern = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(low) + r"(?![A-Za-z0-9_])")
+            if pattern.search(lowered):
+                return True
+        elif low in lowered:
             return True
     return False
 
@@ -255,6 +279,8 @@ def build_blind_review_packet(
 
     label_a = arm_a_label.strip()
     label_b = arm_b_label.strip()
+    if label_a.lower() == label_b.lower():
+        raise EvalCadenceError("duplicate-arm-label", "arm_a_label and arm_b_label must differ")
 
     map_a = _index_arm_samples(arm_a_samples, "arm_a")
     map_b = _index_arm_samples(arm_b_samples, "arm_b")
@@ -448,9 +474,33 @@ def verify_blind_packet(
                 key_ids = sorted(assignments.keys())
                 if sorted(packet_ids) != key_ids or len(set(packet_ids)) != len(packet_ids):
                     errors.append("key assignments do not match packet item_id coverage 1-to-1")
+                arms = key.get("arms")
+                allowed_arms: Optional[set[str]] = None
+                if arms is not None:
+                    if not isinstance(arms, dict):
+                        errors.append("key arms must be a dict")
+                    else:
+                        arm_a = arms.get("a")
+                        arm_b = arms.get("b")
+                        if not isinstance(arm_a, str) or not arm_a.strip() or not isinstance(arm_b, str) or not arm_b.strip():
+                            errors.append("key arms must contain non-empty string a and b")
+                        elif arm_a.strip().lower() == arm_b.strip().lower():
+                            errors.append("key arms a and b must differ")
+                        else:
+                            allowed_arms = {arm_a.strip(), arm_b.strip()}
                 for item_id, mapping in assignments.items():
                     if not isinstance(mapping, dict) or set(mapping.keys()) != {"A", "B"}:
                         errors.append(f"key assignment for {item_id!r} must map A and B")
+                        continue
+                    val_a = mapping.get("A")
+                    val_b = mapping.get("B")
+                    if not isinstance(val_a, str) or not val_a.strip() or not isinstance(val_b, str) or not val_b.strip():
+                        errors.append(f"key assignment values for {item_id!r} must be non-empty strings")
+                        continue
+                    if val_a.strip().lower() == val_b.strip().lower():
+                        errors.append(f"key assignment values for {item_id!r} must be distinct")
+                    if allowed_arms is not None and {val_a.strip(), val_b.strip()} != allowed_arms:
+                        errors.append(f"key assignment values for {item_id!r} must match key arms")
             key_digest = key.get("key_sha256")
             if not _is_hex64(key_digest):
                 errors.append("key_sha256 must be lowercase 64-hex")
@@ -593,10 +643,32 @@ def main(argv: Optional[List[str]] = None) -> int:
             key_json = json.dumps(key, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
             md_text = render_blind_review_markdown(packet)
 
-            _write_exclusive(args.packet_out, packet_json)
-            _write_exclusive(args.key_out, key_json)
+            outputs: List[Tuple[Path, str]] = [
+                (args.packet_out, packet_json),
+                (args.key_out, key_json),
+            ]
             if args.md_out is not None:
-                _write_exclusive(args.md_out, md_text)
+                outputs.append((args.md_out, md_text))
+
+            resolved_paths = [p.resolve() for p, _ in outputs]
+            if len(set(resolved_paths)) != len(resolved_paths):
+                raise EvalCadenceError("duplicate-output-path", "packet-out, key-out, and md-out must be distinct paths")
+            for out_path, _ in outputs:
+                if out_path.exists():
+                    raise EvalCadenceError("output-exists", f"refusing to overwrite existing file: {out_path}")
+
+            written_paths: List[Path] = []
+            try:
+                for out_path, content in outputs:
+                    _write_exclusive(out_path, content)
+                    written_paths.append(out_path)
+            except Exception:
+                for created in reversed(written_paths):
+                    try:
+                        created.unlink()
+                    except OSError:
+                        pass
+                raise
 
             sys.stdout.write(json.dumps({
                 "format": BLIND_PACKET_FORMAT,

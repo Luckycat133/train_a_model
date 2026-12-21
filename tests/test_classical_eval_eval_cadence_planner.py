@@ -270,3 +270,72 @@ def test_cli_subprocess_smoke(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_select_candidates_quarantines_duplicate_steps() -> None:
+    ckpts = [
+        {"updates": 1000, "sha256": SHA_A, "fingerprint": FP_MAIN, "complete": True},
+        {"updates": 1000, "sha256": SHA_B, "fingerprint": FP_MAIN, "complete": True},
+        {"updates": 2000, "sha256": SHA_C, "fingerprint": FP_MAIN, "complete": True},
+    ]
+    plan = select_eval_candidates(ckpts, expected_fingerprint=FP_MAIN, cadence_steps=1000)
+    assert [c["updates"] for c in plan["selected"]] == [2000]
+    dup_items = [item for item in plan["ineligible"] if item["updates"] == 1000]
+    assert len(dup_items) == 2
+    assert all("duplicate-step" in item["reasons"] for item in dup_items)
+
+
+def test_blind_packet_input_order_invariance_and_word_boundary() -> None:
+    arm_a = _sample_arm("alpha", count=3)
+    arm_b = _sample_arm("beta", count=3)
+    # Short label "arm" should not false-positive on "harmony" or "alarm"
+    arm_a[0]["continuation"] = "harmony and alarm text"
+    pkt1, key1 = build_blind_review_packet(arm_a, arm_b, seed=55, arm_a_label="arm", arm_b_label="trt")
+    pkt2, key2 = build_blind_review_packet(list(reversed(arm_a)), list(reversed(arm_b)), seed=55, arm_a_label="arm", arm_b_label="trt")
+    assert pkt1 == pkt2
+    assert key1 == key2
+
+
+def test_blind_packet_rejects_duplicate_arm_labels() -> None:
+    arm_a = _sample_arm("alpha", count=1)
+    arm_b = _sample_arm("beta", count=1)
+    with pytest.raises(ValueError, match="duplicate-arm-label"):
+        build_blind_review_packet(arm_a, arm_b, arm_a_label="Control", arm_b_label="control")
+
+
+def test_verify_blind_packet_invalid_key_assignments() -> None:
+    arm_a = _sample_arm("alpha", count=1)
+    arm_b = _sample_arm("beta", count=1)
+    pkt, key = build_blind_review_packet(arm_a, arm_b, seed=13)
+    bad_key = json.loads(json.dumps(key))
+    bad_key["assignments"]["item-01"] = {"A": "control", "B": "control"}
+    bad_key["key_sha256"] = "0" * 64
+    # Recompute valid key_sha256 for tampered assignment payload
+    from scripts.classical_eval.eval_cadence_planner import _compute_digest
+    bad_key["key_sha256"] = _compute_digest(bad_key, "key_sha256")
+    ok, errors = verify_blind_packet(pkt, key=bad_key)
+    assert ok is False
+    assert any("must be distinct" in e for e in errors)
+
+
+def test_cli_build_blind_packet_rollback_on_existing_key_out(tmp_path: Path) -> None:
+    arm_a_path = tmp_path / "arm_a.json"
+    arm_b_path = tmp_path / "arm_b.json"
+    arm_a_path.write_text(json.dumps(_sample_arm("alpha", count=1)), encoding="utf-8")
+    arm_b_path.write_text(json.dumps(_sample_arm("beta", count=1)), encoding="utf-8")
+
+    pkt_out = tmp_path / "packet.json"
+    key_out = tmp_path / "key.json"
+    key_out.write_text("existing", encoding="utf-8")
+
+    rc = main([
+        "build-blind-packet",
+        "--arm-a", str(arm_a_path),
+        "--arm-b", str(arm_b_path),
+        "--packet-out", str(pkt_out),
+        "--key-out", str(key_out),
+    ])
+    assert rc == 2
+    assert not pkt_out.exists()
+    assert key_out.read_text(encoding="utf-8") == "existing"
+
