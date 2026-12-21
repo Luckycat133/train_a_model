@@ -13,6 +13,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -208,11 +209,12 @@ def _validate_receipt_thresholds(
     if (
         isinstance(max_size_deviation_pct, bool)
         or not isinstance(max_size_deviation_pct, (int, float))
+        or not math.isfinite(max_size_deviation_pct)
         or max_size_deviation_pct < 0
     ):
         raise CheckpointInventoryError(
             "usage-error",
-            f"max_size_deviation_pct must be a non-negative number, got {max_size_deviation_pct!r}",
+            f"max_size_deviation_pct must be a finite non-negative number, got {max_size_deviation_pct!r}",
         )
 
 
@@ -590,21 +592,54 @@ def plan_conservative_retention(
     _, _, by_step, same_sha_dup_steps, conflict_sha_dup_steps = _analyze_receipts(receipts)
     duplicate_steps_all = same_sha_dup_steps | conflict_sha_dup_steps
 
-    complete_steps = sorted(
+    non_dup_complete_steps = sorted(
         {
             step
             for step, entries in by_step.items()
-            if any(rec.get("complete") is True for _, rec in entries)
+            if step not in duplicate_steps_all
+            and any(rec.get("complete") is True for _, rec in entries)
         }
     )
     latest_keep_steps: Set[int] = (
-        set(complete_steps[-keep_latest:]) if keep_latest > 0 else set()
+        set(non_dup_complete_steps[-keep_latest:]) if keep_latest > 0 else set()
     )
 
     keep: List[Dict[str, Any]] = []
     manual_review: List[Dict[str, Any]] = []
     prunable_candidates: List[Dict[str, Any]] = []
     reclaimable_bytes = 0
+
+    if isinstance(receipts, Sequence) and not isinstance(receipts, (str, bytes)):
+        for idx, rec in enumerate(receipts):
+            if not isinstance(rec, dict):
+                manual_review.append(
+                    {
+                        "key": f"idx:{idx}:invalid-receipt",
+                        "updates": None,
+                        "complete": False,
+                        "sha256": None,
+                        "bytes": 0,
+                        "reasons": ["invalid-updates", "invalid-receipt"],
+                    }
+                )
+                continue
+            updates = rec.get("updates")
+            if _is_strict_int(updates) and updates >= 0:
+                continue
+            size_bytes = rec.get("bytes") if _is_strict_int(rec.get("bytes")) and rec.get("bytes") > 0 else 0
+            item: Dict[str, Any] = {
+                "key": _receipt_identity_key(rec, idx),
+                "updates": None,
+                "complete": rec.get("complete") is True,
+                "sha256": rec.get("sha256"),
+                "bytes": size_bytes,
+                "reasons": ["invalid-updates"],
+            }
+            if _is_non_empty_str(rec.get("file_id")):
+                item["file_id"] = rec["file_id"]
+            if _is_non_empty_str(rec.get("name")):
+                item["name"] = rec["name"]
+            manual_review.append(item)
 
     for step in sorted(by_step.keys()):
         entries = by_step[step]
@@ -715,6 +750,39 @@ def verify_inventory_report(report: Any) -> Dict[str, Any]:
                 message="quality_passed must be False",
             )
         )
+
+    if fmt == RETENTION_PLAN_FORMAT:
+        if report.get("dry_run") is not True:
+            errors.append(
+                _make_finding(
+                    "policy-violation",
+                    field="dry_run",
+                    message="retention plan must have dry_run is True",
+                )
+            )
+        if report.get("destructive_action_taken") is not False:
+            errors.append(
+                _make_finding(
+                    "policy-violation",
+                    field="destructive_action_taken",
+                    message="retention plan must have destructive_action_taken is False",
+                )
+            )
+        for count_key, list_key in (
+            ("keep_count", "keep"),
+            ("manual_review_count", "manual_review"),
+            ("prunable_count", "prunable_candidates"),
+        ):
+            cnt = report.get(count_key)
+            lst = report.get(list_key)
+            if not _is_strict_int(cnt) or not isinstance(lst, list) or cnt != len(lst):
+                errors.append(
+                    _make_finding(
+                        "count-mismatch",
+                        field=count_key,
+                        message=f"{count_key} must equal len({list_key})",
+                    )
+                )
 
     digest = report.get(digest_field)
     if not _is_hex64(digest):

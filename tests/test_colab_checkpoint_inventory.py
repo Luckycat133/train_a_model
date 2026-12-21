@@ -238,7 +238,7 @@ def test_cli_audit_exit_codes_0_and_1(tmp_path: Path, capsys: pytest.CaptureFixt
 
     gap_path = tmp_path / "gap.json"
     gap_path.write_text(
-        json.dumps([_make_receipt(0), _make_receipt(300)]),
+        json.dumps([_make_receipt(0), _make_receipt(100), _make_receipt(300)]),
         encoding="utf-8",
     )
     rc1 = main(["audit", str(gap_path), "--expected-step-cadence", "100"])
@@ -299,3 +299,74 @@ def test_subprocess_invocation_pure_stdlib() -> None:
     )
     assert proc.returncode == 0
     assert "verify" in proc.stdout
+
+
+def test_non_finite_max_size_deviation_pct_rejected() -> None:
+    receipts = [_make_receipt(100)]
+    for bad in (float("nan"), float("inf"), float("-inf"), -1.0, True):
+        with pytest.raises(Exception):
+            audit_checkpoint_inventory(receipts, max_size_deviation_pct=bad)
+
+
+def test_strict_bool_rejected_on_updates_attempts_bytes() -> None:
+    base = _make_receipt(100)
+    for field in ("updates", "attempts", "bytes"):
+        bad = dict(base)
+        bad[field] = True
+        report = audit_checkpoint_inventory([bad], expected_step_cadence=100)
+        assert report["ok"] is False
+        assert any(e["field"].endswith(f".{field}") for e in report["errors"])
+
+
+def test_retention_plan_tampering_and_policy_flags_caught() -> None:
+    plan = plan_conservative_retention(
+        [_make_receipt(0), _make_receipt(100), _make_receipt(200)],
+        keep_latest=1,
+    )
+    assert verify_inventory_report(plan)["ok"] is True
+
+    tampered_digest = dict(plan)
+    tampered_digest["reclaimable_bytes"] = 999999
+    ver_digest = verify_inventory_report(tampered_digest)
+    assert ver_digest["ok"] is False
+    assert any(e["code"] == "digest-mismatch" for e in ver_digest["errors"])
+
+    bad_flags = dict(plan)
+    bad_flags["dry_run"] = False
+    bad_flags["destructive_action_taken"] = True
+    ver_flags = verify_inventory_report(bad_flags)
+    assert ver_flags["ok"] is False
+    assert any(e["field"] == "dry_run" for e in ver_flags["errors"])
+    assert any(e["field"] == "destructive_action_taken" for e in ver_flags["errors"])
+
+    bad_count = dict(plan)
+    bad_count["keep_count"] = 99
+    ver_count = verify_inventory_report(bad_count)
+    assert ver_count["ok"] is False
+    assert any(e["code"] == "count-mismatch" for e in ver_count["errors"])
+
+
+def test_conflicting_sha_duplicate_and_malformed_updates_in_retention_plan() -> None:
+    receipts = [
+        _make_receipt(100, bytes_size=1000),
+        _make_receipt(200, sha256=_sha("c1"), file_id="c1", bytes_size=1000),
+        _make_receipt(200, sha256=_sha("c2"), file_id="c2", bytes_size=1000),
+        _make_receipt(300, bytes_size=1000),
+        {"updates": "bad", "attempts": 0, "complete": True, "run_id": "r", "fingerprint": "f", "sha256": _sha("x"), "bytes": 500},
+    ]
+    plan = plan_conservative_retention(receipts, keep_latest=1, milestone_every=1000)
+    review_items = plan["manual_review"]
+    assert any(i["updates"] == 200 and "duplicate-step-conflicting-sha" in i["reasons"] for i in review_items)
+    assert any(i["updates"] is None and "invalid-updates" in i["reasons"] for i in review_items)
+    # Step 300 is latest non-duplicate complete -> kept; step 100 is prunable -> 1000 bytes.
+    assert {i["updates"] for i in plan["keep"]} == {300}
+    assert {i["updates"] for i in plan["prunable_candidates"]} == {100}
+    assert plan["reclaimable_bytes"] == 1000
+
+
+def test_sha256_starting_with_one_no_leak_false_positive() -> None:
+    sha_one = "1" + "a" * 63
+    receipts = [_make_receipt(100, sha256=sha_one)]
+    report = audit_checkpoint_inventory(receipts, expected_step_cadence=100)
+    assert report["ok"] is True
+    assert report["errors"] == []
