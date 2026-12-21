@@ -8,6 +8,10 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 0.10.31 检查点盘点与保守保留规划及离线评测盲评包（2026-12-21）
+
+新增纯标准库[云端检查点盘点与保守保留规划器](scripts/colab_r4/checkpoint_inventory.py)（`audit_checkpoint_inventory`、`plan_conservative_retention`、`verify_inventory_report`，核验完整性、重步冲突、步距缺口与体积离群并生成 `dry_run=true` 的保守保留建议，输出 `t4-checkpoint-inventory-v1` 与 `t4-checkpoint-retention-plan-v1`；[离线回归](tests/test_colab_checkpoint_inventory.py) 21 项通过）以及[离线评测节奏规划与确定性盲评包生成器](scripts/classical_eval/eval_cadence_planner.py)（`select_eval_candidates`、`build_blind_review_packet`、`render_blind_review_markdown`、`verify_blind_packet`，隔离异常/重步检查点并生成带独立解盲键和写入回滚保护的零臂标识盲评包 `classical-blind-review-packet-v1`；[离线回归](tests/test_classical_eval_eval_cadence_planner.py) 21 项通过）。冻结训练源、数据与检查点未动；离线单元测试不替代真实 T4 运行或语义质量验收。
+
 ## 0.10.30 跨运行时权重迁移溯源与双域阶段轨迹对照（2026-12-20）
 
 新增纯标准库[跨运行时权重迁移溯源校验器](scripts/colab_r4/migration_provenance.py)（`build_migration_receipt`、`verify_migration_provenance`，强制核验父检查点完整与摘要、`weights_only` 无状态携带、归一化 `run_id`/`fingerprint`/`namespace` 隔离、运行时差异摘要与公仓泄漏扫描，输出 `t4-migration-receipt-v1` 与 `t4-migration-provenance-v1`；[离线回归](tests/test_colab_migration_provenance.py) 18 项通过）以及[双域验证与面板跨里程碑轨迹对照工具](scripts/classical_eval/stage_trajectory.py)（`compare_stage_trajectory`、`render_trajectory_markdown`、`verify_stage_trajectory`，兼容真实双域验证回执与 `classical-panel-snapshot-v1`，输出带逐步及累计漂移告警和 `trajectory_sha256` 的 `classical-stage-trajectory-v1`；[离线回归](tests/test_classical_eval_stage_trajectory.py) 19 项通过）。冻结训练源、数据与检查点未动；离线单元测试不替代真实 T4 运行或语义质量验收。

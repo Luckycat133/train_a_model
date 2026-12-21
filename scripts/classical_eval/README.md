@@ -68,3 +68,7 @@ python -B -m scripts.classical_eval.panels "$ARCHIVE"/shared-*-samples-*.json \
 ## 双域验证与面板跨里程碑轨迹对照（`stage_trajectory.py`）
 
 纯标准库实现跨里程碑双域验证（`old`/`new` 域 NLL/PPL 与 `targets` 计数）及可选面板重复率（支持内联 `panel` 或 `classical-panel-snapshot-v1` 与真实验证回执 `receipt.{updates,run_id,sha256}` 兼容）轨迹对比（`compare_stage_trajectory`、`render_trajectory_markdown`、`verify_stage_trajectory`）：强制步数严格递增，计算逐步及首尾累计变化、最优点定位并按保守阈值发出相邻与累计回归告警（`old-ppl-regression`、`new-ppl-regression`、`rep4-regression`、`cumulative-*-regression`、`split-targets-changed`），输出带 `trajectory_sha256` 且 `quality_passed=false` 的 `classical-stage-trajectory-v1` 报告。CLI 提供 `--compare-trajectory`（原子独占 `--json-out`/`--md-out`）与 `--verify`，按清洁/告警/输入错误返回 `0`/`1`/`2`。
+
+## 离线评测节奏规划与确定性盲评包生成器（`eval_cadence_planner.py`）
+
+纯标准库实现独立只读评测候选检查点筛选（`select_eval_candidates`，输出 `classical-eval-cadence-v1`，强制核验 `complete=true`、64 位摘要与指纹匹配并将未完成、坏摘要、指纹不符及重步检查点隔离进 `ineligible`，按整千步距与最新完整点跳过已评测步）与配对盲评包生成（`build_blind_review_packet`、`render_blind_review_markdown`、`verify_blind_packet`）：强制 1 对 1 题号与提示一致，使用固定种子确定性将两臂续写分配至 `Candidate A`/`Candidate B` 并通过词边界标签扫描阻断臂名泄漏，分别输出零臂标识盲评包 `classical-blind-review-packet-v1`（`quality_passed=false`）、独立解盲键 `classical-blind-review-key-v1`（绑定 `packet_sha256`）与 Markdown 盲评表。CLI 提供 `select-candidates`、`build-blind-packet`（多文件独占写入失败自动回滚）与 `verify-packet`。

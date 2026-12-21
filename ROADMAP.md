@@ -2,6 +2,10 @@
 
 ## 当前维护入口 — 2026-12-13
 
+### 0.10.31 检查点盘点与保守保留规划及离线评测盲评包
+
+新增纯标准库[云端检查点盘点与保守保留规划器](scripts/colab_r4/checkpoint_inventory.py)（输出 `t4-checkpoint-inventory-v1` 与 `t4-checkpoint-retention-plan-v1`，执行缺步/重步/体积离群审计与零破坏保留规划，[离线回归](tests/test_colab_checkpoint_inventory.py) 21 项通过）与[离线评测节奏与盲评包生成器](scripts/classical_eval/eval_cadence_planner.py)（输出 `classical-eval-cadence-v1` 与 `classical-blind-review-packet-v1`，隔离异常候选并支持确定性零泄漏盲评包与解盲键核验，[离线回归](tests/test_classical_eval_eval_cadence_planner.py) 21 项通过）。冻结训练源/数据/检查点保持不变；离线测试不替代真实 T4 运行或质量验收。
+
 ### 0.10.30 跨运行时权重迁移溯源与双域阶段轨迹对照
 
 新增纯标准库[跨运行时权重迁移溯源校验器](scripts/colab_r4/migration_provenance.py)（输出 `t4-migration-receipt-v1` 与 `t4-migration-provenance-v1`，校验 `weights_only` 无状态携带与归一化隔离防碰撞，[离线回归](tests/test_colab_migration_provenance.py) 18 项通过）与[双域验证及面板轨迹对照工具](scripts/classical_eval/stage_trajectory.py)（输出 `classical-stage-trajectory-v1`，支持逐步与累计回归告警及 Markdown 摘要，[离线回归](tests/test_classical_eval_stage_trajectory.py) 19 项通过）。冻结训练源/数据/检查点保持不变；离线测试不替代真实 T4 消融运行或质量验收。
