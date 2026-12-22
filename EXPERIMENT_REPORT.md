@@ -70,7 +70,7 @@ This date records a source/evidence review, not successful full training verific
 
 A classical-Chinese-oriented Transformer training experiment with data/tokenizer prototypes, a public CLI training path, and a separate experimental trainer family. Modern model components and pretrain/SFT code exist, but interface and numerical blockers prevent acceptance as a complete platform. The audited model file does not define the MLA class referenced by debug/tests.
 
-See the [audit](docs/development/AUDIT_2026-11-15.md), [roadmap](ROADMAP.md), and [gates](docs/development/VALIDATION.md). This documentation change fixes no training code and adds no CI jobs.
+See the [audit](docs/archive/audits/AUDIT_2026-11-15.md), [roadmap](ROADMAP.md), and [gates](docs/development/VALIDATION.md). This documentation change fixes no training code and adds no CI jobs.
 
 ## Smoke experiment: acceptance target, not a passing result
 

@@ -73,7 +73,7 @@ MLA 是现代模式的可选开关，默认架构及已有非 MLA 断点不变�
 
 - CLI 入口：[src/run.py](src/run.py)
 - [公共配置常量](src/config/_defaults.py)由[包入口](src/config/__init__.py)和[旧文件入口](src/config.py)复用。按文件路径加载旧入口时，梯度检查点与编译选项沿用旧默认值。
-- CLI 合约测试：[tests/test_cli_contract.py](tests/test_cli_contract.py)（另含收敛与脚本回归：[tests/test_round2_convergence_and_audit.py](tests/test_round2_convergence_and_audit.py)、[tests/test_round3_security_and_scripts.py](tests/test_round3_security_and_scripts.py)）
+- CLI 合约测试：[tests/test_cli_contract.py](tests/test_cli_contract.py)（另含数据下载与脚本回归：[tests/test_data_downloaders_and_scripts.py](tests/test_data_downloaders_and_scripts.py)、训练运行时与 API 回归：[tests/test_training_runtime_and_api.py](tests/test_training_runtime_and_api.py)）
 - 最终结论、已知缺口和归档条件：[EXPERIMENT_REPORT.md](EXPERIMENT_REPORT.md)
 - 版本变更记录：[CHANGELOG.md](CHANGELOG.md)
 - 文档总索引与数据/实验指南：[docs/README.md](docs/README.md) · [docs/data/README.md](docs/data/README.md) · [docs/experiments/README.md](docs/experiments/README.md) · [docs/experiments/quickstart.md](docs/experiments/quickstart.md)

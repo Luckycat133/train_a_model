@@ -1,4 +1,5 @@
 import argparse
+from pathlib import Path
 import subprocess
 import sys
 
@@ -89,3 +90,21 @@ def test_config_validator_and_legacy_parity():
     assert pkg_config.USE_GRADIENT_CHECKPOINTING is False
     assert getattr(pkg_config, "COMPILE_MODE", None) is None
     assert getattr(pkg_config, "COMPILE_DYNAMIC", False) is False
+
+
+def test_clean_before_run_skips_custom_save_dir_logs():
+    import shutil
+    from src import run as run_mod
+
+    repo_root = Path(run_mod.__file__).resolve().parent.parent
+    custom_save = repo_root / "tmp_custom_run_dir"
+    custom_logs = custom_save / "logs"
+    custom_logs.mkdir(parents=True, exist_ok=True)
+    marker = custom_logs / "keep.log"
+    marker.write_text("keep", encoding="utf-8")
+    try:
+        run_mod._clean_before_run(str(custom_save), clean_plots=False)
+        assert custom_logs.exists() and custom_logs.is_dir()
+        assert not marker.exists()
+    finally:
+        shutil.rmtree(custom_save, ignore_errors=True)

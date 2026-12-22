@@ -1,6 +1,6 @@
 # 验证门禁与证据规范
 
-门禁规范基线：2026-11-15；证据更新：2026-11-29。当前工程验收见 [实验报告](../../EXPERIMENT_REPORT.md)，历史计划见 [ROADMAP](../../ROADMAP.md)，问题编号见 [审查](AUDIT_2026-11-15.md)。
+门禁规范基线：2026-11-15；证据更新：2026-11-29。当前工程验收见 [实验报告](../../EXPERIMENT_REPORT.md)，历史计划见 [ROADMAP](../../ROADMAP.md)，归档审查见 [审查](../archive/audits/AUDIT_2026-11-15.md)。
 
 **G0–G6 是验收要求，不能整组推定通过。** 2026-11-29 实查 `4003de49` 的 [CI run 46243864424](https://github.com/Luckycat133/train_a_model/actions/runs/46243864424)，baseline、Tokenizer ID/dataset、Real CPU training and epoch resume 三个 job 均成功。当前覆盖还包括 MLA 数值/cache、两次相同微型基准构建和 checkpoint 加载 CPU SFT。具体命令见 [workflow](../../.github/workflows/ci.yml)，候选版本回归与未覆盖项见实验报告。 0.9.5 本地完整 `tests test` 门禁为430通过、1项CUDA性能用例跳过；编译通过。Accelerate 1.16.0 的单进程CPU积累及完成epoch精确恢复已经实际执行；完整环境、命令和恢复数据身份限制见实验报告，不能扩展为多进程/GPU验收。
 

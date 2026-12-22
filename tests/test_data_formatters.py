@@ -143,3 +143,18 @@ def test_formatter_module_cli(tmp_path):
     result = subprocess.run([sys.executable, '-m', 'src.data.formatters', '--input', str(source), '--output', str(output)], cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert json.loads(output.read_text()) == {'text': 'hello'}
+
+
+def test_text_to_jsonl_line_numbers_and_semicolon_sentences():
+    from src.data.formatters import JSONLFormatter
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        src = tmp / "lines.txt"
+        out = tmp / "lines.jsonl"
+        src.write_text("第一行\n第二行\n", encoding="utf-8")
+        JSONLFormatter().convert_text_to_jsonl(src, out, add_line_numbers=True)
+        rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        assert [r["line_number"] for r in rows] == [1, 2]
+    assert SentenceFormatter().format("First clause; second clause.") == ["First clause;", "second clause."]
