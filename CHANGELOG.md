@@ -4,7 +4,8 @@
 
 ## Unreleased
 
-- Snapshot synced to `refactor/audit-20261220` (`d015ecf` — fix cleanup traversal, restore config parity, and sync docs; supersedes the earlier `9e8179b` note).
+- Snapshot synced to `refactor/audit-20261220` (`74f0c7a` — fix checkpoint restore, resume hashing, and sync docs; supersedes the earlier `d015ecf` note).
+- Harden `CheckpointManager.restore_training_state` to raise `RuntimeError` on optimizer/scheduler state restoration failure, ignore transient dotfiles and `*.tmp` artifacts during manifest validation, and sample head/tail/strided indices in `compute_resume_fingerprint`.
 - Harden `api/server.py` to reject booleans in `validate_generation_params`, deduplicate terminal SSE `done` frames in `generate_stream_endpoint`, and wrap streaming inference in `iter_sse_events` with sanitized SSE error frames.
 - Remove import-time `download.log` file handler in `scripts/download_data.py`, harden `_resolve_output_path` and atomic temp-file writes, return a boolean status from `_save_checkpoint`, and reject trailing-slash URLs in `download_multiple`.
 - Sort discovered `**/*.jsonl` directory inputs in `src/dataset.py` for deterministic ordering, harden `compute_resume_fingerprint` in `src/training/runtime.py` with `blake2b` sample hashing and non-list/mapping dataset fallbacks, and verify `--model_save_dir` output directory creation in `.github/workflows/ci.yml`.
