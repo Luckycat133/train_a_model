@@ -8,7 +8,7 @@ from pathlib import Path
 # 确保我们可以导入 generate 模块
 sys.path.insert(0, str(Path(__file__).parent))
 
-from generate import GenerationConfig, load_tokenizer, generate_text
+from scripts.generate import GenerationConfig, load_tokenizer, generate_text
 import torch
 
 def test_tokenizer():
@@ -52,7 +52,7 @@ def test_tokenizer():
         print(f"缓存编码: {cached_time:.6f} 秒")
         
         if cached_time < first_time:
-            print(f"✅ 缓存正常工作，速度提升: {first_time/cached_time:.2f}x")
+            print(f"✅ 缓存正常工作，速度提升: {first_time/cached_time if cached_time > 0 else 0.0:.2f}x")
         elif cached_time == 0:
             print("✅ 缓存正常工作（耗时低于计时分辨率）")
         else:
@@ -144,7 +144,7 @@ def test_top_k_bounds_check():
     
     # 直接检查 top-k 采样实现中的词汇表边界检查
     import inspect
-    from generate import apply_sampling
+    from scripts.generate import apply_sampling
     source = inspect.getsource(apply_sampling)
 
     assert "min(top_k, vocab_size)" in source, "未找到 top_k 边界检查"

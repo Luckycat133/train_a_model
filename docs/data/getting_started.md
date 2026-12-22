@@ -192,7 +192,7 @@ with open('dataset/processed/merged.jsonl', 'w') as out:
 python -m src.run --prepare
 
 # 或使用 Python 代码
-from tokenizer import ClassicalTokenizer
+from scripts.tokenizer import ClassicalTokenizer
 
 tokenizer = ClassicalTokenizer()
 tokens = tokenizer.encode("床前明月光，疑是地上霜")

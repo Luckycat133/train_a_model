@@ -116,7 +116,7 @@ python examples/pretrain_example.py \
 
 ```python
 from src.config.validator import load_and_validate_config
-from src.trainer import train_model
+from src.trainer import scripts.train_model as train_model
 
 # 加载并验证配置
 is_valid, config, warnings = load_and_validate_config("config/pretrain.yaml")

@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from tokenizer import ClassicalTokenizer
+from scripts.tokenizer import ClassicalTokenizer
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,7 +28,7 @@ def test_build_tokenizer_never_adds_non_string_characters(tmp_path, invalid_prim
     source.write_bytes(original)
 
     result = subprocess.run(
-        [sys.executable, "-B", str(ROOT / "build_tokenizer.py")],
+        [sys.executable, "-B", str(ROOT / "scripts/build_tokenizer.py")],
         cwd=tmp_path, capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr

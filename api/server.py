@@ -74,7 +74,7 @@ def iter_sse_events(text_stream: Iterator[str]) -> Iterator[str]:
         logger.exception("Inference failed in /generate/stream")
         yield f"data: {json.dumps({'error': 'Internal inference error', 'done': True}, ensure_ascii=False)}\n\n"
 
-from generate import (
+from scripts.generate import (
     load_model,
     load_tokenizer,
     GenerationConfig,

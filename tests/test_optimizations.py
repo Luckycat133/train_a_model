@@ -20,10 +20,10 @@ logger = logging.getLogger("性能测试")
 import pytest
 
 # 导入优化后的组件
-from tokenizer import ClassicalTokenizer
+from scripts.tokenizer import ClassicalTokenizer
 pytest.importorskip("chardet")
-from processor import MemoryPool
-from train_model import LMDataset
+from scripts.processor import MemoryPool
+from scripts.train_model import LMDataset
 
 def check_classical_tokenizer():
     """测试优化后的分词器性能"""

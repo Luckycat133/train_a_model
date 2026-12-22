@@ -23,7 +23,7 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q -W error::pytest.PytestR
 python -m compileall -q src tests test
 ```
 
-Environment: macOS arm64, Python 3.12.15, PyTorch 2.15.0, NumPy 2.5.5, pandas 3.1.1, chardet 7.7.0, matplotlib 3.11.2, Accelerate 1.16.0, huggingface-hub 2.5.0, safetensors 0.8.0 and pytest 9.2.0. Extra test dependencies were installed in isolated temporary directories, not the global environment. Compilation exited 0. The single skipped gate is `test/test_arch_upgrades.py::TestFlashAttention::test_flash_attention_performance`, guarded by CUDA availability; CUDA was unavailable. Candidate results do not imply a new remote CI run or publication.
+Environment: macOS arm64, Python 3.12.15, PyTorch 2.15.0, NumPy 2.5.5, pandas 3.1.1, chardet 7.7.0, matplotlib 3.11.2, Accelerate 1.16.0, huggingface-hub 2.5.0, safetensors 0.8.0 and pytest 9.2.0. Extra test dependencies were installed in isolated temporary directories, not the global environment. Compilation exited 0. The single skipped gate is `tests/arch_upgrades.py::TestFlashAttention::test_flash_attention_performance`, guarded by CUDA availability; CUDA was unavailable. Candidate results do not imply a new remote CI run or publication.
 
 The lightweight job was also reproduced in a clean environment containing only `requirements-ci.txt` and NumPy: tokenizer ID plus formatter tests passed **37 tests** without PyTorch. The formatter gate therefore runs with tokenizer-id dependencies, while CPU CI installs full test dependencies and Accelerate and runs both test directories. Returned values from pytest tests are now treated as errors rather than silently accepted as passing assertions.
 
@@ -52,10 +52,10 @@ The unchanged `4003de49` snapshot, with broad legacy-test dependencies supplied,
 
 | Initial group | Failed | Resolution |
 |---|---:|---|
-| `test/test_training.py` | 31 | Resolve actual source paths from the test file; isolate working directories instead of requiring `/workspace`. |
-| `test/test_gradient_checkpointing.py` | 16 | Implement the shared real model policy and test actual outputs/gradients and layer ratios. |
-| `test/test_compile.py` | 9 | Replace unsupported private-wrapper assumptions with PyTorch's supported compile and trainer contracts. |
-| `test/test_accelerate.py` | 1 | Replace misleading mocked division with real gradients; then exercise the optional Accelerate implementation and its genuine update/resume defects. |
+| `tests/training.py` | 31 | Resolve actual source paths from the test file; isolate working directories instead of requiring `/workspace`. |
+| `tests/gradient_checkpointing.py` | 16 | Implement the shared real model policy and test actual outputs/gradients and layer ratios. |
+| `tests/compile.py` | 9 | Replace unsupported private-wrapper assumptions with PyTorch's supported compile and trainer contracts. |
+| `tests/accelerate.py` | 1 | Replace misleading mocked division with real gradients; then exercise the optional Accelerate implementation and its genuine update/resume defects. |
 
 Ten legacy pytest wrappers also returned booleans/tuples that pytest ignored, and a second `test_edge_cases` definition shadowed ten parameterized cases. The wrappers now assert helper outcomes while script helpers retain their return values; the shadowed cases were restored. Failure injection verifies that false helper results and failing script checks yield failures/nonzero exits. This closes a test-result reliability issue rather than hiding failures with skips.
 

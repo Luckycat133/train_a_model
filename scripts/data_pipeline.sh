@@ -448,7 +448,7 @@ input_file, output_file, project_root = sys.argv[1:]
 sys.path.insert(0, project_root)
 
 from pathlib import Path
-from tokenizer import ClassicalTokenizer
+from scripts.tokenizer import ClassicalTokenizer
 
 tokenizer = ClassicalTokenizer()
 tokenizer.load(str(Path(project_root) / "tokenizer.json"))

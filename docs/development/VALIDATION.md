@@ -137,7 +137,7 @@ bundled small JSONL, not a mock or full pretraining.
   match exactly after 6 updates and 896 tokens. No mid-epoch resume:
   interrupts preserve the last completed checkpoint and fail rather than
   writing a partial epoch as complete. Incompatible checkpoints abort.
-- MLA: `python -m pytest -q test/test_arch_upgrades.py` exits 2 during
+- MLA: `python -m pytest -q tests/arch_upgrades.py` exits 2 during
   collection because `MultiHeadLatentAttention` is absent. G2 MLA and future
   performance comparisons remain blocked; this is not an MLA implementation.
 - Baseline SFT rejected the real constructor/tokenizer API. The bounded

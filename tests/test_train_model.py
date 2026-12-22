@@ -22,7 +22,7 @@ logger = logging.getLogger("训练模型测试")
 
 # 导入训练模型组件
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-from train_model import LMDataset, format_memory_size, format_time, plot_training_stats
+from scripts.train_model import LMDataset, format_memory_size, format_time, plot_training_stats
 
 def setup_test_environment():
     """设置测试环境，创建必要的目录和文件"""

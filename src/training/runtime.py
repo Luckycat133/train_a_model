@@ -190,7 +190,7 @@ def load_pretrained_checkpoint(
 
 def load_classical_tokenizer(tokenizer_path: str) -> Any:
     """Load ``ClassicalTokenizer`` from disk."""
-    from tokenizer import ClassicalTokenizer
+    from scripts.tokenizer import ClassicalTokenizer
 
     tok = ClassicalTokenizer()
     tok.load(tokenizer_path)

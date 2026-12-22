@@ -19,7 +19,7 @@ from src.training.checkpoint_manager import CheckpointManager, TrainingStats
 from src.training.pretrain import CausalLMTrainingConfig, create_pretrain_trainer
 from src.training.rl_trainer import GRPOTrainer, PreferenceDataset, RLConfig, create_rl_trainer
 from src.training.sft_trainer import create_sft_trainer
-from tokenizer import ClassicalTokenizer
+from scripts.tokenizer import ClassicalTokenizer
 
 ROOT = Path(__file__).resolve().parents[1]
 TOKENIZER_PATH = ROOT / "tokenizer.json"

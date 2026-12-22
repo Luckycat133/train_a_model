@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 
-from train_usable_model import load_model, generate_text
+from scripts.train_usable_model import load_model, generate_text
 
 
 def main():

@@ -197,7 +197,7 @@ for line in response.iter_lines():
 ### 导入和初始化
 
 ```python
-from generate import (
+from scripts.generate import (
     load_model,
     load_tokenizer,
     GenerationConfig,

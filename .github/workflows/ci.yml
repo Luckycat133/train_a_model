@@ -58,7 +58,7 @@ jobs:
           python - <<'PY'
           import json
           from pathlib import Path
-          from tokenizer import ClassicalTokenizer
+          from scripts.tokenizer import ClassicalTokenizer
 
           tokenizer = ClassicalTokenizer()
           tokenizer.load("tokenizer.json")

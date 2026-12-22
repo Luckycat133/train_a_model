@@ -11,7 +11,7 @@
 - Sort discovered `**/*.jsonl` directory inputs in `src/dataset.py` for deterministic ordering, harden `compute_resume_fingerprint` in `src/training/runtime.py` with `blake2b` sample hashing and non-list/mapping dataset fallbacks, and verify `--model_save_dir` output directory creation in `.github/workflows/ci.yml`.
 - Harden `src/trainer.py` `evaluate_model` batch accounting (track `evaluated_batches` and `skipped_batches`, return `inf` when all batches are skipped), add `expected_fingerprint` and `restore_rng` guards to `CheckpointManager.load` in `src/training/checkpoint_manager.py`, and read `model_config` architecture metadata when loading checkpoints in `scripts/quantize_model.py`.
 - Convert `scripts/prepare_data.py` Unicode regex to a raw string literal, update `tokenizer.py` archive-status docstring, add `__all__` in `processor.py`, and clear Ruff lint checks across owned scripts/tests.
-- Add `ruff.toml` (`ruff==0.9.10` in CI baseline) with `refactor/*` push trigger and concurrency cancellation; fix `test/test_tokenizer.py` undefined/shadowed names, remove unused variables across legacy test scripts, and sync relative documentation links.
+- Add `ruff.toml` (`ruff==0.9.10` in CI baseline) with `refactor/*` push trigger and concurrency cancellation; fix `tests/tokenizer.py` undefined/shadowed names, remove unused variables across legacy test scripts, and sync relative documentation links.
 
 ## [0.9.7] - 2026-12-02
 
