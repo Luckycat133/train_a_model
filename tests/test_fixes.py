@@ -9,11 +9,11 @@ def test_model_import():
     print("Testing model import...", end=" ")
     try:
         print("✓ Success")
-        return True
+        assert True
     except Exception as e:
         print(f"✗ Failed: {e}")
         traceback.print_exc()
-        return False
+        assert False, str(e)
 
 def test_model_forward_backward_compat():
     """Test that SimpleTransformer.forward has backward compatibility."""
@@ -56,12 +56,12 @@ def test_model_forward_backward_compat():
         assert isinstance(outputs, torch.Tensor), "Expected tensor output"
         assert isinstance(aux_loss, torch.Tensor), "Expected aux_loss to be tensor"
         print("✓ return_aux_loss=True works")
-        
-        return True
+
+        assert True
     except Exception as e:
         print(f"✗ Failed: {e}")
         traceback.print_exc()
-        return False
+        assert False, str(e)
 
 def test_moe_layer():
     """Test that MoELayer works correctly."""
@@ -92,24 +92,24 @@ def test_moe_layer():
             f"Expected output shape { (batch_size, seq_len, d_model) }, got { output.shape }"
         assert aux_loss.shape == () or len(aux_loss.shape) == 0, \
             f"Expected scalar loss, got shape { aux_loss.shape }"
-        
+
         print("✓ Success")
-        return True
+        assert True
     except Exception as e:
         print(f"✗ Failed: {e}")
         traceback.print_exc()
-        return False
+        assert False, str(e)
 
 def test_trainer_import():
     """Test that trainer module can be imported without errors."""
     print("\nTesting trainer import...", end=" ")
     try:
         print("✓ Success")
-        return True
+        assert True
     except Exception as e:
         print(f"✗ Failed: {e}")
         traceback.print_exc()
-        return False
+        assert False, str(e)
 
 def main():
     """Run all tests and print summary."""

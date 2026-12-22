@@ -8,7 +8,7 @@ from pathlib import Path
 # 确保我们可以导入 generate 模块
 sys.path.insert(0, str(Path(__file__).parent))
 
-from generate import load_tokenizer, generate_text
+from generate import GenerationConfig, load_tokenizer, generate_text
 import torch
 
 def test_tokenizer():
@@ -19,11 +19,9 @@ def test_tokenizer():
     
     tokenizer_path = "tokenizer.json"
     tokenizer = load_tokenizer(tokenizer_path)
-    
-    if tokenizer is None:
-        print("❌ Tokenizer 加载失败")
-        return False
-    
+
+    assert tokenizer is not None, "Tokenizer 加载失败"
+
     print(f"✅ Tokenizer 加载成功，词汇表大小: {len(tokenizer.token_to_id)}")
     
     # 测试编码和解码
@@ -57,11 +55,11 @@ def test_tokenizer():
             print(f"✅ 缓存正常工作，速度提升: {first_time/cached_time:.2f}x")
         else:
             print("⚠️ 缓存可能未生效")
-        
-        return True
+
+        assert True
     except Exception as e:
         print(f"❌ 编码解码测试失败: {e}")
-        return False
+        assert False, str(e)
 
 
 def test_trie_structure():
@@ -72,26 +70,19 @@ def test_trie_structure():
     
     tokenizer_path = "tokenizer.json"
     tokenizer = load_tokenizer(tokenizer_path)
-    
-    if tokenizer is None:
-        print("❌ Tokenizer 加载失败")
-        return False
-    
+
+    assert tokenizer is not None, "Tokenizer 加载失败"
+
     # 检查是否有 trie 属性
-    if hasattr(tokenizer, 'trie'):
-        print("✅ 前缀树结构已创建")
-        
-        # 测试一些简单的查找
-        test_texts = ["0", "1", "春"]  # 从 tokenizer.json 中的已知词汇
-        for text in test_texts:
-            match, length = tokenizer.trie.find_longest_match(text, 0)
-            if match:
-                print(f"✅ 前缀树成功找到匹配: '{match}' (长度: {length})")
-        
-        return True
-    else:
-        print("❌ 前缀树结构未找到")
-        return False
+    assert hasattr(tokenizer, 'trie'), "前缀树结构未找到"
+    print("✅ 前缀树结构已创建")
+
+    # 测试一些简单的查找
+    test_texts = ["0", "1", "春"]  # 从 tokenizer.json 中的已知词汇
+    for text in test_texts:
+        match, length = tokenizer.trie.find_longest_match(text, 0)
+        if match:
+            print(f"✅ 前缀树成功找到匹配: '{match}' (长度: {length})")
 
 
 def test_manual_model_behavior():
@@ -103,11 +94,9 @@ def test_manual_model_behavior():
     # 创建一个 tokenizer
     tokenizer_path = "tokenizer.json"
     tokenizer = load_tokenizer(tokenizer_path)
-    
-    if tokenizer is None:
-        print("❌ Tokenizer 加载失败")
-        return False
-    
+
+    assert tokenizer is not None, "Tokenizer 加载失败"
+
     # 创建一个简单的模拟模型，返回预期的格式
     class MockModel(torch.nn.Module):
         def __init__(self, vocab_size):
@@ -128,22 +117,21 @@ def test_manual_model_behavior():
     # 测试 generate_text 函数
     try:
         # 用小的 max_length 快速测试
+        gen_config = GenerationConfig(max_length=3, top_k=50, temperature=0.7)
         result = generate_text(
             model,
             tokenizer,
             "测试提示",
-            max_length=3,
-            top_k=50,
-            temperature=0.7
+            config=gen_config,
         )
         print("✅ generate_text 函数成功运行")
         print(f"生成结果: {result}")
-        return True
+        assert True
     except Exception as e:
         print(f"❌ generate_text 函数失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, str(e)
 
 
 def test_top_k_bounds_check():
@@ -152,24 +140,20 @@ def test_top_k_bounds_check():
     print("测试 top_k 边界检查")
     print("=" * 60)
     
-    # 直接检查 generate_text 函数的实现
+    # 直接检查 top-k 采样实现中的词汇表边界检查
     import inspect
-    source = inspect.getsource(generate_text)
-    
-    if "min(top_k, vocab_size)" in source:
-        print("✅ 找到 top_k = min(top_k, vocab_size) 边界检查")
-    else:
-        print("❌ 未找到 top_k 边界检查")
-        return False
-    
+    from generate import apply_sampling
+    source = inspect.getsource(apply_sampling)
+
+    assert "min(top_k, vocab_size)" in source, "未找到 top_k 边界检查"
+    print("✅ 找到 effective_top_k = min(top_k, vocab_size) 边界检查")
+
     # 测试边界情况
     tokenizer_path = "tokenizer.json"
     tokenizer = load_tokenizer(tokenizer_path)
-    
-    if tokenizer is None:
-        print("❌ Tokenizer 加载失败")
-        return False
-    
+
+    assert tokenizer is not None, "Tokenizer 加载失败"
+
     vocab_size = len(tokenizer.token_to_id)
     
     # 创建一个简单的模拟模型，返回预期的格式
@@ -193,16 +177,15 @@ def test_top_k_bounds_check():
             model,
             tokenizer,
             "测试",
-            max_length=2,
-            top_k=large_top_k
+            config=GenerationConfig(max_length=2, top_k=large_top_k),
         )
         print(f"✅ 使用超出词汇表大小的 top_k 值({large_top_k}) 成功运行")
-        return True
+        assert True
     except Exception as e:
         print(f"❌ 使用大 top_k 值失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, str(e)
 
 
 def main():
