@@ -207,12 +207,12 @@ class CheckpointManager:
             try:
                 optimizer.load_state_dict(ckpt["optimizer_state_dict"])
             except Exception as exc:
-                logger.warning(f"Could not restore optimizer state: {exc}")
+                raise RuntimeError(f"Failed to restore optimizer state from checkpoint: {exc}") from exc
         if scheduler and ckpt.get("scheduler_state_dict") is not None:
             try:
                 scheduler.load_state_dict(ckpt["scheduler_state_dict"])
             except Exception as exc:
-                logger.warning(f"Could not restore scheduler state: {exc}")
+                raise RuntimeError(f"Failed to restore scheduler state from checkpoint: {exc}") from exc
         if restore_rng and torch is not None:
             cpu_rng_state = ckpt.get("cpu_rng_state")
             if cpu_rng_state is not None:
@@ -371,7 +371,14 @@ class CheckpointManager:
             or not {"model.safetensors", "pytorch_model.bin"}.intersection(artifacts)
         ):
             raise ValueError("Checkpoint is missing required training state")
-        if {item.name for item in path.iterdir() if item.name != marker.name} != set(artifacts):
+        # Ignore transient/external dotfiles and temp artifacts (.DS_Store, *.tmp, .*)
+        # while still rejecting unexpected non-hidden checkpoint artifacts.
+        observed = {
+            item.name
+            for item in path.iterdir()
+            if item.name != marker.name and not item.name.startswith(".") and not item.name.endswith(".tmp")
+        }
+        if observed != set(artifacts):
             raise ValueError("Checkpoint artifact inventory does not match its manifest")
         for name, digest in artifacts.items():
             artifact = path / name

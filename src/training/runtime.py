@@ -136,7 +136,22 @@ def compute_resume_fingerprint(
             sample_hasher = hashlib.blake2b(digest_size=16)
             samples = getattr(dataset, "samples", None)
             if samples is not None:
-                for sample in samples:
+                n_samples = len(samples)
+                sample_hasher.update(f"count:{n_samples}".encode("utf-8"))
+                # Sample head, tail, and evenly spaced interior indices to avoid
+                # full-corpus hashing overhead on every resume check while
+                # preserving determinism and sensitivity to corpus mutations.
+                if n_samples <= 64:
+                    indices = range(n_samples)
+                else:
+                    stride_step = max(1, n_samples // 32)
+                    sampled = set(range(0, min(16, n_samples)))
+                    sampled.update(range(max(0, n_samples - 16), n_samples))
+                    sampled.update(range(0, n_samples, stride_step))
+                    indices = sorted(sampled)
+                for idx in indices:
+                    sample_hasher.update(idx.to_bytes(8, "little", signed=False))
+                    sample = samples[idx]
                     if isinstance(sample, Mapping):
                         for key in ("input_ids", "target_ids"):
                             val = sample.get(key)

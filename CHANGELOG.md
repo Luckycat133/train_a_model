@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- Snapshot synced to `refactor/audit-20261220` (`9e8179b` and rework updates in `src/config.py`, `cleanup.py`, `api/server.py`, `.github/workflows/codeql.yml`, `README.md`, `EXPERIMENT_REPORT.md`).
+- Snapshot synced to `refactor/audit-20261220` (`d015ecf` — fix cleanup traversal, restore config parity, and sync docs; supersedes the earlier `9e8179b` note).
 - Harden `api/server.py` to reject booleans in `validate_generation_params`, deduplicate terminal SSE `done` frames in `generate_stream_endpoint`, and wrap streaming inference in `iter_sse_events` with sanitized SSE error frames.
 - Remove import-time `download.log` file handler in `scripts/download_data.py`, harden `_resolve_output_path` and atomic temp-file writes, return a boolean status from `_save_checkpoint`, and reject trailing-slash URLs in `download_multiple`.
 - Sort discovered `**/*.jsonl` directory inputs in `src/dataset.py` for deterministic ordering, harden `compute_resume_fingerprint` in `src/training/runtime.py` with `blake2b` sample hashing and non-list/mapping dataset fallbacks, and verify `--model_save_dir` output directory creation in `.github/workflows/ci.yml`.

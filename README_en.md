@@ -1,6 +1,8 @@
 # My LLM Project
 
-[English](./README_en.md) | [Chinese](./README.md)
+> **Archived / Legacy Overview**: This bilingual summary is kept for link compatibility. The canonical closeout guide, verified commands, and archive boundaries live in [README.md](./README.md) and [EXPERIMENT_REPORT.md](./EXPERIMENT_REPORT.md).
+
+[English Overview](./README_en.md) | [Canonical README](./README.md)
 
 ---
 

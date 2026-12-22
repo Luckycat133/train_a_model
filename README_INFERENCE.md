@@ -1,5 +1,7 @@
 # 灵猫模型推理 (Lingmao Moyun Inference)
 
+> **Legacy Reference**: Canonical archive boundaries, smoke commands, and current audit status live in [README.md](./README.md) and [EXPERIMENT_REPORT.md](./EXPERIMENT_REPORT.md). Note that default inference/API docs reference historical `model_weights/best_model_v0.4.pt` checkpoints; new `.pt`/`.pth`/`.ckpt` weights are not tracked in Git.
+
 本模块提供了灵猫语言模型的推理功能，包括命令行工具和 FastAPI 服务器。
 
 ## 功能特性
