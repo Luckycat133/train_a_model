@@ -33,7 +33,7 @@ pip install -r api/requirements.txt
 ### 基本用法
 
 ```bash
-python generate.py --prompt "床前明月光"
+python scripts/generate.py --prompt "床前明月光"
 ```
 
 ### 参数说明
@@ -57,19 +57,19 @@ python generate.py --prompt "床前明月光"
 #### 普通生成
 
 ```bash
-python generate.py --prompt "床前明月光" --max_length 50 --temperature 0.7
+python scripts/generate.py --prompt "床前明月光" --max_length 50 --temperature 0.7
 ```
 
 #### 流式输出
 
 ```bash
-python generate.py --prompt "床前明月光" --stream
+python scripts/generate.py --prompt "床前明月光" --stream
 ```
 
 #### 使用更高的随机性
 
 ```bash
-python generate.py --prompt "床前明月光" --temperature 1.0 --top_p 0.95
+python scripts/generate.py --prompt "床前明月光" --temperature 1.0 --top_p 0.95
 ```
 
 ## API 服务器使用
@@ -272,7 +272,8 @@ for text in generate_stream(model, tokenizer, "床前明月光", config, device=
 
 ```
 .
-├── generate.py              # 推理主程序
+├── scripts/
+│   └── generate.py          # 推理主程序
 ├── api/
 │   ├── server.py            # FastAPI 服务器
 │   └── requirements.txt     # API 依赖
