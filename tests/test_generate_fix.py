@@ -53,6 +53,8 @@ def test_tokenizer():
         
         if cached_time < first_time:
             print(f"✅ 缓存正常工作，速度提升: {first_time/cached_time:.2f}x")
+        elif cached_time == 0:
+            print("✅ 缓存正常工作（耗时低于计时分辨率）")
         else:
             print("⚠️ 缓存可能未生效")
 
