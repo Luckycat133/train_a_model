@@ -4,7 +4,7 @@ Status: **Experimental — Preparing for Archive**
 
 ## Current engineering evidence — 2026-12-23
 
-Branch head: `b7bea72` (`docs(audit): update script paths and test directory references`) on `refactor/audit-20261220` (superseding the earlier `85d0dd1`, `0c7e197`, `213b060`, `55da8a6`, `9e8179b`, `d015ecf`, and `74f0c7a` audit notes; `src/training/checkpoint_manager.py` raises on optimizer/scheduler restore failure and ignores transient dotfiles/`*.tmp` during manifest checks, while `compute_resume_fingerprint` uses bounded head/tail/strided `blake2b` sampling). The 2026-11-15 audit preserved below is a historical snapshot. Its statements about missing MLA and unverified CPU training describe that earlier commit, not the current branch. The project remains experimental; bounded engineering tests do not establish production model quality, corpus rights, GPU performance, or archive completion.
+Branch head: `f4d2be9` (`fix(audit): resolve validator lint errors, sync docs, and harden config`) on `refactor/audit-20261220` (superseding the earlier `b7bea72`, `85d0dd1`, `0c7e197`, `213b060`, `55da8a6`, `9e8179b`, `d015ecf`, and `74f0c7a` audit notes; `src/training/checkpoint_manager.py` raises on optimizer/scheduler restore failure and ignores transient dotfiles/`*.tmp` during manifest checks, while `compute_resume_fingerprint` uses bounded head/tail/strided `blake2b` sampling). The 2026-11-15 audit preserved below is a historical snapshot. Its statements about missing MLA and unverified CPU training describe that earlier commit, not the current branch. The project remains experimental; bounded engineering tests do not establish production model quality, corpus rights, GPU performance, or archive completion.
 
 ### Contract boundaries
 
@@ -25,8 +25,8 @@ The benchmark packaging/upload steps were skipped on the refactor branch; this r
 The isolated 0.9.5 candidate passed **430 tests, with 1 skipped**, exit 0 (5.97 seconds), using:
 
 ```bash
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests test
-python -m compileall -q src tests test
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests
+python -m compileall -q src tests
 ```
 
 Environment: macOS arm64, Python 3.12.15, PyTorch 2.15.0, NumPy 2.5.5, pandas 3.1.1, chardet 7.7.0, matplotlib 3.11.2, Accelerate 1.16.0, huggingface-hub 2.5.0, safetensors 0.8.0 and pytest 9.2.0. Extra test dependencies were installed in isolated temporary directories, not the global environment. Compilation exited 0. The single skipped gate is `tests/arch_upgrades.py::TestFlashAttention::test_flash_attention_performance`, guarded by CUDA availability; CUDA was unavailable. Candidate results do not imply a new remote CI run or publication.

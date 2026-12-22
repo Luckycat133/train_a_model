@@ -9,7 +9,6 @@ from runpy import run_path as _run_path
 _defaults_path = _Path(__file__).resolve().with_name("config") / "_defaults.py"
 try:
     _defaults_mod = _import_module("src.config._defaults")
-    _defaults_mod = _import_module("src.config._defaults")
     _defaults = {name: getattr(_defaults_mod, name) for name in _defaults_mod.__all__}
 except Exception:
     _defaults = _run_path(str(_defaults_path))

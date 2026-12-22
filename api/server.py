@@ -12,6 +12,7 @@ import torch
 import uvicorn
 import json
 import threading
+import asyncio
 from typing import Iterator
 
 logger = logging.getLogger(__name__)
@@ -66,6 +67,26 @@ def validate_generation_params(
         raise ValueError("repetition_penalty must be greater than 0.0 and at most 10.0")
 
 
+def _get_runtime_state():
+    """Return a consistent snapshot of loaded model, tokenizer, and device."""
+    with _state_lock:
+        return model, tokenizer, device
+
+
+def _parse_port(raw_port: Optional[str], default: int = 8000) -> int:
+    """Validate PORT env var within 1..65535; raise ValueError on invalid values."""
+    if raw_port is None or not str(raw_port).strip():
+        return default
+    text = str(raw_port).strip()
+    try:
+        port = int(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid PORT value {raw_port!r}: must be an integer between 1 and 65535") from exc
+    if isinstance(raw_port, bool) or not (1 <= port <= 65535):
+        raise ValueError(f"Invalid PORT value {raw_port!r}: must be between 1 and 65535")
+    return port
+
+
 def iter_sse_events(text_stream: Iterator[str]) -> Iterator[str]:
     """Wrap an inference text stream into sanitized SSE frames."""
     try:
@@ -73,7 +94,10 @@ def iter_sse_events(text_stream: Iterator[str]) -> Iterator[str]:
             yield f"data: {json.dumps({'text': text}, ensure_ascii=False)}\n\n"
     except Exception:
         logger.exception("Inference failed in /generate/stream")
-        yield f"data: {json.dumps({'error': 'Internal inference error', 'done': True}, ensure_ascii=False)}\n\n"
+        yield (
+            "event: error\n"
+            f"data: {json.dumps({'error': 'Internal inference error', 'done': True}, ensure_ascii=False)}\n\n"
+        )
 
 from scripts.generate import (
     load_model,
@@ -205,10 +229,7 @@ async def generate(request: GenerateRequest):
 
     支持单条和批量生成，不使用流式输出时使用此接口。
     """
-    with _state_lock:
-        current_model = model
-        current_tokenizer = tokenizer
-        current_device = device
+    current_model, current_tokenizer, current_device = _get_runtime_state()
     if current_model is None or current_tokenizer is None:
         raise HTTPException(status_code=500, detail="模型未加载")
 
@@ -239,7 +260,14 @@ async def generate(request: GenerateRequest):
             eos_token_id=current_tokenizer.eos_token_id
         )
 
-        result = generate_text(current_model, current_tokenizer, request.prompt, config, current_device)
+        result = await asyncio.to_thread(
+            generate_text,
+            current_model,
+            current_tokenizer,
+            request.prompt,
+            config,
+            current_device,
+        )
 
         if isinstance(result, str):
             return GenerateResponse(prompt=request.prompt, text=result)
@@ -262,13 +290,10 @@ async def generate_stream_endpoint(request: GenerateRequest):
     
     使用 Server-Sent Events (SSE) 格式返回逐步生成的文本。
     """
-    with _state_lock:
-        current_model = model
-        current_tokenizer = tokenizer
-        current_device = device
+    current_model, current_tokenizer, current_device = _get_runtime_state()
     if current_model is None or current_tokenizer is None:
         raise HTTPException(status_code=500, detail="模型未加载")
-    
+
     if isinstance(request.prompt, list):
         raise HTTPException(status_code=400, detail="流式生成不支持批量输入")
 
@@ -284,7 +309,7 @@ async def generate_stream_endpoint(request: GenerateRequest):
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    
+
     try:
         config = GenerationConfig(
             max_length=request.max_length,
@@ -298,13 +323,42 @@ async def generate_stream_endpoint(request: GenerateRequest):
 
         async def stream_generator():
             yield f"data: {json.dumps({'prompt': request.prompt}, ensure_ascii=False)}\n\n"
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue = asyncio.Queue()
+            sentinel = object()
+
+            def _worker() -> None:
+                try:
+                    for frame in iter_sse_events(
+                        generate_stream(current_model, current_tokenizer, request.prompt, config, current_device)
+                    ):
+                        loop.call_soon_threadsafe(queue.put_nowait, frame)
+                except Exception:
+                    logger.exception("Stream worker failed in /generate/stream")
+                    err_frame = (
+                        "event: error\n"
+                        f"data: {json.dumps({'error': 'Internal inference error', 'done': True}, ensure_ascii=False)}\n\n"
+                    )
+                    loop.call_soon_threadsafe(queue.put_nowait, err_frame)
+                finally:
+                    loop.call_soon_threadsafe(queue.put_nowait, sentinel)
+
+            worker = threading.Thread(target=_worker, name="sse-generate-stream", daemon=True)
+            worker.start()
+
             saw_done = False
-            for frame in iter_sse_events(generate_stream(current_model, current_tokenizer, request.prompt, config, current_device)):
-                if '"done": true' in frame.lower() or '"done":true' in frame.lower():
-                    saw_done = True
-                yield frame
-            if not saw_done:
-                yield f"data: {json.dumps({'done': True}, ensure_ascii=False)}\n\n"
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is sentinel:
+                        break
+                    if '"done": true' in item.lower() or '"done":true' in item.lower():
+                        saw_done = True
+                    yield item
+                if not saw_done:
+                    yield f"event: done\ndata: {json.dumps({'done': True}, ensure_ascii=False)}\n\n"
+            finally:
+                worker.join(timeout=0.1)
         
         return StreamingResponse(
             stream_generator(),
@@ -344,6 +398,6 @@ if __name__ == "__main__":
     uvicorn.run(
         "server:app",
         host=os.getenv("HOST", "127.0.0.1"),
-        port=int(os.getenv("PORT", 8000)),
+        port=_parse_port(os.getenv("PORT")),
         log_level="info"
     )
