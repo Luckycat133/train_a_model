@@ -2,9 +2,15 @@
 
 Status: **Experimental — Preparing for Archive**  
 
-## Current engineering evidence — 2026-12-21
+## Current engineering evidence — 2026-12-23
 
-Branch head: `85d0dd1` (`chore(audit): consolidate audit docs and test suites`) on `refactor/audit-20261220` (superseding the earlier `0c7e197`, `213b060`, `55da8a6`, `9e8179b`, `d015ecf`, and `74f0c7a` audit notes; `src/training/checkpoint_manager.py` raises on optimizer/scheduler restore failure and ignores transient dotfiles/`*.tmp` during manifest checks, while `compute_resume_fingerprint` uses bounded head/tail/strided `blake2b` sampling). The 2026-11-15 audit preserved below is a historical snapshot. Its statements about missing MLA and unverified CPU training describe that earlier commit, not the current branch. The project remains experimental; bounded engineering tests do not establish production model quality, corpus rights, GPU performance, or archive completion.
+Branch head: `b7bea72` (`docs(audit): update script paths and test directory references`) on `refactor/audit-20261220` (superseding the earlier `85d0dd1`, `0c7e197`, `213b060`, `55da8a6`, `9e8179b`, `d015ecf`, and `74f0c7a` audit notes; `src/training/checkpoint_manager.py` raises on optimizer/scheduler restore failure and ignores transient dotfiles/`*.tmp` during manifest checks, while `compute_resume_fingerprint` uses bounded head/tail/strided `blake2b` sampling). The 2026-11-15 audit preserved below is a historical snapshot. Its statements about missing MLA and unverified CPU training describe that earlier commit, not the current branch. The project remains experimental; bounded engineering tests do not establish production model quality, corpus rights, GPU performance, or archive completion.
+
+### Contract boundaries
+
+- `src/training/sft_trainer.py:175` (`SFTTrainer.__init__`): raises `NotImplementedError("Experimental SFT supports only single-process CPU")` when `accelerator is not None` or `device` is not `None`/CPU; also enforces single-batch accumulation, response-only masking, and eager modern attention without sliding window or checkpointing.
+- `src/evaluation/base_evaluator.py:286` (`BaseEvaluator._evaluate`): abstract hook raising `NotImplementedError("Subclasses must implement _evaluate method")`; concrete evaluation flows must subclass and implement `_evaluate`.
+- `src/data/base_dataset.py:123` (`BaseDataset._process_single_item`): abstract item-transform hook raising `NotImplementedError("Subclasses must implement _process_single_item")`; concrete dataset subclasses must implement per-item sample construction.
 
 The GitHub Actions run [46243864424](https://github.com/Luckycat133/train_a_model/actions/runs/46243864424) was rechecked against commit `4003de4914eb10178fe057710cabd57991ce828b`: all three jobs succeeded. The [workflow](.github/workflows/ci.yml) and [README](README.md#验证范围与入口) define the scope:
 

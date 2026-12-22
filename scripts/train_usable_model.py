@@ -288,7 +288,10 @@ def train_model(
 
 def load_model(model_path, tokenizer_path=None):
     """Load trained model."""
-    checkpoint = torch.load(model_path, map_location="cpu")
+    try:
+        checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
+    except Exception:
+        checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
     config = checkpoint["model_config"]
     
     model = SimpleTransformer(

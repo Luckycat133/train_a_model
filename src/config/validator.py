@@ -5,11 +5,10 @@ supporting multiple training modes: pretraining, SFT, and RL.
 """
 
 import os
-import sys
 import yaml
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import logging
+import sys
 
 try:
     from pydantic import ValidationError
@@ -60,93 +59,81 @@ try:
         DatasetConfig,
     )
 except ImportError:
-    try:
-        sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-        from src.config.schema import (
-            ExperimentConfig,
-            PretrainConfig,
-            SFTConfig,
-            RLExperimentConfig,
-            ModelConfig,
-            TrainingConfig,
-            DatasetConfig,
-        )
-    except ImportError:
-        ModelConfig = _make_fallback_schema_class(
-            "ModelConfig",
-            {
-                "d_model": 768,
-                "nhead": 12,
-                "num_layers": 12,
-                "dim_feedforward": 3072,
-                "dropout": 0.1,
-                "max_len": 1024,
-                "vocab_size": 30000,
-                "num_kv_heads": None,
-                "head_dim": 64,
-                "use_weight_tying": True,
-                "use_sliding_window": False,
-                "swa_window_size": 512,
-                "use_mla": False,
-                "mla_latent_dim": 128,
-                "mla_num_latent_heads": 4,
-                "use_moe": False,
-                "num_experts": 8,
-                "top_k": 2,
-                "mode": "modern",
-            },
-        )
-        TrainingConfig = _make_fallback_schema_class(
-            "TrainingConfig",
-            {
-                "context_length": 512,
-                "batch_size": 8,
-                "learning_rate": 5e-5,
-                "epochs": 10,
-                "accumulation_steps": 4,
-                "max_grad_norm": 1.0,
-                "weight_decay": 0.01,
-                "checkpoint_every": 1,
-                "warmup_steps": 1000,
-                "total_training_steps": 10000,
-                "min_lr_ratio": 0.1,
-                "label_smoothing": 0.1,
-                "use_amp": True,
-                "use_compile": False,
-                "use_gradient_checkpointing": False,
-                "gradient_checkpointing_ratio": 1.0,
-                "log_stats_interval": 100,
-            },
-        )
-        DatasetConfig = _make_fallback_schema_class(
-            "DatasetConfig",
-            {
-                "stride": 256,
-                "max_chunks": None,
-                "memmap_threshold": 10000000,
-                "batch_load_size": 100,
-                "sample_array_init_size": 1000,
-                "train_file": None,
-                "test_file": None,
-                "val_file": None,
-                "data_format": "text",
-            },
-        )
-        ExperimentConfig = _make_fallback_schema_class(
-            "ExperimentConfig",
-            {
-                "version": "0.8.5",
-                "experiment_name": None,
-                "seed": 42,
-                "tags": [],
-                "model": ModelConfig(),
-                "training": TrainingConfig(),
-                "dataset": DatasetConfig(),
-            },
-        )
-        PretrainConfig = ExperimentConfig
-        SFTConfig = ExperimentConfig
-        RLExperimentConfig = ExperimentConfig
+    ModelConfig = _make_fallback_schema_class(
+        "ModelConfig",
+        {
+            "d_model": 768,
+            "nhead": 12,
+            "num_layers": 12,
+            "dim_feedforward": 3072,
+            "dropout": 0.1,
+            "max_len": 1024,
+            "vocab_size": 30000,
+            "num_kv_heads": None,
+            "head_dim": 64,
+            "use_weight_tying": True,
+            "use_sliding_window": False,
+            "swa_window_size": 512,
+            "use_mla": False,
+            "mla_latent_dim": 128,
+            "mla_num_latent_heads": 4,
+            "use_moe": False,
+            "num_experts": 8,
+            "top_k": 2,
+            "mode": "modern",
+        },
+    )
+    TrainingConfig = _make_fallback_schema_class(
+        "TrainingConfig",
+        {
+            "context_length": 512,
+            "batch_size": 8,
+            "learning_rate": 5e-5,
+            "epochs": 10,
+            "accumulation_steps": 4,
+            "max_grad_norm": 1.0,
+            "weight_decay": 0.01,
+            "checkpoint_every": 1,
+            "warmup_steps": 1000,
+            "total_training_steps": 10000,
+            "min_lr_ratio": 0.1,
+            "label_smoothing": 0.1,
+            "use_amp": True,
+            "use_compile": False,
+            "use_gradient_checkpointing": False,
+            "gradient_checkpointing_ratio": 1.0,
+            "log_stats_interval": 100,
+        },
+    )
+    DatasetConfig = _make_fallback_schema_class(
+        "DatasetConfig",
+        {
+            "stride": 256,
+            "max_chunks": None,
+            "memmap_threshold": 10000000,
+            "batch_load_size": 100,
+            "sample_array_init_size": 1000,
+            "train_file": None,
+            "test_file": None,
+            "val_file": None,
+            "data_format": "text",
+        },
+    )
+    ExperimentConfig = _make_fallback_schema_class(
+        "ExperimentConfig",
+        {
+            "version": "0.8.5",
+            "experiment_name": None,
+            "seed": 42,
+            "tags": [],
+            "model": ModelConfig(),
+            "training": TrainingConfig(),
+            "dataset": DatasetConfig(),
+        },
+    )
+    PretrainConfig = ExperimentConfig
+    SFTConfig = ExperimentConfig
+    RLExperimentConfig = ExperimentConfig
 
 logger = logging.getLogger("LingmaoMoyun.Validator")
 
