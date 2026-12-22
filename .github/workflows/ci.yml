@@ -31,7 +31,7 @@ jobs:
       - name: Install lightweight CI dependencies
         run: python -m pip install -r requirements-ci.txt 'ruff==0.9.10'
       - name: Compile sources
-        run: python -m compileall -q src tests test scripts
+        run: python -m compileall -q src tests scripts
       - name: Lint with ruff
         run: python -m ruff check .
       - name: Test CLI and JSONL merge contracts
@@ -113,7 +113,7 @@ jobs:
         run: |
           python -m src.run --quick --no_cuda --model_save_dir "${RUNNER_TEMP}/train-smoke"
           test -d "${RUNNER_TEMP}/train-smoke"
-          python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests test
+          python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests
 
       - name: Package the verified benchmark
         id: benchmark

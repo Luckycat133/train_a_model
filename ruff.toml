@@ -5,4 +5,4 @@ line-length = 120
 select = ["E9", "F", "W605", "B018", "B023", "E722"]
 
 [lint.per-file-ignores]
-"test/__init__.py" = ["F401"]
+"tests/__init__.py" = ["F401"]

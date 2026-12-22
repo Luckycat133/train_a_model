@@ -11,6 +11,7 @@ import logging
 import torch
 import uvicorn
 import json
+import threading
 from typing import Iterator
 
 logger = logging.getLogger(__name__)
@@ -92,6 +93,7 @@ app = FastAPI(
 model = None
 tokenizer = None
 device = None
+_state_lock = threading.Lock()
 
 
 class GenerateRequest(BaseModel):
@@ -125,8 +127,8 @@ async def startup_event():
     
     setup_logger()
     
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    
+    target_device = "cuda" if torch.cuda.is_available() else "cpu"
+
     repo_root = Path(__file__).resolve().parent.parent
     tokenizer_env = os.getenv("TOKENIZER_PATH")
     if tokenizer_env:
@@ -154,25 +156,32 @@ async def startup_event():
     else:
         default_model = repo_root / "model_weights/lingmao_moyun_best.pt"
         model_path = str(default_model if default_model.exists() else Path("model_weights/lingmao_moyun_best.pt"))
-    
-    tokenizer = load_tokenizer(tokenizer_path)
-    if tokenizer is None:
+
+    loaded_tokenizer = load_tokenizer(tokenizer_path)
+    if loaded_tokenizer is None:
         raise RuntimeError("无法加载分词器")
-    
-    model = load_model(model_path, device=device)
-    if model is None:
+
+    loaded_model = load_model(model_path, device=target_device)
+    if loaded_model is None:
         raise RuntimeError("无法加载模型")
-    
-    print(f"模型已加载到设备: {device}")
+
+    with _state_lock:
+        tokenizer = loaded_tokenizer
+        model = loaded_model
+        device = target_device
+
+    print(f"模型已加载到设备: {target_device}")
 
 
 @app.get("/")
 async def root():
     """根路径"""
+    with _state_lock:
+        current_device = device
     return {
         "message": "Lingmao Moyun Inference API",
         "version": "1.0.0",
-        "device": device,
+        "device": current_device,
         "status": "running"
     }
 
@@ -180,20 +189,27 @@ async def root():
 @app.get("/health")
 async def health_check():
     """健康检查"""
+    with _state_lock:
+        model_loaded = model is not None
+        tokenizer_loaded = tokenizer is not None
     return {
         "status": "healthy",
-        "model_loaded": model is not None,
-        "tokenizer_loaded": tokenizer is not None
+        "model_loaded": model_loaded,
+        "tokenizer_loaded": tokenizer_loaded
     }
 
 
 @app.post("/generate", response_model=Union[GenerateResponse, BatchGenerateResponse])
 async def generate(request: GenerateRequest):
     """生成文本接口
-    
+
     支持单条和批量生成，不使用流式输出时使用此接口。
     """
-    if model is None or tokenizer is None:
+    with _state_lock:
+        current_model = model
+        current_tokenizer = tokenizer
+        current_device = device
+    if current_model is None or current_tokenizer is None:
         raise HTTPException(status_code=500, detail="模型未加载")
 
     if request.stream:
@@ -220,10 +236,10 @@ async def generate(request: GenerateRequest):
             top_k=request.top_k,
             top_p=request.top_p,
             repetition_penalty=request.repetition_penalty,
-            eos_token_id=tokenizer.eos_token_id
+            eos_token_id=current_tokenizer.eos_token_id
         )
 
-        result = generate_text(model, tokenizer, request.prompt, config, device)
+        result = generate_text(current_model, current_tokenizer, request.prompt, config, current_device)
 
         if isinstance(result, str):
             return GenerateResponse(prompt=request.prompt, text=result)
@@ -246,7 +262,11 @@ async def generate_stream_endpoint(request: GenerateRequest):
     
     使用 Server-Sent Events (SSE) 格式返回逐步生成的文本。
     """
-    if model is None or tokenizer is None:
+    with _state_lock:
+        current_model = model
+        current_tokenizer = tokenizer
+        current_device = device
+    if current_model is None or current_tokenizer is None:
         raise HTTPException(status_code=500, detail="模型未加载")
     
     if isinstance(request.prompt, list):
@@ -273,13 +293,13 @@ async def generate_stream_endpoint(request: GenerateRequest):
             top_k=request.top_k,
             top_p=request.top_p,
             repetition_penalty=request.repetition_penalty,
-            eos_token_id=tokenizer.eos_token_id
+            eos_token_id=current_tokenizer.eos_token_id
         )
-        
+
         async def stream_generator():
             yield f"data: {json.dumps({'prompt': request.prompt}, ensure_ascii=False)}\n\n"
             saw_done = False
-            for frame in iter_sse_events(generate_stream(model, tokenizer, request.prompt, config, device)):
+            for frame in iter_sse_events(generate_stream(current_model, current_tokenizer, request.prompt, config, current_device)):
                 if '"done": true' in frame.lower() or '"done":true' in frame.lower():
                     saw_done = True
                 yield frame
@@ -306,21 +326,24 @@ async def generate_stream_endpoint(request: GenerateRequest):
 @app.get("/model/info")
 async def model_info():
     """获取模型信息"""
-    if tokenizer is None:
+    with _state_lock:
+        current_tokenizer = tokenizer
+        current_device = device
+    if current_tokenizer is None:
         raise HTTPException(status_code=500, detail="分词器未加载")
-    
+
     return {
-        "vocab_size": len(tokenizer.token_to_id) if hasattr(tokenizer, 'token_to_id') else None,
-        "unk_token": tokenizer.unk_token if hasattr(tokenizer, 'unk_token') else None,
-        "eos_token": tokenizer.eos_token if hasattr(tokenizer, 'eos_token') else None,
-        "device": device
+        "vocab_size": len(current_tokenizer.token_to_id) if hasattr(current_tokenizer, 'token_to_id') else None,
+        "unk_token": current_tokenizer.unk_token if hasattr(current_tokenizer, 'unk_token') else None,
+        "eos_token": current_tokenizer.eos_token if hasattr(current_tokenizer, 'eos_token') else None,
+        "device": current_device
     }
 
 
 if __name__ == "__main__":
     uvicorn.run(
         "server:app",
-        host="0.0.0.0",
+        host=os.getenv("HOST", "127.0.0.1"),
         port=int(os.getenv("PORT", 8000)),
         log_level="info"
     )
