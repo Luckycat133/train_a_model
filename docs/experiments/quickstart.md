@@ -40,7 +40,7 @@ pip install -r requirements.txt
 运行分词器生成词表:
 
 ```bash
-python tokenizer.py
+python scripts/tokenizer.py
 ```
 
 ## 快速实验流程
