@@ -18,3 +18,10 @@ USE_GRADIENT_CHECKPOINTING = True  # Keep legacy default True for parity with te
 COMPILE_MODE = "reduce-overhead"  # "reduce-overhead" for training, "max-autotune" for inference
 COMPILE_BACKEND = "inductor"  # "inductor" is the default PyTorch 2.0 backend
 COMPILE_DYNAMIC = True  # Enable dynamic shapes for flexibility with varying sequence lengths
+
+__all__ = list(_defaults.keys()) + [
+    "USE_GRADIENT_CHECKPOINTING",
+    "COMPILE_MODE",
+    "COMPILE_BACKEND",
+    "COMPILE_DYNAMIC",
+]

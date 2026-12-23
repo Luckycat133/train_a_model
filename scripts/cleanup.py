@@ -245,10 +245,14 @@ def safe_rmtree(path: Path) -> None:
     shutil.rmtree(validated_path)
 
 def safe_rename(src: Path, dst: Path) -> None:
-    """安全重命名/移动文件"""
+    """安全重命名/移动文件（防 TOCTOU 与目标覆盖）"""
     validated_src = validate_path(src)
     validated_dst = validate_path(dst)
-    validated_src.rename(validated_dst)
+    if validated_src.is_symlink() or not validated_src.is_file():
+        raise ValueError(f"源文件不是常规文件或为符号链接: {src}")
+    if validated_dst.exists() or validated_dst.is_symlink():
+        raise FileExistsError(f"目标文件已存在，拒绝覆盖: {dst}")
+    os.replace(validated_src, validated_dst)
 
 def cleanup_temp_files(min_size_mb=100, dry_run=False, force=False):
     """清理临时文件"""
@@ -358,16 +362,21 @@ def cleanup_large_logs(max_log_size_mb=50, log_keep_count=5, dry_run=False):
     
     # 按子目录分组处理日志
     for subdir in logs_dir.glob("**/"):
-        if not subdir.is_dir():
+        if not subdir.is_dir() or subdir.is_symlink():
             continue
-            
-        log_files = list(subdir.glob("*.log"))
+
+        log_files = [p for p in subdir.glob("*.log") if not p.is_symlink() and p.is_file()]
         # 先处理大型日志
         for log_file in log_files:
             if not is_safe_path(log_file):
                 continue
-                
-            size = log_file.stat().st_size
+            try:
+                st = log_file.lstat()
+                if not os.path.isfile(log_file) or st.st_nlink != 1:
+                    continue
+                size = st.st_size
+            except OSError:
+                continue
             if size > max_log_size_mb * 1024 * 1024:
                 logger.info(f"找到大型日志文件: {log_file} ({format_size(size)})")
                 if not dry_run:
@@ -378,18 +387,24 @@ def cleanup_large_logs(max_log_size_mb=50, log_keep_count=5, dry_run=False):
                         count += 1
                     except Exception as e:
                         logger.error(f"删除 {log_file} 时出错: {e}")
-        
+
         # 然后只保留最近的几个日志文件
-        log_files = list(subdir.glob("*.log"))
-        if len(log_files) > log_keep_count:
-            # 按修改时间排序
-            log_files.sort(key=lambda x: x.stat().st_mtime, reverse=True)
-            # 保留最新的几个
-            for log_file in log_files[log_keep_count:]:
+        remaining = [p for p in subdir.glob("*.log") if not p.is_symlink() and p.is_file()]
+        if len(remaining) > log_keep_count:
+            def _safe_mtime(p: Path) -> float:
+                try:
+                    return p.lstat().st_mtime
+                except OSError:
+                    return 0.0
+            remaining.sort(key=_safe_mtime, reverse=True)
+            for log_file in remaining[log_keep_count:]:
                 if not is_safe_path(log_file):
                     continue
-                    
-                size = log_file.stat().st_size
+                try:
+                    st = log_file.lstat()
+                    size = st.st_size
+                except OSError:
+                    continue
                 logger.info(f"删除旧日志文件: {log_file} ({format_size(size)})")
                 if not dry_run:
                     try:

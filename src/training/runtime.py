@@ -97,6 +97,7 @@ def clip_and_step_optimizer(
 def atomic_torch_save(checkpoint: Dict[str, Any], path: Path) -> None:
     """Atomically write a PyTorch checkpoint via temp file + fsync + os.replace."""
     path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         tmp_path = Path(tmp.name)
         try:
@@ -111,6 +112,14 @@ def atomic_torch_save(checkpoint: Dict[str, Any], path: Path) -> None:
         os.replace(tmp_path, path)
     finally:
         tmp_path.unlink(missing_ok=True)
+    try:
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 def compute_resume_fingerprint(

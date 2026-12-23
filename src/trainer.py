@@ -179,11 +179,18 @@ def save_checkpoint(
         model
     )
     _atomic_torch_save(checkpoint, checkpoint_path)
-    logger.info(f"Checkpoint saved → {checkpoint_path}")
+    logger.info(f"Checkpoint saved -> {checkpoint_path}")
     if is_best:
         best_path = save_dir / "best_model.pt"
-        _atomic_torch_save(checkpoint, best_path)
-        logger.info(f"Best model saved → {best_path}")
+        best_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_best = best_path.with_name(f".{best_path.name}.tmp.{os.getpid()}")
+        try:
+            import shutil
+            shutil.copyfile(checkpoint_path, tmp_best)
+            os.replace(tmp_best, best_path)
+        finally:
+            tmp_best.unlink(missing_ok=True)
+        logger.info(f"Best model saved -> {best_path}")
     return checkpoint_path
 
 

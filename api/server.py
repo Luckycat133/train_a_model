@@ -2,6 +2,7 @@ import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
@@ -16,6 +17,35 @@ import asyncio
 from typing import Iterator
 
 logger = logging.getLogger(__name__)
+
+model = None
+tokenizer = None
+device = "cpu"
+_state_lock = threading.Lock()
+
+
+class GenerateRequest(BaseModel):
+    """生成请求模型"""
+    prompt: Union[str, List[str]] = Field(..., description="输入提示文本或文本列表")
+    max_length: Optional[int] = Field(100, description="最大生成长度")
+    max_new_tokens: Optional[int] = Field(None, description="最大新生成 token 数")
+    temperature: Optional[float] = Field(0.7, description="温度参数，控制随机性")
+    top_k: Optional[int] = Field(50, description="Top-K 采样参数")
+    top_p: Optional[float] = Field(0.9, description="Top-P (nucleus) 采样参数")
+    repetition_penalty: Optional[float] = Field(1.0, description="重复惩罚参数")
+    stream: Optional[bool] = Field(False, description="是否使用流式输出")
+
+
+class GenerateResponse(BaseModel):
+    """生成响应模型"""
+    prompt: Union[str, List[str]]
+    text: str
+    success: bool = True
+
+
+class BatchGenerateResponse(BaseModel):
+    """批量生成响应模型"""
+    results: List[GenerateResponse]
 
 MAX_PROMPT_CHARS = 16384
 MAX_BATCH_PROMPTS = 32
@@ -108,49 +138,13 @@ from scripts.generate import (
     setup_logger
 )
 
-app = FastAPI(
-    title="Lingmao Moyun Inference API",
-    description="灵猫模型推理 API - 支持文本生成和流式输出",
-    version="1.0.0"
-)
-
-model = None
-tokenizer = None
-device = None
-_state_lock = threading.Lock()
-
-
-class GenerateRequest(BaseModel):
-    """生成请求模型"""
-    prompt: Union[str, List[str]] = Field(..., description="输入提示文本或文本列表")
-    max_length: Optional[int] = Field(100, description="最大生成长度")
-    max_new_tokens: Optional[int] = Field(None, description="最大新生成 token 数")
-    temperature: Optional[float] = Field(0.7, description="温度参数，控制随机性")
-    top_k: Optional[int] = Field(50, description="Top-K 采样参数")
-    top_p: Optional[float] = Field(0.9, description="Top-P (nucleus) 采样参数")
-    repetition_penalty: Optional[float] = Field(1.0, description="重复惩罚参数")
-    stream: Optional[bool] = Field(False, description="是否使用流式输出")
-
-
-class GenerateResponse(BaseModel):
-    """生成响应模型"""
-    prompt: str
-    text: str
-    success: bool = True
-
-
-class BatchGenerateResponse(BaseModel):
-    """批量生成响应模型"""
-    results: List[GenerateResponse]
-
-
-@app.on_event("startup")
-async def startup_event():
-    """启动时加载模型"""
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """应用生命周期管理：启动时加载模型"""
     global model, tokenizer, device
-    
+
     setup_logger()
-    
+
     target_device = "cuda" if torch.cuda.is_available() else "cpu"
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -195,6 +189,26 @@ async def startup_event():
         device = target_device
 
     print(f"模型已加载到设备: {target_device}")
+    try:
+        yield
+    finally:
+        with _state_lock:
+            model = None
+            tokenizer = None
+
+
+app = FastAPI(
+    title="Lingmao Moyun Inference API",
+    description="灵猫模型推理 API - 支持文本生成和流式输出",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
+async def startup_event() -> None:
+    """FastAPI startup hook compatibility wrapper for lifespan model loading."""
+    async with lifespan(app):
+        return
 
 
 @app.get("/")
@@ -346,19 +360,33 @@ async def generate_stream_endpoint(request: GenerateRequest):
             worker = threading.Thread(target=_worker, name="sse-generate-stream", daemon=True)
             worker.start()
 
+            def _has_done_frame(frame: str) -> bool:
+                for line in frame.splitlines():
+                    if line.startswith("event:") and line.split(":", 1)[1].strip() == "done":
+                        return True
+                    if line.startswith("data:"):
+                        payload = line.split(":", 1)[1].strip()
+                        try:
+                            parsed = json.loads(payload)
+                            if isinstance(parsed, dict) and parsed.get("done") is True:
+                                return True
+                        except Exception:
+                            continue
+                return False
+
             saw_done = False
             try:
                 while True:
                     item = await queue.get()
                     if item is sentinel:
                         break
-                    if '"done": true' in item.lower() or '"done":true' in item.lower():
+                    if _has_done_frame(item):
                         saw_done = True
                     yield item
                 if not saw_done:
                     yield f"event: done\ndata: {json.dumps({'done': True}, ensure_ascii=False)}\n\n"
             finally:
-                worker.join(timeout=0.1)
+                worker.join(timeout=1.0)
         
         return StreamingResponse(
             stream_generator(),
