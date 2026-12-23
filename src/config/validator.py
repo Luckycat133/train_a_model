@@ -34,6 +34,13 @@ def _make_fallback_schema_class(name: str, defaults: Dict[str, Any]):
         def __init__(self, **kwargs: Any):
             merged = dict(defaults)
             merged.update(kwargs)
+            if name == "ExperimentConfig":
+                if isinstance(merged.get("model"), dict):
+                    merged["model"] = ModelConfig(**merged["model"])
+                if isinstance(merged.get("training"), dict):
+                    merged["training"] = TrainingConfig(**merged["training"])
+                if isinstance(merged.get("dataset"), dict):
+                    merged["dataset"] = DatasetConfig(**merged["dataset"])
             for k, v in merged.items():
                 setattr(self, k, v)
 

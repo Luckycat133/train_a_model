@@ -66,7 +66,14 @@ def test_iter_sse_events_frames_and_error_handling():
 
     err_frames = list(iter_sse_events(_boom()))
     assert len(err_frames) == 2
-    payload = json.loads(err_frames[-1].removeprefix("data: ").strip())
+    assert err_frames[-1].startswith("event: error\n")
+    data_lines = [
+        line.removeprefix("data: ")
+        for line in err_frames[-1].splitlines()
+        if line.startswith("data: ")
+    ]
+    assert len(data_lines) == 1
+    payload = json.loads(data_lines[0])
     assert payload["done"] is True
     assert "secret" not in payload["error"].lower()
 
