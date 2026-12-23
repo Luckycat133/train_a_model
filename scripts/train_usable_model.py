@@ -288,15 +288,7 @@ def train_model(
 
 def load_model(model_path, tokenizer_path=None):
     """Load trained model."""
-    try:
-        checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
-    except Exception as exc:
-        logger.warning(
-            "weights_only=True checkpoint load failed for %s (%s); retrying with weights_only=False",
-            model_path,
-            exc,
-        )
-        checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
+    checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
     config = checkpoint["model_config"]
     
     model = SimpleTransformer(

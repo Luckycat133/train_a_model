@@ -96,7 +96,7 @@ try:
         BATCH_LOAD_SIZE as _BATCH_LOAD_SIZE,
     )
 except Exception:
-    _DEFAULT_VERSION = "0.9.7"
+    _DEFAULT_VERSION = "0.1.0"
     _DEFAULT_D_MODEL = 768
     _DEFAULT_NHEAD = 12
     _DEFAULT_NUM_LAYERS = 12

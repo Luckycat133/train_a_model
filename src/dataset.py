@@ -301,5 +301,5 @@ class LMDataset(Dataset):
         if self.use_memmap and self.memmap_path and os.path.exists(self.memmap_path):
             try:
                 os.unlink(self.memmap_path)
-            except Exception:
-                pass
+            except OSError:
+                logger.debug(f"Failed to remove memmap file {self.memmap_path}")

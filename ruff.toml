@@ -1,8 +1,0 @@
-target-version = "py311"
-line-length = 120
-
-[lint]
-select = ["E9", "F", "W605", "B018", "B023", "E722"]
-
-[lint.per-file-ignores]
-"tests/__init__.py" = ["F401"]
