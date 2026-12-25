@@ -221,7 +221,7 @@ def _build_synthetic_fixtures() -> Dict[str, Any]:
     }
 
     inventory_receipts: List[Dict[str, Any]] = []
-    for step in (0, 200, 1600, 3800, 6400, 9600, 13056):
+    for step in (0, 1000, 2000, 3000, 4000, 5000, 6000):
         inventory_receipts.append(
             {
                 "updates": step,
@@ -329,6 +329,7 @@ def run_demo(
     t0 = time.perf_counter()
     inv_report = checkpoint_inventory.audit_checkpoint_inventory(
         fixtures["inventory_receipts"],
+        expected_step_cadence=1000,
         expected_run_id="synth-r4-inv",
         expected_fingerprint="synth-fp-126m",
         max_size_deviation_pct=100.0,
@@ -348,22 +349,40 @@ def run_demo(
         }
     )
 
-    # 5. Optional HTML dashboard fallback
+    # 5. Interactive HTML dashboard generation (optional module with graceful fallback)
     t0 = time.perf_counter()
     dashboard_status = "not_available"
+    dashboard_html: Optional[str] = None
     try:
         dash_mod = importlib.import_module("scripts.classical_eval.dashboard")
-        if hasattr(dash_mod, "main"):
+        if hasattr(dash_mod, "build_dashboard_model") and hasattr(dash_mod, "render_dashboard_html"):
+            demo_ablation = {
+                "label": "Controlled Repetition Ablation (200 steps)",
+                "control_name": "control (rep_w=0.0)",
+                "treatment_name": "han_local (rep_w=0.1)",
+                "control_rep4": 1.183,
+                "treatment_rep4": 0.610,
+                "rep4_reduction_pct": 48.5,
+            }
+            dash_model = dash_mod.build_dashboard_model(
+                cmp_report,
+                quota_summary=quota_summary,
+                ablation_summary=demo_ablation,
+                title="Lingmao Moyun · Offline Demo Dashboard",
+            )
+            dashboard_html = dash_mod.render_dashboard_html(dash_model)
+            dashboard_status = f"rendered ({len(dashboard_html.encode('utf-8'))} bytes)"
+        elif hasattr(dash_mod, "main"):
             dashboard_status = "available"
     except Exception:
         dashboard_status = "not_available"
     stages.append(
         {
             "stage": "dashboard_optional",
-            "name": "5. dashboard_opt",
+            "name": "5. html_dashboard",
             "ok": True,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            "detail": f"status={dashboard_status} (graceful fallback)",
+            "detail": f"status={dashboard_status}",
         }
     )
 
@@ -378,6 +397,10 @@ def run_demo(
             _atomic_write_json(out_path / "checkpoint_inventory.json", inv_report)
         )
         artifacts["retention_plan"] = str(_atomic_write_json(out_path / "retention_plan.json", retention_plan))
+        if dashboard_html is not None:
+            dash_path = out_path / "dashboard.html"
+            dash_mod.write_dashboard(dashboard_html, dash_path, overwrite=True)
+            artifacts["dashboard_html"] = str(dash_path)
 
     total_ms = round((time.perf_counter() - total_t0) * 1000.0, 2)
 
