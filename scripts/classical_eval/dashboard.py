@@ -175,7 +175,11 @@ def _normalize_ablation(ablation_summary: Optional[Dict[str, Any]]) -> Optional[
 
     if not arms:
         control_rep4 = ablation_summary.get("control_rep4")
+        if control_rep4 is None:
+            control_rep4 = ablation_summary.get("control_rep4_pct")
         treatment_rep4 = ablation_summary.get("treatment_rep4")
+        if treatment_rep4 is None:
+            treatment_rep4 = ablation_summary.get("treatment_rep4_pct")
         if _is_finite_number(control_rep4):
             arms.append({"name": str(ablation_summary.get("control_name") or "control"), "rep4_mean": float(control_rep4)})
         if _is_finite_number(treatment_rep4):
@@ -409,13 +413,21 @@ def _build_line_svg(
 
     if parent_value is not None:
         py = y_pos(parent_value)
+        label_txt = f"Parent {parent_value:.2f}"
+        label_w = max(72.0, len(label_txt) * 6.8 + 12.0)
+        rx = width - pad_right - label_w
+        ry = max(4.0, py - 18.0)
         parts.append(
             f'<line x1="{pad_left}" y1="{py:.1f}" x2="{width - pad_right}" y2="{py:.1f}" '
             f'stroke="var(--gold)" stroke-width="1.75" stroke-dasharray="6 4" />'
         )
         parts.append(
-            f'<text x="{width - pad_right}" y="{py - 5:.1f}" text-anchor="end" '
-            f'class="baseline-text">Parent {parent_value:.2f}</text>'
+            f'<rect x="{rx:.1f}" y="{ry:.1f}" width="{label_w:.1f}" height="16" rx="4" '
+            f'fill="var(--surface)" fill-opacity="0.88" stroke="var(--gold)" stroke-opacity="0.35" stroke-width="0.8" />'
+        )
+        parts.append(
+            f'<text x="{width - pad_right - 6:.1f}" y="{ry + 11.5:.1f}" text-anchor="end" '
+            f'class="baseline-text">{label_txt}</text>'
         )
 
     poly_pts = " ".join(f"{x_pos(i):.1f},{y_pos(v):.1f}" for i, v in enumerate(values))
@@ -423,6 +435,9 @@ def _build_line_svg(
         f'<polyline fill="none" stroke="{stroke_color}" stroke-width="2.5" points="{poly_pts}" />'
     )
 
+    last_x = x_pos(n - 1) if n > 0 else 0.0
+    placed_tick_xs: List[float] = []
+    min_tick_gap = 56.0
     for i, (step, val) in enumerate(zip(steps, values)):
         cx = x_pos(i)
         cy = y_pos(val)
@@ -435,11 +450,16 @@ def _build_line_svg(
             f'data-step="{step}" data-value="{val:.4f}" data-unit="{html.escape(unit_label, quote=True)}" '
             f'tabindex="0" />'
         )
-        if i == 0 or i == n - 1 or n <= 6 or i % max(1, n // 4) == 0:
-            parts.append(
-                f'<text x="{cx:.1f}" y="{height - 10}" text-anchor="middle" '
-                f'class="axis-text">{step}</text>'
-            )
+        is_candidate = i == 0 or i == n - 1 or n <= 6 or i % max(1, n // 4) == 0
+        if is_candidate:
+            too_close_prev = bool(placed_tick_xs) and abs(cx - placed_tick_xs[-1]) < min_tick_gap
+            too_close_last = i != n - 1 and n > 1 and abs(last_x - cx) < min_tick_gap
+            if i == n - 1 or (not too_close_prev and not too_close_last):
+                placed_tick_xs.append(cx)
+                parts.append(
+                    f'<text x="{cx:.1f}" y="{height - 10}" text-anchor="middle" '
+                    f'class="axis-text x-tick">{step}</text>'
+                )
 
     parts.append("</svg>")
     return "\n".join(parts)

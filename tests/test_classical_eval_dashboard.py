@@ -241,3 +241,34 @@ def test_single_milestone_svg_rendering() -> None:
     html_out = render_dashboard_html(build_dashboard_model(cmp_data))
     assert 'id="chart-old-ppl"' in html_out
     assert 'id="chart-new-ppl"' in html_out
+
+
+def test_svg_x_tick_spacing_avoids_overlap_on_14_milestones() -> None:
+    import re as _re
+
+    steps = [200, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10056, 11056, 12056, 13056]
+    milestones = [_receipt(s, "r5-syn", 47.0 - i * 0.08, 253.0 - i * 0.25) for i, s in enumerate(steps)]
+    parent = _receipt(16056, "r4-parent", 46.9, 250.9)
+    html_out = render_dashboard_html(build_dashboard_model(compare_milestones(milestones, parent=parent)))
+    chart_block = html_out.split('id="chart-old-ppl"')[1].split("</svg>")[0]
+    xs = [float(x) for x in _re.findall(r'<text x="([0-9.]+)"[^>]*class="axis-text x-tick">', chart_block)]
+    assert len(xs) >= 2
+    for a, b in zip(xs, xs[1:]):
+        assert b - a >= 55.9
+    assert '<rect x=' in chart_block
+
+
+def test_ablation_pct_alias_fields() -> None:
+    ablation = {
+        "control_name": "control (rep_w=0.0)",
+        "treatment_name": "han_local (rep_w=0.1)",
+        "control_rep4_pct": 1.183,
+        "treatment_rep4_pct": 0.610,
+        "rep4_reduction_pct": 48.5,
+    }
+    model = build_dashboard_model(_sample_comparison(), ablation_summary=ablation)
+    assert len(model["ablation_summary"]["arms"]) == 2
+    assert model["ablation_summary"]["rep4_reduction_pct"] == 48.5
+    html_out = render_dashboard_html(model)
+    assert "han_local (rep_w=0.1)" in html_out
+    assert "48.5" in html_out
