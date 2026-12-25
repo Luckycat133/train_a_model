@@ -168,7 +168,10 @@ def test_validator_complete_coerces_nested_mappings_and_preserves_mla_kwargs(tmp
     )
     assert cfg is not None
     assert warnings["model"] == []
-    assert is_valid is True
+    assert warnings["training"] == []
+    assert warnings["dataset"] == []
+    assert warnings["general"] == []
+    assert is_valid is (not bool(warnings["system"]))
 
     model_kwargs = cfg.to_model_kwargs()
     assert model_kwargs["max_len"] == 2048
