@@ -8,6 +8,10 @@
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
 
+## 0.10.32 配额断连账本校验与跨阶段双域里程碑对照（2026-12-25）
+
+新增纯标准库[配额与断连事件账本校验汇总器](scripts/colab_r4/quota_ledger.py)（`validate_event`、`load_ledger`、`summarize_ledger`、`append_event`，严格区分非限额断连与明确额度拒绝、兼容历史省略 `explicit_limit` 记录、校验 T4 设备证据与时间戳单调并输出 `t4-quota-summary-v1`、`fixed_reset_time_known=false`；[离线回归](tests/test_colab_quota_ledger.py) 21 项通过）以及[跨阶段双域里程碑与父基线对照器](scripts/classical_eval/milestone_comparator.py)（`load_receipt`、`compare_milestones`、`render_comparison_markdown`，兼容 `runtime_policy` 与整型 `cudnn_version` 并在跨运行时漂移时显式标记 `cross_runtime_reference=true`，输出千步斜率、双域背离与分片摘要漂移告警及 `quality_passed=false` 的 `classical-milestone-comparison-v1`；[离线回归](tests/test_classical_eval_milestone_comparator.py) 21 项通过）。冻结训练源、数据与检查点未动；离线单元测试不替代真实 T4 运行或语义质量验收。
+
 ## 0.10.31 检查点盘点与保守保留规划及离线评测盲评包（2026-12-21）
 
 新增纯标准库[云端检查点盘点与保守保留规划器](scripts/colab_r4/checkpoint_inventory.py)（`audit_checkpoint_inventory`、`plan_conservative_retention`、`verify_inventory_report`，核验完整性、重步冲突、步距缺口与体积离群并生成 `dry_run=true` 的保守保留建议，输出 `t4-checkpoint-inventory-v1` 与 `t4-checkpoint-retention-plan-v1`；[离线回归](tests/test_colab_checkpoint_inventory.py) 21 项通过）以及[离线评测节奏规划与确定性盲评包生成器](scripts/classical_eval/eval_cadence_planner.py)（`select_eval_candidates`、`build_blind_review_packet`、`render_blind_review_markdown`、`verify_blind_packet`，隔离异常/重步检查点并生成带独立解盲键和写入回滚保护的零臂标识盲评包 `classical-blind-review-packet-v1`；[离线回归](tests/test_classical_eval_eval_cadence_planner.py) 21 项通过）。冻结训练源、数据与检查点未动；离线单元测试不替代真实 T4 运行或语义质量验收。

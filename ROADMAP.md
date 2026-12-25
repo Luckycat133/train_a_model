@@ -2,6 +2,10 @@
 
 ## 当前维护入口 — 2026-12-13
 
+### 0.10.32 配额断连账本校验与跨阶段双域里程碑对照
+
+新增纯标准库[配额与断连事件账本校验汇总器](scripts/colab_r4/quota_ledger.py)（输出 `t4-quota-summary-v1`，严格区分非限额断连与明确限额、兼容历史省略 `explicit_limit` 记录并支持原子追加，[离线回归](tests/test_colab_quota_ledger.py) 21 项通过）与[跨阶段双域里程碑与父基线对照器](scripts/classical_eval/milestone_comparator.py)（输出 `classical-milestone-comparison-v1`，支持 `runtime_policy`/整型 `cudnn_version` 跨运行时漂移标记、千步斜率与双域背离告警，[离线回归](tests/test_classical_eval_milestone_comparator.py) 21 项通过）。冻结训练源/数据/检查点保持不变；离线测试不替代真实 T4 运行或质量验收。
+
 ### 0.10.31 检查点盘点与保守保留规划及离线评测盲评包
 
 新增纯标准库[云端检查点盘点与保守保留规划器](scripts/colab_r4/checkpoint_inventory.py)（输出 `t4-checkpoint-inventory-v1` 与 `t4-checkpoint-retention-plan-v1`，执行缺步/重步/体积离群审计与零破坏保留规划，[离线回归](tests/test_colab_checkpoint_inventory.py) 21 项通过）与[离线评测节奏与盲评包生成器](scripts/classical_eval/eval_cadence_planner.py)（输出 `classical-eval-cadence-v1` 与 `classical-blind-review-packet-v1`，隔离异常候选并支持确定性零泄漏盲评包与解盲键核验，[离线回归](tests/test_classical_eval_eval_cadence_planner.py) 21 项通过）。冻结训练源/数据/检查点保持不变；离线测试不替代真实 T4 运行或质量验收。

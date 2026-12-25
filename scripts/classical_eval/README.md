@@ -72,3 +72,7 @@ python -B -m scripts.classical_eval.panels "$ARCHIVE"/shared-*-samples-*.json \
 ## 离线评测节奏规划与确定性盲评包生成器（`eval_cadence_planner.py`）
 
 纯标准库实现独立只读评测候选检查点筛选（`select_eval_candidates`，输出 `classical-eval-cadence-v1`，强制核验 `complete=true`、64 位摘要与指纹匹配并将未完成、坏摘要、指纹不符及重步检查点隔离进 `ineligible`，按整千步距与最新完整点跳过已评测步）与配对盲评包生成（`build_blind_review_packet`、`render_blind_review_markdown`、`verify_blind_packet`）：强制 1 对 1 题号与提示一致，使用固定种子确定性将两臂续写分配至 `Candidate A`/`Candidate B` 并通过词边界标签扫描阻断臂名泄漏，分别输出零臂标识盲评包 `classical-blind-review-packet-v1`（`quality_passed=false`）、独立解盲键 `classical-blind-review-key-v1`（绑定 `packet_sha256`）与 Markdown 盲评表。CLI 提供 `select-candidates`、`build-blind-packet`（多文件独占写入失败自动回滚）与 `verify-packet`。
+
+## 跨阶段双域里程碑与父基线对照器（`milestone_comparator.py`）
+
+纯标准库实现目标阶段双域验证轨迹与可选冻结父基线的跨阶段对照（`load_receipt`、`compare_milestones`、`render_comparison_markdown`）：自动提取 `runtime_policy`/`runtime`（兼容整型 `cudnn_version`）并在跨运行时（如 cuDNN 漂移）时显式标记 `cross_runtime_reference=true`、`runtime_differences` 与提示，绝不混淆跨运行时对照与同指纹等价；计算相对首点与父基线的双域 PPL/NLL 差值与百分比、最优点（含平局步数决胜）、总体与末段千步归一化斜率、双域背离告警（默认 `0.5%`）与分片 SHA-256 漂移告警，输出带 `comparison_sha256` 且 `quality_passed=false` 的 `classical-milestone-comparison-v1` 与 Markdown 报告。CLI 支持 `--milestones`、`--milestones-dir`、`--parent`、`--output`、`--markdown`、`--fail-on-alert`（独占写入，返回 `0`/`1`/`2`）。

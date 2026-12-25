@@ -6,6 +6,12 @@
 
 - 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
 
+## [0.10.32] - 2026-12-25
+
+- 新增纯标准库 Colab GPU 配额与断连事件账本校验汇总器 `scripts/colab_r4/quota_ledger.py`（`validate_event`、`load_ledger`、`summarize_ledger`、`append_event` 与 `validate`/`summarize`/`append` CLI）：严格区分非限额断连与明确额度拒绝（兼容历史省略 `explicit_limit` 的 JSONL 记录并拒绝矛盾布尔值）、校验真实 T4 设备证据、核查时间戳单调与重入、统计闭合受限观测间隔、未闭合受限时间戳与连续非限额断连计数，始终保持 `fixed_reset_time_known=false` 并支持同目录临时文件原子写入（21 项离线测试通过）。
+- 新增纯标准库跨阶段双域里程碑与父基线对照器 `scripts/classical_eval/milestone_comparator.py`（`load_receipt`、`compare_milestones`、`render_comparison_markdown` 与 CLI）：支持 `runtime_policy`（含整型 `cudnn_version`）溯源比对并在跨运行时（如 cuDNN 漂移）时显式标记 `cross_runtime_reference=true` 与 `runtime_differences`；计算相对首点与父基线的双域 PPL/NLL 变化、最优点定位、千步归一化斜率、双域背离告警与分片 SHA-256 漂移告警，保持 `quality_passed=false` 与确定性 `comparison_sha256`（21 项离线测试通过）。
+- 冻结活跃 R4d 训练源码、数据与检查点均保持不变；离线单元测试与账本/里程碑工具不替代真实 T4 运行或语义质量验收。
+
 ## [0.10.31] - 2026-12-21
 
 - 新增纯标准库云端检查点盘点与保守保留规划器 `scripts/colab_r4/checkpoint_inventory.py`（`audit_checkpoint_inventory`、`plan_conservative_retention`、`verify_inventory_report` 与 `audit`/`plan-retention`/`verify` CLI）：核验检查点完整性、64 位摘要、`run_id`/`fingerprint` 一致性、同摘要/冲突摘要重步、按步距缺口与有限阈值体积离群，并生成纯建议性保守保留计划（`dry_run=true`、`destructive_action_taken=false`、`quality_passed=false`，自动保护第 0 步、整千里程碑与最近 `keep_latest` 个非重复完整点，将未完成/重复/异常回执转入 `manual_review`；21 项离线测试通过）。
