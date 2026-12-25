@@ -137,32 +137,35 @@ def validate_event(
         )
     evidence_text = evidence.strip() if isinstance(evidence, str) else ""
 
-    explicit_limit = record.get("explicit_limit")
-    if not _is_strict_bool(explicit_limit):
-        errors.append(
-            {
-                "code": "invalid-explicit-limit",
-                "field": "explicit_limit",
-                "message": "Field 'explicit_limit' must be a strict boolean.",
-            }
-        )
-    elif isinstance(kind, str) and kind in _VALID_EVENT_KIND_SET:
-        if kind == "limit" and explicit_limit is not True:
+    if "explicit_limit" not in record:
+        explicit_limit = kind == "limit" if isinstance(kind, str) else False
+    else:
+        explicit_limit = record.get("explicit_limit")
+        if not _is_strict_bool(explicit_limit):
             errors.append(
                 {
-                    "code": "limit-requires-explicit-true",
+                    "code": "invalid-explicit-limit",
                     "field": "explicit_limit",
-                    "message": "Event with kind='limit' must have explicit_limit=True.",
+                    "message": "Field 'explicit_limit' must be a strict boolean.",
                 }
             )
-        elif kind in _NON_LIMIT_DISALLOW_EXPLICIT and explicit_limit is True:
-            errors.append(
-                {
-                    "code": "non-limit-forbids-explicit-true",
-                    "field": "explicit_limit",
-                    "message": f"Event with kind='{kind}' must not have explicit_limit=True.",
-                }
-            )
+        elif isinstance(kind, str) and kind in _VALID_EVENT_KIND_SET:
+            if kind == "limit" and explicit_limit is not True:
+                errors.append(
+                    {
+                        "code": "limit-requires-explicit-true",
+                        "field": "explicit_limit",
+                        "message": "Event with kind='limit' must have explicit_limit=True.",
+                    }
+                )
+            elif kind in _NON_LIMIT_DISALLOW_EXPLICIT and explicit_limit is True:
+                errors.append(
+                    {
+                        "code": "non-limit-forbids-explicit-true",
+                        "field": "explicit_limit",
+                        "message": f"Event with kind='{kind}' must not have explicit_limit=True.",
+                    }
+                )
 
     if (
         require_device_evidence

@@ -94,6 +94,122 @@ def test_validate_event_strict_explicit_limit_consistency() -> None:
         errs = validate_event(_event("2026-12-20T00:00:00Z", kind, True))
         assert any(e["code"] == "non-limit-forbids-explicit-true" for e in errs)
 
+    non_bool = validate_event(
+        {
+            "at": "2026-12-20T00:00:00Z",
+            "kind": "other",
+            "explicit_limit": "true",
+            "source": "s1",
+            "evidence": "note",
+        }
+    )
+    assert any(e["code"] == "invalid-explicit-limit" for e in non_bool)
+
+
+def test_validate_event_legacy_omitted_explicit_limit() -> None:
+    legacy_limit = {
+        "at": "2026-12-20T00:00:00Z",
+        "kind": "limit",
+        "source": "ui-check",
+        "evidence": "usage limit banner shown",
+    }
+    assert validate_event(legacy_limit) == []
+
+    for kind in ("t4_observed", "disconnected", "t4_granted", "no_attempt", "other"):
+        ev = {
+            "at": "2026-12-20T00:01:00Z",
+            "kind": kind,
+            "source": "probe",
+            "evidence": "T4 runtime check",
+        }
+        assert validate_event(ev) == []
+
+
+def test_append_event_rejects_duplicate_and_leaves_files_untouched(tmp_path: Path) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    summary = tmp_path / "summary.json"
+    ev = _event("2026-12-20T00:00:00Z", "t4_granted", False, source="s1", evidence="T4 ready")
+    append_event(ledger, summary, ev)
+
+    before_ledger = ledger.read_text(encoding="utf-8")
+    before_summary = summary.read_text(encoding="utf-8")
+
+    try:
+        append_event(ledger, summary, dict(ev))
+        assert False, "Expected duplicate-event QuotaLedgerError"
+    except ValueError as exc:
+        assert "duplicate-event" in str(exc)
+
+    assert ledger.read_text(encoding="utf-8") == before_ledger
+    assert summary.read_text(encoding="utf-8") == before_summary
+
+
+def test_load_ledger_ordering_check_after_out_of_order_line(tmp_path: Path) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    lines = [
+        json.dumps(_event("2026-12-20T03:00:00Z", "t4_granted", False, source="s1")),
+        json.dumps(_event("2026-12-20T01:00:00Z", "disconnected", False, source="s1", evidence="drop")),
+        json.dumps(_event("2026-12-20T02:00:00Z", "t4_observed", False, source="s2", evidence="T4 back")),
+    ]
+    ledger.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    loaded = load_ledger(ledger)
+    assert loaded["valid"] is False
+    ooo_errors = [e for e in loaded["errors"] if e["code"] == "out-of-order-timestamp"]
+    assert len(ooo_errors) == 2
+    assert {e["line"] for e in ooo_errors} == {2, 3}
+
+
+def test_z_suffix_timestamp_parsing_python_39_compat() -> None:
+    summary = summarize_ledger(
+        [
+            _event("2026-12-20T00:00:00Z", "limit", True, source="s1", evidence="limit"),
+            _event("2026-12-20T00:15:00Z", "t4_granted", False, source="s2", evidence="T4 ready"),
+        ]
+    )
+    assert summary["valid"] is True
+    assert summary["closed_observation_intervals"][0]["gap_minutes"] == 15.0
+
+
+def test_non_limit_disconnect_streak_increment_and_reset() -> None:
+    records = [
+        _event("2026-12-20T00:00:00Z", "disconnected", False, source="s1", evidence="drop1"),
+        _event("2026-12-20T00:05:00Z", "disconnected", False, source="s1", evidence="drop2"),
+        _event("2026-12-20T00:10:00Z", "t4_granted", False, source="s1", evidence="T4 ready"),
+        _event("2026-12-20T00:15:00Z", "disconnected", False, source="s1", evidence="drop3"),
+        _event("2026-12-20T00:20:00Z", "limit", True, source="s1", evidence="limit"),
+    ]
+    assert summarize_ledger(records)["non_limit_disconnect_streak"] == 0
+
+    records_ending_disconnect = records[:-1] + [
+        _event("2026-12-20T00:20:00Z", "disconnected", False, source="s1", evidence="drop4"),
+    ]
+    assert summarize_ledger(records_ending_disconnect)["non_limit_disconnect_streak"] == 2
+
+
+def test_cli_validate_and_append_error_exit_code_2(tmp_path: Path, capsys) -> None:
+    bad_event = tmp_path / "bad_event.json"
+    bad_event.write_text(
+        json.dumps({"at": "2026-12-20T00:00:00Z", "kind": "limit", "explicit_limit": False}),
+        encoding="utf-8",
+    )
+    rc_append = main([
+        "append",
+        "--ledger", str(tmp_path / "ledger.jsonl"),
+        "--summary", str(tmp_path / "summary.json"),
+        "--event-file", str(bad_event),
+    ])
+    assert rc_append == 2
+    capsys.readouterr()
+
+    bad_ledger = tmp_path / "bad_ledger.jsonl"
+    bad_ledger.write_text(
+        json.dumps({"at": "2026-12-20T00:00:00Z", "kind": "t4_granted", "explicit_limit": True, "source": "s", "evidence": "T4"}) + "\n",
+        encoding="utf-8",
+    )
+    rc_validate = main(["validate", "--ledger", str(bad_ledger)])
+    assert rc_validate == 2
+
 
 def test_validate_event_device_evidence_gate() -> None:
     rec = _event("2026-12-20T00:00:00Z", "t4_granted", False, evidence="gpu session started")
