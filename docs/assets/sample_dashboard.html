@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Lingmao Moyun 126M · Stage R5 (cuDNN 92400) Interactive Dashboard</title>
+<style>
+:root {
+  color-scheme: dark light;
+  --bg: #0b1018;
+  --surface: #121a26;
+  --surface-alt: #182232;
+  --text: #e6edf7;
+  --muted: #9fb0c7;
+  --border: #263449;
+  --jade: #10b981;
+  --gold: #f59e0b;
+  --rose: #f43f5e;
+  --cyan: #38bdf8;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f4f7fb;
+    --surface: #ffffff;
+    --surface-alt: #eef3f9;
+    --text: #0f172a;
+    --muted: #475569;
+    --border: #cbd5e1;
+    --jade: #059669;
+    --gold: #d97706;
+    --rose: #e11d48;
+    --cyan: #0284c7;
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  :root {
+    --bg: light-dark(#f4f7fb, #0b1018);
+    --surface: light-dark(#ffffff, #121a26);
+    --surface-alt: light-dark(#eef3f9, #182232);
+    --text: light-dark(#0f172a, #e6edf7);
+    --muted: light-dark(#475569, #9fb0c7);
+    --border: light-dark(#cbd5e1, #263449);
+    --jade: light-dark(#059669, #10b981);
+    --gold: light-dark(#d97706, #f59e0b);
+    --rose: light-dark(#e11d48, #f43f5e);
+    --cyan: light-dark(#0284c7, #38bdf8);
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 1.5rem;
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  line-height: 1.5;
+}
+.container { max-width: 1160px; margin: 0 auto; display: grid; gap: 1.25rem; }
+.hero {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.75rem;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 1.25rem 1.5rem;
+}
+.hero h1 { margin: 0; font-size: 1.4rem; }
+.badges { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.badge { padding: 0.25rem 0.65rem; border-radius: 999px; font-size: 0.8rem; font-weight: 600; border: 1px solid var(--border); }
+.badge-warn { color: var(--gold); background: color-mix(in srgb, var(--gold) 14%, transparent); }
+.badge-alert { color: var(--rose); background: color-mix(in srgb, var(--rose) 14%, transparent); }
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.9rem; }
+.kpi-card, .card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 1.1rem 1.25rem;
+}
+.kpi-label { color: var(--muted); font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.kpi-value { font-size: 1.5rem; font-weight: 700; margin-top: 0.25rem; }
+.kpi-sub { color: var(--muted); font-size: 0.85rem; }
+.charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1rem; }
+.ppl-chart { width: 100%; height: auto; display: block; }
+.axis-text { fill: var(--muted); font-size: 11px; }
+.baseline-text { fill: var(--gold); font-size: 11px; font-weight: 600; }
+.data-point { cursor: pointer; }
+.notice { padding: 0.85rem 1rem; border-radius: 10px; border: 1px solid var(--border); }
+.notice-warn { background: color-mix(in srgb, var(--gold) 12%, var(--surface)); }
+.bar-row { display: grid; grid-template-columns: 110px 1fr 72px; gap: 0.65rem; align-items: center; margin: 0.55rem 0; }
+.bar-track { height: 12px; background: var(--surface-alt); border-radius: 999px; overflow: hidden; }
+.bar-fill { height: 100%; background: var(--jade); }
+.chips { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+.chip { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 6px; padding: 0.2rem 0.55rem; font-size: 0.82rem; }
+.table-wrapper {
+  container-type: inline-size;
+  overflow: auto;
+  max-height: 420px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+caption { text-align: left; font-weight: 600; padding: 0.65rem 0.85rem; color: var(--muted); }
+thead th { position: sticky; top: 0; background: var(--surface-alt); text-align: left; padding: 0.6rem 0.85rem; border-bottom: 1px solid var(--border); }
+tbody th { position: sticky; left: 0; background: var(--surface); text-align: left; padding: 0.55rem 0.85rem; border-bottom: 1px solid var(--border); }
+td { padding: 0.55rem 0.85rem; border-bottom: 1px solid var(--border); }
+@container (width < 600px) {
+  table, thead, tbody, tr, th, td { display: block; width: 100%; }
+  thead { display: none; }
+  tbody th, td { position: static; display: flex; justify-content: space-between; gap: 0.5rem; }
+  tbody th::before, td::before { content: attr(data-label); color: var(--muted); font-weight: 600; }
+}
+.tooltip {
+  position: fixed; pointer-events: none; display: none; z-index: 50;
+  background: var(--surface-alt); color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; padding: 0.4rem 0.65rem; font-size: 0.82rem;
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+footer { color: var(--muted); font-size: 0.8rem; text-align: right; }
+</style>
+</head>
+<body>
+<main class="container">
+  <header class="hero">
+    <div>
+      <h1>Lingmao Moyun 126M · Stage R5 (cuDNN 92400) Interactive Dashboard</h1>
+      <div class="kpi-sub">Schema: classical-dashboard-v1</div>
+    </div>
+    <div class="badges"><span class="badge badge-warn">quality_passed: false</span><span class="badge badge-alert">cross_runtime_reference: true</span></div>
+  </header>
+  <div class="notice notice-warn" role="note"><strong>Advisory:</strong> Cross-runtime reference detected: parent and target receipts differ in runtime provenance (e.g., cuDNN/CUDA/Torch/device); treat baseline deltas as advisory, not exact same-runtime equivalence.</div>
+  <section class="kpi-grid" aria-label="Key metrics"><article class="kpi-card"><div class="kpi-label">Latest Step</div><div class="kpi-value">13056</div><div class="kpi-sub">stage-r5-han-local</div></article>
+<article class="kpi-card"><div class="kpi-label">Best Old PPL</div><div class="kpi-value">45.9465</div><div class="kpi-sub">step 13056</div></article>
+<article class="kpi-card"><div class="kpi-label">Best New PPL</div><div class="kpi-value">249.3818</div><div class="kpi-sub">step 7000</div></article>
+<article class="kpi-card"><div class="kpi-label">Alerts</div><div class="kpi-value">10</div><div class="kpi-sub">14 milestones</div></article></section>
+  <section class="charts-grid" aria-label="Perplexity charts">
+    <article class="card"><h2>Old Domain PPL</h2><svg id="chart-old-ppl" class="ppl-chart" viewBox="0 0 520 220" role="img" aria-label="Old domain perplexity across training steps">
+<line x1="54" y1="18.0" x2="502" y2="18.0" stroke="var(--border)" stroke-dasharray="2 3" stroke-width="1" />
+<text x="46" y="22.0" text-anchor="end" class="axis-text">47.14</text>
+<line x1="54" y1="59.5" x2="502" y2="59.5" stroke="var(--border)" stroke-dasharray="2 3" stroke-width="1" />
+<text x="46" y="63.5" text-anchor="end" class="axis-text">46.81</text>
+<line x1="54" y1="101.0" x2="502" y2="101.0" stroke="var(--border)" stroke-dasharray="2 3" stroke-width="1" />
+<text x="46" y="105.0" text-anchor="end" class="axis-text">46.49</text>
+<line x1="54" y1="142.5" x2="502" y2="142.5" stroke="var(--border)" stroke-dasharray="2 3" stroke-width="1" />
+<text x="46" y="146.5" text-anchor="end" class="axis-text">46.16</text>
+<line x1="54" y1="184.0" x2="502" y2="184.0" stroke="var(--border)" stroke-dasharray="2 3" stroke-width="1" />
+<text x="46" y="188.0" text-anchor="end" class="axis-text">45.84</text>
+<line x1="54" y1="49.2" x2="502" y2="49.2" stroke="var(--gold)" stroke-width="1.75" stroke-dasharray="6 4" />
+<rect x="408.4" y="31.2" width="93.6" height="16" rx="4" fill="var(--surface)" fill-opacity="0.88" stroke="var(--gold)" stroke-opacity="0.35" stroke-width="0.8" />
+<text x="496.0" y="42.7" text-anchor="end" class="baseline-text">Parent 46.90</text>
+<polyline fill="none" stroke="var(--jade)" stroke-width="2.5" points="54.0,39.8 88.5,31.8 122.9,55.6 157.4,78.9 191.8,87.8 226.3,89.4 260.8,123.7 295.2,132.2 329.7,130.0 364.2,157.1 398.6,146.9 433.1,154.2 467.5,162.6 502.0,170.2" />
+<circle class="data-point" cx="54.0" cy="39.8" r="4" fill="var(--jade)" data-step="200" data-value="46.9689" data-unit="Old PPL" tabindex="0" />
+<text x="54.0" y="210" text-anchor="middle" class="axis-text x-tick">200</text>
+<circle class="data-point" cx="88.5" cy="31.8" r="4" fill="var(--jade)" data-step="1000" data-value="47.0315" data-unit="Old PPL" tabindex="0" />
+<circle class="data-point" cx="122.9" cy="55.6" r="4" fill="var(--jade)" data-step="2000" data-value="46.8454" data-unit="Old PPL" tabindex="0" />
+<circle class="data-point" cx="157.4" cy="78.9" r="4" fill="var(--jade)" data-step="3000" data-value="46.6620" data-unit="Old PPL" tabindex="0" />
+<text x="157.4" y="210" text-anchor="middle" class="axis-text x-tick">3000</text>
+<circle class="data-point" cx="191.8" cy="87.8" r="4" fill="var(--jade)" data-step="4000" data-value="46.5926" data-unit="Old PPL" tabindex="0" />
+<circle class="data-point" cx="226.3" cy="89.4" r="4" fill="var(--jade)" data-step="5000" data-value="46.5796" data-unit="Old PPL" tabindex="0" />
+<circle class="data-point" cx="260.8" cy="123.7" r="4" fill="var(--jade)" data-step="6000" data-value="46.3106" data-unit="Old PPL" tabindex="0" />
+<text x="260.8" y="210" text-anchor="middle" class="axis-text x-tick">6000</text>
+<circle class="data-point" cx="295.2" cy="132.2" r="4" fill="var(--jade)" data-step="7000" data-value="46.2440" data-unit="Old PPL" tabindex="0" />
+<circle class="data-point" cx="329.7" cy="130.0" r="4" fill="var(--jade)" data-step="8000" data-value="46.2615" data-unit="Old PPL" tabindex="0" />
+<circle class="data-point" cx="364.2" cy="157.1" r="4" fill="var(--jade)" data-step="9000" data-value="46.0486" data-unit="Old PPL" tabindex="0" />
+<text x="364.2" y="210" text-anchor="middle" class="axis-text x-tick">9000</text>
+<circle class="data-point" cx="398.6" cy="146.9" r="4" fill="var(--jade)" data-step="10056" data-value="46.1291" data-unit="Old PPL" tabindex="0" />
+<circle class="data-point" cx="433.1" cy="154.2" r="4" fill="var(--jade)" data-step="11056" data-value="46.0715" data-unit="Old PPL" tabindex="0" />
+<circle class="data-point" cx="467.5" cy="162.6" r="4" fill="var(--jade)" data-step="12056" data-value="46.0058" data-unit="Old PPL" tabindex="0" />
+<circle class="data-point best-point" cx="502.0" cy="170.2" r="6" fill="var(--gold)" data-step="13056" data-value="45.9465" data-unit="Old PPL" tabindex="0" />
+<text x="502.0" y="210" text-anchor="middle" class="axis-text x-tick">13056</text>
+</svg></article>
+    <article class="card"><h2>New Domain PPL</h2><svg id="chart-new-ppl" class="ppl-chart" viewBox="0 0 520 220" role="img" aria-label="New domain perplexity across training steps">
+<line x1="54" y1="18.0" x2="502" y2="18.0" stroke="var(--border)" stroke-dasharray="2 3" stroke-width="1" />
+<text x="46" y="22.0" text-anchor="end" class="axis-text">255.10</text>
+<line x1="54" y1="59.5" x2="502" y2="59.5" stroke="var(--border)" stroke-dasharray="2 3" stroke-width="1" />
+<text x="46" y="63.5" text-anchor="end" class="axis-text">253.54</text>
+<line x1="54" y1="101.0" x2="502" y2="101.0" stroke="var(--border)" stroke-dasharray="2 3" stroke-width="1" />
+<text x="46" y="105.0" text-anchor="end" class="axis-text">251.98</text>
+<line x1="54" y1="142.5" x2="502" y2="142.5" stroke="var(--border)" stroke-dasharray="2 3" stroke-width="1" />
+<text x="46" y="146.5" text-anchor="end" class="axis-text">250.42</text>
+<line x1="54" y1="184.0" x2="502" y2="184.0" stroke="var(--border)" stroke-dasharray="2 3" stroke-width="1" />
+<text x="46" y="188.0" text-anchor="end" class="axis-text">248.86</text>
+<line x1="54" y1="131.0" x2="502" y2="131.0" stroke="var(--gold)" stroke-width="1.75" stroke-dasharray="6 4" />
+<rect x="401.6" y="113.0" width="100.4" height="16" rx="4" fill="var(--surface)" fill-opacity="0.88" stroke="var(--gold)" stroke-opacity="0.35" stroke-width="0.8" />
+<text x="496.0" y="124.5" text-anchor="end" class="baseline-text">Parent 250.86</text>
+<polyline fill="none" stroke="var(--cyan)" stroke-width="2.5" points="54.0,77.6 88.5,31.8 122.9,43.5 157.4,76.3 191.8,58.2 226.3,103.0 260.8,131.1 295.2,170.2 329.7,153.8 364.2,151.3 398.6,128.5 433.1,119.0 467.5,130.9 502.0,158.2" />
+<circle class="data-point" cx="54.0" cy="77.6" r="4" fill="var(--cyan)" data-step="200" data-value="252.8597" data-unit="New PPL" tabindex="0" />
+<text x="54.0" y="210" text-anchor="middle" class="axis-text x-tick">200</text>
+<circle class="data-point" cx="88.5" cy="31.8" r="4" fill="var(--cyan)" data-step="1000" data-value="254.5804" data-unit="New PPL" tabindex="0" />
+<circle class="data-point" cx="122.9" cy="43.5" r="4" fill="var(--cyan)" data-step="2000" data-value="254.1408" data-unit="New PPL" tabindex="0" />
+<circle class="data-point" cx="157.4" cy="76.3" r="4" fill="var(--cyan)" data-step="3000" data-value="252.9079" data-unit="New PPL" tabindex="0" />
+<text x="157.4" y="210" text-anchor="middle" class="axis-text x-tick">3000</text>
+<circle class="data-point" cx="191.8" cy="58.2" r="4" fill="var(--cyan)" data-step="4000" data-value="253.5882" data-unit="New PPL" tabindex="0" />
+<circle class="data-point" cx="226.3" cy="103.0" r="4" fill="var(--cyan)" data-step="5000" data-value="251.9047" data-unit="New PPL" tabindex="0" />
+<circle class="data-point" cx="260.8" cy="131.1" r="4" fill="var(--cyan)" data-step="6000" data-value="250.8497" data-unit="New PPL" tabindex="0" />
+<text x="260.8" y="210" text-anchor="middle" class="axis-text x-tick">6000</text>
+<circle class="data-point best-point" cx="295.2" cy="170.2" r="6" fill="var(--gold)" data-step="7000" data-value="249.3818" data-unit="New PPL" tabindex="0" />
+<circle class="data-point" cx="329.7" cy="153.8" r="4" fill="var(--cyan)" data-step="8000" data-value="249.9963" data-unit="New PPL" tabindex="0" />
+<circle class="data-point" cx="364.2" cy="151.3" r="4" fill="var(--cyan)" data-step="9000" data-value="250.0926" data-unit="New PPL" tabindex="0" />
+<text x="364.2" y="210" text-anchor="middle" class="axis-text x-tick">9000</text>
+<circle class="data-point" cx="398.6" cy="128.5" r="4" fill="var(--cyan)" data-step="10056" data-value="250.9460" data-unit="New PPL" tabindex="0" />
+<circle class="data-point" cx="433.1" cy="119.0" r="4" fill="var(--cyan)" data-step="11056" data-value="251.3052" data-unit="New PPL" tabindex="0" />
+<circle class="data-point" cx="467.5" cy="130.9" r="4" fill="var(--cyan)" data-step="12056" data-value="250.8584" data-unit="New PPL" tabindex="0" />
+<circle class="data-point" cx="502.0" cy="158.2" r="4" fill="var(--cyan)" data-step="13056" data-value="249.8305" data-unit="New PPL" tabindex="0" />
+<text x="502.0" y="210" text-anchor="middle" class="axis-text x-tick">13056</text>
+</svg></article>
+  </section>
+  <section class="card" aria-labelledby="ablation-heading"><h2 id="ablation-heading">Controlled Repetition Ablation (200-step 126M T4) (48.50% reduction)</h2><div class="bar-row"><span class="bar-name">control (rep_w=0.0)</span><div class="bar-track"><div class="bar-fill" style="width:100.0%"></div></div><span class="bar-val">1.1830</span></div><div class="bar-row"><span class="bar-name">han_local (rep_w=0.1)</span><div class="bar-track"><div class="bar-fill" style="width:51.6%"></div></div><span class="bar-val">0.6100</span></div></section>
+  <section class="card" aria-labelledby="quota-heading"><h2 id="quota-heading">Quota Ledger Summary</h2><p class="meta-line">Events: <strong>6</strong> · Closed intervals: <strong>2</strong> · Disconnect streak: <strong>0</strong> · fixed_reset_time_known: <code>false</code></p><div class="chips"><span class="chip">disconnected: 0</span> <span class="chip">limit: 3</span> <span class="chip">no_attempt: 0</span> <span class="chip">other: 0</span> <span class="chip">t4_granted: 3</span> <span class="chip">t4_observed: 0</span></div></section>
+  <section class="card" aria-labelledby="milestones-caption">
+    <div tabindex="0" role="region" aria-labelledby="milestones-caption" class="table-wrapper">
+      <table>
+        <caption id="milestones-caption">Dual-Domain Milestones</caption>
+        <thead>
+          <tr><th>Step</th><th>Run ID</th><th>Old PPL</th><th>New PPL</th><th>Divergence</th><th>Beats Parent</th></tr>
+        </thead>
+        <tbody><tr><th scope="row" data-label="Step">200</th><td data-label="Run ID">stage-r5-han-local</td><td data-label="Old PPL">46.9689</td><td data-label="New PPL">252.8597</td><td data-label="Divergence">0.00%</td><td data-label="Beats Parent">no</td></tr>
+<tr><th scope="row" data-label="Step">1000</th><td data-label="Run ID">stage-r5-han-local</td><td data-label="Old PPL">47.0315</td><td data-label="New PPL">254.5804</td><td data-label="Divergence">0.55%</td><td data-label="Beats Parent">no</td></tr>
+<tr><th scope="row" data-label="Step">2000</th><td data-label="Run ID">stage-r5-han-local</td><td data-label="Old PPL">46.8454</td><td data-label="New PPL">254.1408</td><td data-label="Divergence">0.77%</td><td data-label="Beats Parent">no</td></tr>
+<tr><th scope="row" data-label="Step">3000</th><td data-label="Run ID">stage-r5-han-local</td><td data-label="Old PPL">46.6620</td><td data-label="New PPL">252.9079</td><td data-label="Divergence">0.67%</td><td data-label="Beats Parent">no</td></tr>
+<tr><th scope="row" data-label="Step">4000</th><td data-label="Run ID">stage-r5-han-local</td><td data-label="Old PPL">46.5926</td><td data-label="New PPL">253.5882</td><td data-label="Divergence">1.09%</td><td data-label="Beats Parent">no</td></tr>
+<tr><th scope="row" data-label="Step">5000</th><td data-label="Run ID">stage-r5-han-local</td><td data-label="Old PPL">46.5796</td><td data-label="New PPL">251.9047</td><td data-label="Divergence">0.45%</td><td data-label="Beats Parent">no</td></tr>
+<tr><th scope="row" data-label="Step">6000</th><td data-label="Run ID">stage-r5-han-local</td><td data-label="Old PPL">46.3106</td><td data-label="New PPL">250.8497</td><td data-label="Divergence">0.61%</td><td data-label="Beats Parent">yes</td></tr>
+<tr><th scope="row" data-label="Step">7000</th><td data-label="Run ID">stage-r5-han-local</td><td data-label="Old PPL">46.2440</td><td data-label="New PPL">249.3818</td><td data-label="Divergence">0.17%</td><td data-label="Beats Parent">yes</td></tr>
+<tr><th scope="row" data-label="Step">8000</th><td data-label="Run ID">stage-r5-han-local</td><td data-label="Old PPL">46.2615</td><td data-label="New PPL">249.9963</td><td data-label="Divergence">0.37%</td><td data-label="Beats Parent">yes</td></tr>
+<tr><th scope="row" data-label="Step">9000</th><td data-label="Run ID">stage-r5-han-local</td><td data-label="Old PPL">46.0486</td><td data-label="New PPL">250.0926</td><td data-label="Divergence">0.87%</td><td data-label="Beats Parent">yes</td></tr>
+<tr><th scope="row" data-label="Step">10056</th><td data-label="Run ID">stage-r5-han-local</td><td data-label="Old PPL">46.1291</td><td data-label="New PPL">250.9460</td><td data-label="Divergence">1.03%</td><td data-label="Beats Parent">no</td></tr>
+<tr><th scope="row" data-label="Step">11056</th><td data-label="Run ID">stage-r5-han-local</td><td data-label="Old PPL">46.0715</td><td data-label="New PPL">251.3052</td><td data-label="Divergence">1.30%</td><td data-label="Beats Parent">no</td></tr>
+<tr><th scope="row" data-label="Step">12056</th><td data-label="Run ID">stage-r5-han-local</td><td data-label="Old PPL">46.0058</td><td data-label="New PPL">250.8584</td><td data-label="Divergence">1.26%</td><td data-label="Beats Parent">no</td></tr>
+<tr><th scope="row" data-label="Step">13056</th><td data-label="Run ID">stage-r5-han-local</td><td data-label="Old PPL">45.9465</td><td data-label="New PPL">249.8305</td><td data-label="Divergence">0.98%</td><td data-label="Beats Parent">yes</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+  <footer>sha256: <code>d98b6c86e5eda128e73b283ee5b3b45e3fa4cfad2fe79cd6c2f8fdddff6a03e4</code></footer>
+</main>
+<div id="chart-tooltip" class="tooltip" role="status" aria-live="polite"></div>
+<script type="application/json" id="dashboard-model">{"ablation_summary": {"arms": [{"name": "control (rep_w=0.0)", "rep4_mean": 1.183}, {"name": "han_local (rep_w=0.1)", "rep4_mean": 0.61}], "label": "Controlled Repetition Ablation (200-step 126M T4)", "note": "", "rep4_reduction_pct": 48.5}, "advisory_note": "Cross-runtime reference detected: parent and target receipts differ in runtime provenance (e.g., cuDNN/CUDA/Torch/device); treat baseline deltas as advisory, not exact same-runtime equivalence.", "alerts": [{"code": "domain-divergence", "scope": "", "step": 1000}, {"code": "domain-divergence", "scope": "", "step": 2000}, {"code": "domain-divergence", "scope": "", "step": 3000}, {"code": "domain-divergence", "scope": "", "step": 4000}, {"code": "domain-divergence", "scope": "", "step": 6000}, {"code": "domain-divergence", "scope": "", "step": 9000}, {"code": "domain-divergence", "scope": "", "step": 10056}, {"code": "domain-divergence", "scope": "", "step": 11056}, {"code": "domain-divergence", "scope": "", "step": 12056}, {"code": "domain-divergence", "scope": "", "step": 13056}], "chart_series": {"best_new_step": 7000, "best_old_step": 13056, "new_ppl": [252.8597, 254.5804, 254.1408, 252.9079, 253.5882, 251.9047, 250.8497, 249.3818, 249.9963, 250.0926, 250.946, 251.3052, 250.8584, 249.8305], "old_ppl": [46.9689, 47.0315, 46.8454, 46.662, 46.5926, 46.5796, 46.3106, 46.244, 46.2615, 46.0486, 46.1291, 46.0715, 46.0058, 45.9465], "parent_new_ppl": 250.8551, "parent_old_ppl": 46.895, "rows": [{"beats_parent_both": false, "divergence_pct": 0.0, "new_nll": 5.532835, "new_ppl": 252.8597, "old_nll": 3.849486, "old_ppl": 46.9689, "run_id": "stage-r5-han-local", "step": 200}, {"beats_parent_both": false, "divergence_pct": 0.5472162621970525, "new_nll": 5.539617, "new_ppl": 254.5804, "old_nll": 3.850818, "old_ppl": 47.0315, "run_id": "stage-r5-han-local", "step": 1000}, {"beats_parent_both": false, "divergence_pct": 0.7695845391883183, "new_nll": 5.537888, "new_ppl": 254.1408, "old_nll": 3.846853, "old_ppl": 46.8454, "run_id": "stage-r5-han-local", "step": 2000}, {"beats_parent_both": false, "divergence_pct": 0.6724730410299224, "new_nll": 5.533025, "new_ppl": 252.9079, "old_nll": 3.84293, "old_ppl": 46.662, "run_id": "stage-r5-han-local", "step": 3000}, {"beats_parent_both": false, "divergence_pct": 1.0892728637631757, "new_nll": 5.535712, "new_ppl": 253.5882, "old_nll": 3.841442, "old_ppl": 46.5926, "run_id": "stage-r5-han-local", "step": 4000}, {"beats_parent_both": false, "divergence_pct": 0.4511665253694371, "new_nll": 5.529051, "new_ppl": 251.9047, "old_nll": 3.841163, "old_ppl": 46.5796, "run_id": "stage-r5-han-local", "step": 5000}, {"beats_parent_both": true, "divergence_pct": 0.6066585015441478, "new_nll": 5.524854, "new_ppl": 250.8497, "old_nll": 3.835371, "old_ppl": 46.3106, "run_id": "stage-r5-han-local", "step": 6000}, {"beats_parent_both": true, "divergence_pct": 0.16793490295054747, "new_nll": 5.518985, "new_ppl": 249.3818, "old_nll": 3.833932, "old_ppl": 46.244, "run_id": "stage-r5-han-local", "step": 7000}, {"beats_parent_both": true, "divergence_pct": 0.3736963474472099, "new_nll": 5.521446, "new_ppl": 249.9963, "old_nll": 3.83431, "old_ppl": 46.2615, "run_id": "stage-r5-han-local", "step": 8000}, {"beats_parent_both": true, "divergence_pct": 0.8650593669202422, "new_nll": 5.521831, "new_ppl": 250.0926, "old_nll": 3.829697, "old_ppl": 46.0486, "run_id": "stage-r5-han-local", "step": 9000}, {"beats_parent_both": false, "divergence_pct": 1.0311687737737847, "new_nll": 5.525238, "new_ppl": 250.946, "old_nll": 3.831444, "old_ppl": 46.1291, "run_id": "stage-r5-han-local", "step": 10056}, {"beats_parent_both": false, "divergence_pct": 1.2958581732392398, "new_nll": 5.526668, "new_ppl": 251.3052, "old_nll": 3.830195, "old_ppl": 46.0715, "run_id": "stage-r5-han-local", "step": 11056}, {"beats_parent_both": false, "divergence_pct": 1.2590391880202862, "new_nll": 5.524889, "new_ppl": 250.8584, "old_nll": 3.828767, "old_ppl": 46.0058, "run_id": "stage-r5-han-local", "step": 12056}, {"beats_parent_both": true, "divergence_pct": 0.9787829299043354, "new_nll": 5.520783, "new_ppl": 249.8305, "old_nll": 3.827478, "old_ppl": 45.9465, "run_id": "stage-r5-han-local", "step": 13056}], "steps": [200, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10056, 11056, 12056, 13056]}, "comparison_schema_version": "classical-milestone-comparison-v1", "comparison_sha256": "ab2bc10cbc79cd1f394ddbffa2a1b8aa150ab4830155e5025df016aea71b9f4a", "cross_runtime_reference": true, "dashboard_sha256": "d98b6c86e5eda128e73b283ee5b3b45e3fa4cfad2fe79cd6c2f8fdddff6a03e4", "divergence_threshold_pct": 0.5, "kpis": {"alert_count": 10, "best_new_ppl": {"ppl": 249.3818, "run_id": "stage-r5-han-local", "step": 7000}, "best_old_ppl": {"ppl": 45.9465, "run_id": "stage-r5-han-local", "step": 13056}, "latest_new_ppl": 249.8305, "latest_old_ppl": 45.9465, "latest_run_id": "stage-r5-han-local", "latest_step": 13056, "milestone_count": 14}, "parent_run_id": "stage-r4d-parent-ref", "parent_step": 16056, "quality_passed": false, "quota_summary": {"closed_interval_count": 2, "closed_observation_intervals": [{"basis": "observed_ledger_pair", "first_positive_evidence": "2026-12-21T15:01:00+08:00", "gap_minutes": 1180.0, "last_explicit_limit": "2026-12-20T19:21:00+08:00"}, {"basis": "observed_ledger_pair", "first_positive_evidence": "2026-12-25T17:58:00+08:00", "gap_minutes": 5888.0, "last_explicit_limit": "2026-12-21T15:50:00+08:00"}], "counts": {"disconnected": 0, "limit": 3, "no_attempt": 0, "other": 0, "t4_granted": 3, "t4_observed": 0}, "event_count": 6, "fixed_reset_time_known": false, "non_limit_disconnect_streak": 0, "open_negative_observations": ["2026-12-25T23:19:00+08:00"], "schema_version": "t4-quota-summary-v1", "timezone": "Asia/Shanghai", "valid": true}, "runtime_differences": [{"differences": [{"field": "cudnn_version", "parent": "92900", "target": "92400"}], "run_id": "stage-r5-han-local", "step": 200}, {"differences": [{"field": "cudnn_version", "parent": "92900", "target": "92400"}], "run_id": "stage-r5-han-local", "step": 1000}, {"differences": [{"field": "cudnn_version", "parent": "92900", "target": "92400"}], "run_id": "stage-r5-han-local", "step": 2000}, {"differences": [{"field": "cudnn_version", "parent": "92900", "target": "92400"}], "run_id": "stage-r5-han-local", "step": 3000}, {"differences": [{"field": "cudnn_version", "parent": "92900", "target": "92400"}], "run_id": "stage-r5-han-local", "step": 4000}, {"differences": [{"field": "cudnn_version", "parent": "92900", "target": "92400"}], "run_id": "stage-r5-han-local", "step": 5000}, {"differences": [{"field": "cudnn_version", "parent": "92900", "target": "92400"}], "run_id": "stage-r5-han-local", "step": 6000}, {"differences": [{"field": "cudnn_version", "parent": "92900", "target": "92400"}], "run_id": "stage-r5-han-local", "step": 7000}, {"differences": [{"field": "cudnn_version", "parent": "92900", "target": "92400"}], "run_id": "stage-r5-han-local", "step": 8000}, {"differences": [{"field": "cudnn_version", "parent": "92900", "target": "92400"}], "run_id": "stage-r5-han-local", "step": 9000}, {"differences": [{"field": "cudnn_version", "parent": "92900", "target": "92400"}], "run_id": "stage-r5-han-local", "step": 10056}, {"differences": [{"field": "cudnn_version", "parent": "92900", "target": "92400"}], "run_id": "stage-r5-han-local", "step": 11056}, {"differences": [{"field": "cudnn_version", "parent": "92900", "target": "92400"}], "run_id": "stage-r5-han-local", "step": 12056}, {"differences": [{"field": "cudnn_version", "parent": "92900", "target": "92400"}], "run_id": "stage-r5-han-local", "step": 13056}], "schema_version": "classical-dashboard-v1", "title": "Lingmao Moyun 126M · Stage R5 (cuDNN 92400) Interactive Dashboard"}</script>
+<script>
+(() => {
+  const tip = document.getElementById("chart-tooltip");
+  if (!tip) return;
+  const show = (el, x, y) => {
+    tip.textContent = "Step " + el.dataset.step + " · " + el.dataset.unit + ": " + el.dataset.value;
+    tip.style.left = (x + 12) + "px";
+    tip.style.top = (y + 12) + "px";
+    tip.style.display = "block";
+  };
+  const hide = () => { tip.style.display = "none"; };
+  document.querySelectorAll(".data-point").forEach((el) => {
+    el.addEventListener("pointerenter", (ev) => show(el, ev.clientX, ev.clientY));
+    el.addEventListener("pointermove", (ev) => show(el, ev.clientX, ev.clientY));
+    el.addEventListener("pointerleave", hide);
+    el.addEventListener("focus", () => {
+      const r = el.getBoundingClientRect();
+      show(el, r.left + r.width / 2, r.top);
+    });
+    el.addEventListener("blur", hide);
+  });
+})();
+</script>
+</body>
+</html>

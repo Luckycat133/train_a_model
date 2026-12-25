@@ -6,6 +6,14 @@
 
 - 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
 
+## [0.10.33] - 2026-12-26
+
+- 新增现代 PEP 621 零依赖打包配置 `pyproject.toml`（核心运维与评测零外部依赖，提供 `[train]` 与 `[dev]` 可选扩展及 `lingmao` 命令入口）。
+- 新增统一纯标准库命令行入口 `scripts/classical_ops.py`（`lingmao doctor`、`lingmao demo` ~4 ms 端到端 5 阶段合成演练与交互看板生成，以及 `trajectory`/`compare`/`quota`/`inventory`/`validate`/`dashboard` 子命令透传；19 项离线测试通过）。
+- 新增零外部 CDN 交互式 HTML5 训练与评测看板生成器 `scripts/classical_eval/dashboard.py`（`classical-dashboard-v1`，纯 SVG 双域折线图含防重叠横轴刻度与父基线徽章、受控消融与配额卡片、严格 HTML 转义、深浅双色 `color-scheme` 与无障碍响应式表格，保持 `quality_passed=false`；20 项离线测试通过）。
+- 升级中英文首页文档（`README.md`、`README_en.md`），并新增 1080p 演示视频 `docs/assets/demo_showcase.mp4`、GitHub 动图 `docs/assets/demo_showcase.gif` 与零依赖离线交互样本 `docs/assets/sample_dashboard.html`。
+- 冻结活跃 R4d 训练源码、数据与检查点均保持不变；离线演练与单元测试不替代真实 T4 运行或语义质量验收。
+
 ## [0.10.32] - 2026-12-25
 
 - 新增纯标准库 Colab GPU 配额与断连事件账本校验汇总器 `scripts/colab_r4/quota_ledger.py`（`validate_event`、`load_ledger`、`summarize_ledger`、`append_event` 与 `validate`/`summarize`/`append` CLI）：严格区分非限额断连与明确额度拒绝（兼容历史省略 `explicit_limit` 的 JSONL 记录并拒绝矛盾布尔值）、校验真实 T4 设备证据、核查时间戳单调与重入、统计闭合受限观测间隔、未闭合受限时间戳与连续非限额断连计数，始终保持 `fixed_reset_time_known=false` 并支持同目录临时文件原子写入（21 项离线测试通过）。

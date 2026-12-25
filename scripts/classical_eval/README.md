@@ -76,3 +76,8 @@ python -B -m scripts.classical_eval.panels "$ARCHIVE"/shared-*-samples-*.json \
 ## 跨阶段双域里程碑与父基线对照器（`milestone_comparator.py`）
 
 纯标准库实现目标阶段双域验证轨迹与可选冻结父基线的跨阶段对照（`load_receipt`、`compare_milestones`、`render_comparison_markdown`）：自动提取 `runtime_policy`/`runtime`（兼容整型 `cudnn_version`）并在跨运行时（如 cuDNN 漂移）时显式标记 `cross_runtime_reference=true`、`runtime_differences` 与提示，绝不混淆跨运行时对照与同指纹等价；计算相对首点与父基线的双域 PPL/NLL 差值与百分比、最优点（含平局步数决胜）、总体与末段千步归一化斜率、双域背离告警（默认 `0.5%`）与分片 SHA-256 漂移告警，输出带 `comparison_sha256` 且 `quality_passed=false` 的 `classical-milestone-comparison-v1` 与 Markdown 报告。CLI 支持 `--milestones`、`--milestones-dir`、`--parent`、`--output`、`--markdown`、`--fail-on-alert`（独占写入，返回 `0`/`1`/`2`）。
+
+## 零外部依赖交互式 HTML5 看板与统一 CLI（`dashboard.py` & `scripts/classical_ops.py`）
+
+- [dashboard.py](dashboard.py)（`classical-dashboard-v1`）：纯标准库将 `milestone_comparator` 报告及可选配额汇总/消融摘要渲染为单个零 CDN、零外链的 HTML5 页面，内置深浅双色 `color-scheme`、纯 SVG 双域 PPL 折线图（含防重叠刻度与父基线参考徽章）、轻量级悬浮提示、无障碍响应式表格与严格 HTML 转义（恒保 `quality_passed=false`）。
+- [../classical_ops.py](../classical_ops.py)（`lingmao` CLI）：通过 `pyproject.toml` 注册为 `lingmao`，提供 `doctor`、`demo`（~4 ms 跑通 5 阶段合成演练并生成 `dashboard.html`）以及全部核心纯标准库子命令透传。

@@ -1,12 +1,90 @@
 # 灵猫墨韵 | Lingmao Moyun
 
-> **Status: Experimental — Preparing for Archive**
+[简体中文](./README.md) | [English](./README_en.md)
 
-古典中文语言模型训练工程实验。当前目标是保存可复现的工程经验并完成安全收尾，不再提交模型权重，也不把烟雾测试描述成模型质量证明。
+[![Version](https://img.shields.io/badge/version-0.10.33-10b981.svg)](./CHANGELOG.md)
+[![Python](https://img.shields.io/badge/python-3.9%2B-38bdf8.svg)](./pyproject.toml)
+[![Ops%2FEval%20Deps](https://img.shields.io/badge/ops%20%26%20eval%20deps-0%20external%20(pure%20stdlib)-f59e0b.svg)](./pyproject.toml)
+[![Offline%20Tests](https://img.shields.io/badge/offline%20tests-440%2B%20passing-10b981.svg)](./tests/)
+[![License](https://img.shields.io/badge/license-MIT-64748b.svg)](./LICENSE)
+
+**面向古文 126M 从零预训练（From-Scratch Pretraining）的开源实验平台，以及零外部依赖、毫秒级响应的可复现训练运维、双域评测与交互可视化工具套件。**
+
+- **又快又好用**：核心运维、配额账本、跨运行时溯源、双域评测与交互式 HTML5 看板 **零第三方依赖**（纯 Python 3.9+ 标准库），`lingmao demo` 一行命令 **~4 ms** 跑完 5 阶段全流程并生成 28 KB 离线看板。
+- **免费单卡 T4 实战验证**：全套工具在免费 Colab Tesla T4（cuDNN 漂移、小时级断连、严格确定性恢复、受控消融）真实训练中打磨成型，而非纸面 Mock。
+- **科学保守口径**：绝不把烟雾测试或单点 PPL 包装成最终语言质量验收；所有自动化工具恒保 `quality_passed: false`，并在跨 cuDNN 运行时对照时强制标注 `cross_runtime_reference: true`。
+
+---
+
+## 演示预览（18 秒速览：CLI 4.4 ms 全流程 + 零 CDN 交互看板）
+
+![Lingmao Moyun Demo Showcase](./docs/assets/demo_showcase.gif)
+
+> 高清 1080p 视频：[docs/assets/demo_showcase.mp4](./docs/assets/demo_showcase.mp4) · 离线交互看板样本：[docs/assets/sample_dashboard.html](./docs/assets/sample_dashboard.html)（下载后直接浏览器打开，零外部网络请求）。
+
+---
+
+## 3 秒极速体验（无需 GPU / 无需安装 PyTorch）
+
+```bash
+git clone https://github.com/Luckycat133/train_a_model.git
+cd train_a_model
+pip install -e . --no-deps
+
+# 1. 环境自检（<100 ms）
+lingmao doctor
+
+# 2. 一键跑完 5 阶段离线演练 + 生成交互式 HTML5 看板（~4 ms）
+lingmao demo --out-dir ./demo_out
+```
+
+也可免安装直接运行：`python3 -m scripts.classical_ops demo --out-dir ./demo_out`。
+
+| 统一 CLI 子命令 | 功能说明 | 底层模块 |
+| --- | --- | --- |
+| `lingmao doctor` | 极速环境自检与纯标准库工具盘点 | `scripts/classical_ops.py` |
+| `lingmao demo` | 合成 5 阶段端到端演练 + 生成 `dashboard.html` | `scripts/classical_ops.py` |
+| `lingmao trajectory` | 跨里程碑双域 PPL 与面板回归轨迹分析 | `scripts/classical_eval/stage_trajectory.py` |
+| `lingmao compare` | 跨阶段里程碑与父基线对照（含跨 cuDNN 溯源保护） | `scripts/classical_eval/milestone_comparator.py` |
+| `lingmao dashboard` | 生成零 CDN 交互式 SVG 双域折线图与无障碍数据表 | `scripts/classical_eval/dashboard.py` |
+| `lingmao quota` | Colab GPU 配额与非限额断连账本校验汇总 | `scripts/colab_r4/quota_ledger.py` |
+| `lingmao inventory` | 云端检查点完整性盘点与零破坏保留规划（`dry_run=true`） | `scripts/colab_r4/checkpoint_inventory.py` |
+| `lingmao validate` | 回执/清单 Schema 校验与公仓隐私泄漏扫描 | `scripts/colab_r4/receipt_validator.py` |
+
+如需完整 PyTorch 模型训练依赖：
+
+```bash
+pip install -e ".[train]"
+```
+
+---
+
+## 真实 126M 古文基座预训练实绩（免费 Colab T4）
+
+- **架构与数据**：126M 参数从零训练 Transformer（12 层、768 维、12 头、16,539 词表、权值共享），约 7,500 万 token 清洗古文语料。
+- **受控重复抑制消融（200 步 126M 真实 T4 对照）**：`han_local`（`repetition_weight=0.1`）将 5 题面板 4-gram 复读率 `rep4` 从 `1.183%` 降至 **`0.610%`（-48.5%）**，同时旧域 PPL 持平、新域 PPL 小幅改善。
+- **Stage R5 双域验证轨迹（跨 `cuDNN 92900 -> 92400` 隔离权重迁移，14 里程碑 `stage_trajectory` 0 告警）**：
+
+| 阶段里程碑 | 旧域验证 PPL（727,369） | 新域验证 PPL（60,847） | 相对冻结父点（`46.8950 / 250.8551`） | 状态说明 |
+| --- | ---: | ---: | --- | --- |
+| R5 step `200` | `46.9689` | `252.8597` | `+0.0739 / +2.0046` | `han_local` 消融胜出起点 |
+| R5 step `6,000` | `46.3106` | `250.8497` | `-0.5844 / -0.0054` | 首次双域全面超越冻结父点参考线 |
+| R5 step `7,000` | `46.2440` | **`249.3818`** | `-0.6510 / -1.4733` | 新域首次击穿 `250.0`（当前新域最低） |
+| R5 step `13,056` | **`45.9465`** | `249.8305` | **`-0.9485 / -1.0246`** | 旧域首次击穿 `46.0` + 第二遍重破新域 `250.0` |
+
+> 注：上述数字为真实验证集 PPL，跨 cuDNN 版本比较仅供趋势参考；`quality_passed=false`，人工盲评与完整开发集评测独立进行。
+
+---
+
+## 数据抓取与本地 CPU 烟雾训练
 
 数据下载器支持按分类和页数获取 Wiki 内容，按朝代和首数选择诗词。例如 `WikiDownloader(language="zh").download_by_category("唐朝", max_pages=5)` 或 `PoetryDownloader().download_song(max_poems=10)`。诗词上限为 `None` 时读取选定朝代的全部文件，为 `0` 时写入空结果并跳过抓取。
 
 `train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
+
+## 0.10.33 统一 `lingmao` CLI、零依赖交互看板与 1080p 演示视频（2026-12-26）
+
+新增现代 PEP 621 零依赖打包配置 [pyproject.toml](pyproject.toml)、统一命令行入口 [scripts/classical_ops.py](scripts/classical_ops.py)（提供 `lingmao doctor`、`lingmao demo` ~4 ms 5 阶段一键演练及全子命令透传；[离线回归](tests/test_classical_ops_cli.py) 19 项通过）、零外部 CDN 交互式 HTML5 看板生成器 [scripts/classical_eval/dashboard.py](scripts/classical_eval/dashboard.py)（纯 SVG 双域折线图、防重叠刻度、父基线参考徽章、消融/配额卡片与遵循 Modern Web Guidance 的深浅双色及响应式无障碍表格；[离线回归](tests/test_classical_eval_dashboard.py) 20 项通过），并配套生成 1080p 演示视频 [demo_showcase.mp4](docs/assets/demo_showcase.mp4)、动图 [demo_showcase.gif](docs/assets/demo_showcase.gif) 与交互样本 [sample_dashboard.html](docs/assets/sample_dashboard.html)。冻结训练源、数据与检查点未动；离线演示与单元测试不替代真实 T4 运行或语义质量验收。
 
 ## 0.10.32 配额断连账本校验与跨阶段双域里程碑对照（2026-12-25）
 

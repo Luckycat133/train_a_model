@@ -2,6 +2,10 @@
 
 ## 当前维护入口 — 2026-12-13
 
+### 0.10.33 统一 `lingmao` CLI、零依赖交互看板与演示资产
+
+新增 PEP 621 零依赖打包 [pyproject.toml](pyproject.toml)、统一命令行 [scripts/classical_ops.py](scripts/classical_ops.py)（`lingmao doctor`、`lingmao demo` ~4 ms 5 阶段演练与子命令透传，[离线回归](tests/test_classical_ops_cli.py) 19 项通过）、零外部 CDN 交互式 HTML5 看板 [scripts/classical_eval/dashboard.py](scripts/classical_eval/dashboard.py)（[离线回归](tests/test_classical_eval_dashboard.py) 20 项通过）以及 1080p 演示视频/动图与中英文首页重构。冻结训练源/数据/检查点保持不变；离线测试与演练不替代真实 T4 运行或质量验收。
+
 ### 0.10.32 配额断连账本校验与跨阶段双域里程碑对照
 
 新增纯标准库[配额与断连事件账本校验汇总器](scripts/colab_r4/quota_ledger.py)（输出 `t4-quota-summary-v1`，严格区分非限额断连与明确限额、兼容历史省略 `explicit_limit` 记录并支持原子追加，[离线回归](tests/test_colab_quota_ledger.py) 21 项通过）与[跨阶段双域里程碑与父基线对照器](scripts/classical_eval/milestone_comparator.py)（输出 `classical-milestone-comparison-v1`，支持 `runtime_policy`/整型 `cudnn_version` 跨运行时漂移标记、千步斜率与双域背离告警，[离线回归](tests/test_classical_eval_milestone_comparator.py) 21 项通过）。冻结训练源/数据/检查点保持不变；离线测试不替代真实 T4 运行或质量验收。
