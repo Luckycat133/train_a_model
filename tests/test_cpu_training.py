@@ -143,7 +143,7 @@ def test_causal_sliding_window_and_boolean_key_mask_keep_only_allowed_past(use_s
 
 
 def test_usable_model_checkpoint_formats_round_trip(tmp_path):
-    from train_usable_model import generate_text, load_model, train_model as train_usable_model
+    from scripts.train_usable_model import generate_text, load_model, train_model as train_usable_model
 
     train_file = tmp_path / "sample.jsonl"
     train_file.write_text('{"text":"甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳"}\n', encoding="utf-8")

@@ -15,7 +15,7 @@ import pytest
 
 @pytest.fixture
 def test_files():
-    from test.test_tokenizer import setup_test_environment, cleanup_test_environment
+    from tests.test_tokenizer import setup_test_environment, cleanup_test_environment
 
     test_dir, paths = setup_test_environment(dry_run=True)
     try:
@@ -26,7 +26,7 @@ def test_files():
 
 @pytest.fixture
 def test_dir():
-    from test.test_train_model import setup_test_environment, cleanup_test_environment
+    from tests.test_train_model import setup_test_environment, cleanup_test_environment
 
     directory = setup_test_environment()
     try:

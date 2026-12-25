@@ -22,15 +22,36 @@ except ImportError:
     print("请安装依赖: pip install pyyaml tqdm")
     sys.exit(1)
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('merge_data.log', encoding='utf-8'),
-        logging.StreamHandler(sys.stdout)
-    ]
-)
 logger = logging.getLogger(__name__)
+
+
+def _resolve_log_path(filename: str) -> str:
+    log_path = Path(filename)
+    if not log_path.is_absolute():
+        log_path = Path(__file__).resolve().parent.parent / log_path
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    return str(log_path)
+
+
+def _configure_logging(log_filename: str = "merge_data.log") -> None:
+    root_logger = logging.getLogger()
+    log_path = Path(_resolve_log_path(log_filename))
+    if not root_logger.handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            handlers=[logging.StreamHandler(sys.stdout)],
+        )
+    resolved_log_path = log_path.resolve()
+    has_file_handler = any(
+        isinstance(h, logging.FileHandler)
+        and Path(getattr(h, 'baseFilename', '')).resolve() == resolved_log_path
+        for h in root_logger.handlers
+    )
+    if not has_file_handler:
+        file_handler = logging.FileHandler(resolved_log_path, encoding='utf-8')
+        file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+        root_logger.addHandler(file_handler)
 
 
 def _unique_json_object(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
@@ -127,9 +148,26 @@ class DataMerger:
         merged = []
         total_ratio = sum(ratios.values())
 
+        if total_ratio <= 0:
+            return merged
+
         if total_ratio > 1.0:
             logger.warning(f"比例总和 {total_ratio} 超过 1.0，将进行归一化")
             ratios = {k: v / total_ratio for k, v in ratios.items()}
+            total_ratio = 1.0
+
+        if total_target is not None:
+            if total_target < 0:
+                raise ValueError("total_target 不能为负数")
+            if total_target == 0:
+                for category, ratio in ratios.items():
+                    if category in category_data:
+                        self.category_stats[category] = {
+                            'original': len(category_data[category]),
+                            'sampled': 0,
+                            'ratio': ratio,
+                        }
+                return merged
 
         for category, ratio in ratios.items():
             if category not in category_data:
@@ -137,7 +175,16 @@ class DataMerger:
                 continue
 
             category_items = category_data[category]
-            sampled_items = self.sample_by_ratio(category_items, ratio / sum(ratios.values()))
+            effective_ratio = ratio if total_ratio == 1.0 else ratio / total_ratio
+            if total_target is not None:
+                sample_size = min(len(category_items), int(total_target * effective_ratio))
+                sampled_items = (
+                    category_items.copy()
+                    if sample_size >= len(category_items)
+                    else random.sample(category_items, sample_size)
+                )
+            else:
+                sampled_items = self.sample_by_ratio(category_items, effective_ratio)
 
             merged.extend(sampled_items)
             self.category_stats[category] = {
@@ -155,6 +202,9 @@ class DataMerger:
     ) -> List[Dict]:
         """创建均衡数据集"""
         merged = []
+
+        if not category_data:
+            return merged
 
         if samples_per_category is None:
             min_size = min(len(items) for items in category_data.values())
@@ -237,6 +287,7 @@ def main():
     parser.add_argument('--ratios', nargs='+', help='手动指定比例，格式: category:ratio')
 
     args = parser.parse_args()
+    _configure_logging('merge_data.log')
 
     logger.info("=" * 60)
     logger.info("灵猫墨韵 - 数据合并工具")

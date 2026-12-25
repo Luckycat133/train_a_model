@@ -1,5 +1,7 @@
 # 灵猫模型推理 (Lingmao Moyun Inference)
 
+> **Legacy Reference**: Canonical archive boundaries, smoke commands, and current audit status live in [README.md](./README.md) and [EXPERIMENT_REPORT.md](./EXPERIMENT_REPORT.md). Note that default inference/API docs reference historical `model_weights/best_model_v0.4.pt` checkpoints; new `.pt`/`.pth`/`.ckpt` weights are not tracked in Git.
+
 本模块提供了灵猫语言模型的推理功能，包括命令行工具和 FastAPI 服务器。
 
 ## 功能特性
@@ -31,7 +33,7 @@ pip install -r api/requirements.txt
 ### 基本用法
 
 ```bash
-python generate.py --prompt "床前明月光"
+python scripts/generate.py --prompt "床前明月光"
 ```
 
 ### 参数说明
@@ -55,19 +57,19 @@ python generate.py --prompt "床前明月光"
 #### 普通生成
 
 ```bash
-python generate.py --prompt "床前明月光" --max_length 50 --temperature 0.7
+python scripts/generate.py --prompt "床前明月光" --max_length 50 --temperature 0.7
 ```
 
 #### 流式输出
 
 ```bash
-python generate.py --prompt "床前明月光" --stream
+python scripts/generate.py --prompt "床前明月光" --stream
 ```
 
 #### 使用更高的随机性
 
 ```bash
-python generate.py --prompt "床前明月光" --temperature 1.0 --top_p 0.95
+python scripts/generate.py --prompt "床前明月光" --temperature 1.0 --top_p 0.95
 ```
 
 ## API 服务器使用
@@ -195,7 +197,7 @@ for line in response.iter_lines():
 ### 导入和初始化
 
 ```python
-from generate import (
+from scripts.generate import (
     load_model,
     load_tokenizer,
     GenerationConfig,
@@ -270,7 +272,8 @@ for text in generate_stream(model, tokenizer, "床前明月光", config, device=
 
 ```
 .
-├── generate.py              # 推理主程序
+├── scripts/
+│   └── generate.py          # 推理主程序
 ├── api/
 │   ├── server.py            # FastAPI 服务器
 │   └── requirements.txt     # API 依赖

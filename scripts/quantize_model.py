@@ -99,29 +99,26 @@ def parse_args():
 def load_model(model_path, vocab_size, device):
     """加载预训练模型"""
     print(f"Loading model from {model_path}...")
-    
-    # 创建模型架构
-    model = SimpleTransformer(
-        vocab_size=vocab_size,
-        d_model=DEFAULT_D_MODEL,
-        nhead=DEFAULT_NHEAD,
-        num_layers=DEFAULT_NUM_LAYERS,
-        dim_feedforward=DEFAULT_DIM_FEEDFORWARD,
-        dropout=DEFAULT_DROPOUT,
-        max_len=DEFAULT_MAX_LEN,
-        mode='modern',
-    )
-    
-    # 加载权重
+
     checkpoint = torch.load(model_path, map_location=device, weights_only=True)
-    if 'model_state_dict' in checkpoint:
-        model.load_state_dict(checkpoint['model_state_dict'])
-    else:
-        model.load_state_dict(checkpoint)
-    
+    state_dict = checkpoint['model_state_dict'] if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint else checkpoint
+    ckpt_cfg = checkpoint.get('model_config', {}) if isinstance(checkpoint, dict) else {}
+
+    model = SimpleTransformer(
+        vocab_size=ckpt_cfg.get('vocab_size', vocab_size),
+        d_model=ckpt_cfg.get('d_model', DEFAULT_D_MODEL),
+        nhead=ckpt_cfg.get('nhead', DEFAULT_NHEAD),
+        num_layers=ckpt_cfg.get('num_layers', DEFAULT_NUM_LAYERS),
+        dim_feedforward=ckpt_cfg.get('dim_feedforward', DEFAULT_DIM_FEEDFORWARD),
+        dropout=ckpt_cfg.get('dropout', DEFAULT_DROPOUT),
+        max_len=ckpt_cfg.get('max_len', DEFAULT_MAX_LEN),
+        mode=ckpt_cfg.get('mode', 'modern'),
+    )
+    model.load_state_dict(state_dict)
+
     model.to(device)
     model.eval()
-    
+
     print("Model loaded successfully!")
     return model
 
@@ -174,8 +171,10 @@ def main():
     if args.activation_aware:
         print("\nCollecting activations...")
         if args.dataset_path:
-            # 这里应该加载真实数据集，暂时使用 dummy 数据
-            print(f"Warning: Using dummy dataset. Real dataset at {args.dataset_path} not implemented yet.")
+            dataset_path = Path(args.dataset_path)
+            if not dataset_path.exists():
+                raise FileNotFoundError(f"Dataset path not found: {args.dataset_path}")
+            print(f"Warning: Using dummy dataset. Real dataset loading for {args.dataset_path} not implemented yet.")
         dataloader = create_dummy_dataloader(args.vocab_size)
         activations = collect_activations(model, dataloader, num_samples=8, device=device)
         print(f"Collected activations from {len(activations)} layers")

@@ -288,7 +288,7 @@ def train_model(
 
 def load_model(model_path, tokenizer_path=None):
     """Load trained model."""
-    checkpoint = torch.load(model_path, map_location="cpu")
+    checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
     config = checkpoint["model_config"]
     
     model = SimpleTransformer(

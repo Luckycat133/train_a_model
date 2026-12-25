@@ -170,6 +170,7 @@ class ExperimentTracker:
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=5,
             )
             return result.stdout.strip() if result.returncode == 0 else None
         except Exception:

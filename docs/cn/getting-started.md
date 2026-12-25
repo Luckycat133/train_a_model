@@ -21,7 +21,7 @@ pip install -r requirements.txt
 训练前先生成分词器：
 
 ```bash
-python tokenizer.py --data dataset/ --output tokenizer.json
+python scripts/tokenizer.py --data dataset/ --output tokenizer.json
 ```
 
 ## 训练
@@ -33,11 +33,11 @@ python -m src.run --config config/default.yaml --epochs 10
 ## 文本生成
 
 ```bash
-python generate.py --checkpoint model_weights/best_model.pt --prompt "春眠不觉晓"
+python scripts/generate.py --checkpoint model_weights/best_model.pt --prompt "春眠不觉晓"
 ```
 
 ## 测试
 
 ```bash
-pytest test/
+pytest tests/
 ```

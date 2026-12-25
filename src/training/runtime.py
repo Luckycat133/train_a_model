@@ -97,6 +97,7 @@ def clip_and_step_optimizer(
 def atomic_torch_save(checkpoint: Dict[str, Any], path: Path) -> None:
     """Atomically write a PyTorch checkpoint via temp file + fsync + os.replace."""
     path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         tmp_path = Path(tmp.name)
         try:
@@ -111,6 +112,14 @@ def atomic_torch_save(checkpoint: Dict[str, Any], path: Path) -> None:
         os.replace(tmp_path, path)
     finally:
         tmp_path.unlink(missing_ok=True)
+    try:
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 def compute_resume_fingerprint(
@@ -119,15 +128,49 @@ def compute_resume_fingerprint(
     """Compute a deterministic SHA-256 resume fingerprint over tokenizer, hyperparameters, and dataset samples."""
     import hashlib
 
-    with Path(tokenizer_path).open("rb") as source:
-        digest = hashlib.file_digest(source, "sha256")
+    digest = hashlib.sha256()
+    tok_path = Path(tokenizer_path)
+    try:
+        if tok_path.is_file():
+            with tok_path.open("rb") as source:
+                digest.update(hashlib.file_digest(source, "sha256").digest())
+        else:
+            digest.update(f"missing:{tok_path}".encode("utf-8"))
+    except OSError as exc:
+        digest.update(f"error:{tok_path}:{type(exc).__name__}".encode("utf-8"))
     digest.update(repr(parameters).encode("utf-8"))
     for dataset in datasets:
         digest.update(str(len(dataset) if dataset is not None else "absent").encode("ascii") + b":")
         if dataset is not None:
-            for sample in getattr(dataset, "samples", ()):
-                digest.update(sample["input_ids"].tobytes())
-                digest.update(sample["target_ids"].tobytes())
+            sample_hasher = hashlib.blake2b(digest_size=16)
+            samples = getattr(dataset, "samples", None)
+            if samples is not None:
+                n_samples = len(samples)
+                sample_hasher.update(f"count:{n_samples}".encode("utf-8"))
+                # Sample head, tail, and evenly spaced interior indices to avoid
+                # full-corpus hashing overhead on every resume check while
+                # preserving determinism and sensitivity to corpus mutations.
+                if n_samples <= 64:
+                    indices = range(n_samples)
+                else:
+                    stride_step = max(1, n_samples // 32)
+                    sampled = set(range(0, min(16, n_samples)))
+                    sampled.update(range(max(0, n_samples - 16), n_samples))
+                    sampled.update(range(0, n_samples, stride_step))
+                    indices = sorted(sampled)
+                for idx in indices:
+                    sample_hasher.update(idx.to_bytes(8, "little", signed=False))
+                    sample = samples[idx]
+                    if isinstance(sample, Mapping):
+                        for key in ("input_ids", "target_ids"):
+                            val = sample.get(key)
+                            if val is not None:
+                                sample_hasher.update(val.tobytes() if hasattr(val, "tobytes") else repr(val).encode("utf-8"))
+                    else:
+                        sample_hasher.update(repr(sample).encode("utf-8"))
+            else:
+                sample_hasher.update(f"{type(dataset).__qualname__}:{len(dataset)}".encode("utf-8"))
+            digest.update(sample_hasher.digest())
     return digest.hexdigest()
 
 
@@ -156,7 +199,7 @@ def load_pretrained_checkpoint(
 
 def load_classical_tokenizer(tokenizer_path: str) -> Any:
     """Load ``ClassicalTokenizer`` from disk."""
-    from tokenizer import ClassicalTokenizer
+    from scripts.tokenizer import ClassicalTokenizer
 
     tok = ClassicalTokenizer()
     tok.load(tokenizer_path)

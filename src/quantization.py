@@ -14,6 +14,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional, Tuple, List
 from dataclasses import dataclass
+import logging
+import warnings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -120,7 +124,23 @@ class AWQLinear(nn.Module):
             input_activations: 激活值样本，用于激活感知量化
         """
         out_features, in_features = weight.shape
-        
+        if out_features != self.out_features or in_features != self.in_features:
+            warnings.warn(
+                f"Weight shape {(out_features, in_features)} does not match expected "
+                f"{(self.out_features, self.in_features)}; resizing buffers",
+                UserWarning,
+                stacklevel=2,
+            )
+            self.out_features = out_features
+            self.in_features = in_features
+            self.num_groups = (in_features + self.group_size - 1) // self.group_size
+            self.register_buffer('qweight', torch.empty((out_features, in_features), dtype=torch.int8, device=weight.device))
+            self.register_buffer('scales', torch.empty((out_features, self.num_groups), dtype=torch.float32, device=weight.device))
+            if self.config.has_zero_point:
+                self.register_buffer('zero_points', torch.empty((out_features, self.num_groups), dtype=torch.int8, device=weight.device))
+            if self.bias is not None:
+                self.register_buffer('bias', torch.empty(out_features, dtype=torch.float32, device=weight.device))
+
         # 计算缩放因子
         if input_activations is not None and len(input_activations) > 0:
             scales = self._compute_activation_aware_scales(weight, input_activations)
@@ -168,7 +188,21 @@ class AWQLinear(nn.Module):
     def _compute_activation_aware_scales(self, weight: torch.Tensor, input_activations: List[torch.Tensor]) -> torch.Tensor:
         """激活感知缩放因子计算 - AWQ 的核心"""
         _, in_features = weight.shape
-        all_acts = torch.cat([act.view(-1, in_features) for act in input_activations], dim=0)
+        if not input_activations:
+            return self._compute_group_scales(weight)
+        normalized = []
+        for act in input_activations:
+            if act.shape[-1] != in_features:
+                logger.debug(
+                    "Skipping activation tensor with feature dim %d != weight in_features %d",
+                    act.shape[-1],
+                    in_features,
+                )
+                continue
+            normalized.append(act.reshape(-1, in_features).to(device=weight.device, dtype=torch.float32))
+        if not normalized:
+            return self._compute_group_scales(weight)
+        all_acts = torch.cat(normalized, dim=0)
         act_importance = all_acts.abs().mean(dim=0)
         weighted_weight = weight * act_importance.unsqueeze(0)
         return self._compute_group_scales(weighted_weight)
@@ -320,15 +354,16 @@ def collect_activations(
                     act = output[0]
                 else:
                     act = output
-                activations[name].append(act.detach().cpu())
+                if isinstance(act, torch.Tensor):
+                    activations[name].append(act.detach().cpu())
         return hook
-    
+
     # 为所有线性层注册钩子
     for name, module in model.named_modules():
         if isinstance(module, nn.Linear):
             hook = module.register_forward_hook(make_hook(name))
             hooks.append(hook)
-    
+
     # 前向传播收集激活
     model.eval()
     samples_collected = 0
@@ -339,24 +374,36 @@ def collect_activations(
                 if samples_collected >= num_samples:
                     break
 
+                did_forward = False
+                batch_samples = 1
                 # 处理批次
                 if isinstance(batch, dict):
                     input_ids = batch.get('input_ids')
                     if input_ids is not None:
-                        if device:
-                            input_ids = input_ids.to(device)
-                        model(input_ids)
+                        if isinstance(input_ids, torch.Tensor):
+                            batch_samples = input_ids.shape[0] if input_ids.ndim > 0 else 1
+                            if device:
+                                input_ids = input_ids.to(device)
+                            model(input_ids)
+                            did_forward = True
                 elif isinstance(batch, torch.Tensor):
+                    batch_samples = batch.shape[0] if batch.ndim > 0 else 1
                     if device:
                         batch = batch.to(device)
                     model(batch)
-                elif isinstance(batch, list) and len(batch) > 0:
-                    # 处理列表批次
-                    if device:
-                        batch = [b.to(device) for b in batch]
-                    model(batch[0])
+                    did_forward = True
+                elif isinstance(batch, (list, tuple)) and len(batch) > 0:
+                    # 处理列表/元组批次
+                    first = batch[0]
+                    if isinstance(first, torch.Tensor):
+                        batch_samples = first.shape[0] if first.ndim > 0 else 1
+                        if device:
+                            first = first.to(device)
+                        model(first)
+                        did_forward = True
 
-                samples_collected += 1
+                if did_forward:
+                    samples_collected += min(batch_samples, num_samples - samples_collected)
     finally:
         # 移除钩子
         for hook in hooks:

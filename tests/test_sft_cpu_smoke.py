@@ -8,7 +8,7 @@ import torch
 from src.model import ModernAttention, MultiHeadLatentAttention
 from src.trainer import train_model
 from src.training.sft_trainer import InstructionResponseDataset, SFTConfig, SFTTrainer
-from tokenizer import ClassicalTokenizer
+from scripts.tokenizer import ClassicalTokenizer
 
 ROOT = Path(__file__).resolve().parents[1]
 TOKENIZER = ROOT / "tokenizer.json"

@@ -17,33 +17,37 @@ from datetime import datetime
 import logging
 import fnmatch
 
-# 设置日志记录
-# 设置文件日志 - 保留完整信息
-log_dir = Path("logs")
-log_dir.mkdir(exist_ok=True, parents=True)
-log_file = log_dir / f"cleanup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
-
-# 配置基础日志
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S',
-    handlers=[
-        logging.FileHandler(log_file, encoding="utf-8")
-    ]
-)
-
-# 获取日志记录器
-logger = logging.getLogger("cleanup")
-
-# 添加控制台处理器 - 仅显示消息内容
-console_handler = logging.StreamHandler()
-console_handler.setLevel(logging.INFO)
-console_handler.setFormatter(logging.Formatter("%(message)s"))
-logger.addHandler(console_handler)
-
 # 项目根目录（绝对路径）
 PROJECT_ROOT = Path(__file__).resolve().parent
+
+# 日志记录器（延迟初始化文件处理器，避免导入时创建目录或文件）
+logger = logging.getLogger("cleanup")
+_logging_configured = False
+
+
+def _ensure_logging_configured(log_dir_override=None) -> None:
+    """按需配置日志目录、文件处理器与控制台处理器。"""
+    global _logging_configured
+    if _logging_configured:
+        return
+    log_dir = Path(log_dir_override) if log_dir_override is not None else (PROJECT_ROOT / "logs")
+    log_dir.mkdir(exist_ok=True, parents=True)
+    log_file = log_dir / f"cleanup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+
+    logger.setLevel(logging.INFO)
+    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler.setLevel(logging.INFO)
+    file_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+    logger.addHandler(file_handler)
+
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(logging.INFO)
+    console_handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(console_handler)
+    _logging_configured = True
+
+# 共享排除目录集合
+EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".tox", "venv", ".venv", "node_modules"}
 
 # 安全文件列表 - 这些文件/目录不会被删除
 PROTECTED_FILES = {
@@ -97,15 +101,25 @@ def format_size(size_bytes):
     return f"{size_bytes:.2f} {size_names[i]}"
 
 def get_dir_size(path):
-    """获取目录的总大小"""
+    """获取目录的总大小（跳过符号链接以避免环路）"""
     path = validate_path(Path(path))
     total = 0
+    visited = set()
     with os.scandir(path) as it:
         for entry in it:
-            if entry.is_file():
-                total += entry.stat().st_size
-            elif entry.is_dir():
-                total += get_dir_size(entry.path)
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_file(follow_symlinks=False):
+                    total += entry.stat(follow_symlinks=False).st_size
+                elif entry.is_dir(follow_symlinks=False):
+                    real_entry = os.path.realpath(entry.path)
+                    if real_entry in visited:
+                        continue
+                    visited.add(real_entry)
+                    total += get_dir_size(entry.path)
+            except OSError:
+                continue
     return total
 
 def scan_large_files(min_size_mb=100, include_dirs=None, exclude_patterns=None):
@@ -121,10 +135,9 @@ def scan_large_files(min_size_mb=100, include_dirs=None, exclude_patterns=None):
     # 转换排除模式为正则表达式
     exclude_regex = [re.compile(fnmatch.translate(pattern)) for pattern in exclude_patterns]
     
-    EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".tox", "venv", ".venv", "node_modules"}
     for directory in include_dirs:
         dir_path = validate_path(Path(directory))
-        for root, dirs, files in os.walk(dir_path):
+        for root, dirs, files in os.walk(dir_path, followlinks=False):
             # Filter out excluded directories in-place (prunes traversal)
             dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS]
 
@@ -232,10 +245,14 @@ def safe_rmtree(path: Path) -> None:
     shutil.rmtree(validated_path)
 
 def safe_rename(src: Path, dst: Path) -> None:
-    """安全重命名/移动文件"""
+    """安全重命名/移动文件（防 TOCTOU 与目标覆盖）"""
     validated_src = validate_path(src)
     validated_dst = validate_path(dst)
-    validated_src.rename(validated_dst)
+    if validated_src.is_symlink() or not validated_src.is_file():
+        raise ValueError(f"源文件不是常规文件或为符号链接: {src}")
+    if validated_dst.exists() or validated_dst.is_symlink():
+        raise FileExistsError(f"目标文件已存在，拒绝覆盖: {dst}")
+    os.replace(validated_src, validated_dst)
 
 def cleanup_temp_files(min_size_mb=100, dry_run=False, force=False):
     """清理临时文件"""
@@ -345,16 +362,21 @@ def cleanup_large_logs(max_log_size_mb=50, log_keep_count=5, dry_run=False):
     
     # 按子目录分组处理日志
     for subdir in logs_dir.glob("**/"):
-        if not subdir.is_dir():
+        if not subdir.is_dir() or subdir.is_symlink():
             continue
-            
-        log_files = list(subdir.glob("*.log"))
+
+        log_files = [p for p in subdir.glob("*.log") if not p.is_symlink() and p.is_file()]
         # 先处理大型日志
         for log_file in log_files:
             if not is_safe_path(log_file):
                 continue
-                
-            size = log_file.stat().st_size
+            try:
+                st = log_file.lstat()
+                if not os.path.isfile(log_file) or st.st_nlink != 1:
+                    continue
+                size = st.st_size
+            except OSError:
+                continue
             if size > max_log_size_mb * 1024 * 1024:
                 logger.info(f"找到大型日志文件: {log_file} ({format_size(size)})")
                 if not dry_run:
@@ -365,18 +387,24 @@ def cleanup_large_logs(max_log_size_mb=50, log_keep_count=5, dry_run=False):
                         count += 1
                     except Exception as e:
                         logger.error(f"删除 {log_file} 时出错: {e}")
-        
+
         # 然后只保留最近的几个日志文件
-        log_files = list(subdir.glob("*.log"))
-        if len(log_files) > log_keep_count:
-            # 按修改时间排序
-            log_files.sort(key=lambda x: x.stat().st_mtime, reverse=True)
-            # 保留最新的几个
-            for log_file in log_files[log_keep_count:]:
+        remaining = [p for p in subdir.glob("*.log") if not p.is_symlink() and p.is_file()]
+        if len(remaining) > log_keep_count:
+            def _safe_mtime(p: Path) -> float:
+                try:
+                    return p.lstat().st_mtime
+                except OSError:
+                    return 0.0
+            remaining.sort(key=_safe_mtime, reverse=True)
+            for log_file in remaining[log_keep_count:]:
                 if not is_safe_path(log_file):
                     continue
-                    
-                size = log_file.stat().st_size
+                try:
+                    st = log_file.lstat()
+                    size = st.st_size
+                except OSError:
+                    continue
                 logger.info(f"删除旧日志文件: {log_file} ({format_size(size)})")
                 if not dry_run:
                     try:
@@ -493,13 +521,11 @@ def analyze_space_usage(min_size_mb=10, top_count=20):
     print("空间使用情况分析")
     print("=" * 60)
     
-    EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".tox", "venv", ".venv", "node_modules"}
-    
     # 分析根目录大小
     root_dirs = []
     for item in os.listdir(PROJECT_ROOT):
         item_path = PROJECT_ROOT / item
-        if item_path.is_dir():
+        if item_path.is_dir() and not item_path.is_symlink():
             try:
                 size = get_dir_size(item_path)
                 root_dirs.append((item_path, size))
@@ -524,7 +550,7 @@ def analyze_space_usage(min_size_mb=10, top_count=20):
     # 分析不同类型的文件
     print("\n按文件类型的空间使用:")
     file_types = {}
-    for root, dirs, files in os.walk(PROJECT_ROOT):
+    for root, dirs, files in os.walk(PROJECT_ROOT, followlinks=False):
         dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS]
         for file in files:
             try:

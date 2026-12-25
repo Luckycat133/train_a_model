@@ -42,7 +42,7 @@ def create_mock_tokenizer_file(file_path):
 # 测试 GenerationConfig
 def test_generation_config():
     """测试 GenerationConfig 数据类"""
-    from generate import GenerationConfig
+    from scripts.generate import GenerationConfig
     
     # 测试默认配置
     config = GenerationConfig()
@@ -69,7 +69,7 @@ def test_generation_config():
 # 测试 SimpleTokenizer 类
 def test_simple_tokenizer():
     """测试 SimpleTokenizer 类"""
-    from generate import SimpleTokenizer
+    from scripts.generate import SimpleTokenizer
     
     # 创建测试用的词汇表
     mock_tokenizer_data = {
@@ -104,7 +104,7 @@ def test_simple_tokenizer():
 # 测试加载函数
 def test_load_tokenizer():
     """测试 load_tokenizer 函数"""
-    from generate import load_tokenizer
+    from scripts.generate import load_tokenizer
     
     # 创建临时文件
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", encoding="utf-8", delete=False) as f:
@@ -131,7 +131,7 @@ def test_load_tokenizer():
 def test_apply_sampling():
     """测试 apply_sampling 函数"""
     import torch
-    from generate import apply_sampling
+    from scripts.generate import apply_sampling
     
     # 创建模拟的 logits
     batch_size = 2
@@ -157,7 +157,7 @@ def test_apply_sampling():
 # 测试 Trie 数据结构
 def test_trie():
     """测试 Trie 数据结构"""
-    from generate import Trie
+    from scripts.generate import Trie
     
     trie = Trie()
     
@@ -178,7 +178,7 @@ def test_trie():
 # 测试设置日志
 def test_setup_logger():
     """测试 setup_logger 函数"""
-    from generate import setup_logger
+    from scripts.generate import setup_logger
     
     # 这个测试只是确保函数不会抛出异常
     logger = setup_logger()

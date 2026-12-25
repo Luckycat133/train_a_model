@@ -55,6 +55,7 @@ class DataDownloader:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.chunk_size = chunk_size
+        self._session_lock = threading.Lock()
         self.session = requests.Session()
         self.session.headers.update({
             'User-Agent': 'LingmaoMoYun-DataDownloader/1.0'
@@ -66,7 +67,8 @@ class DataDownloader:
 
     def close(self) -> None:
         """Close underlying HTTP session."""
-        self.session.close()
+        with self._session_lock:
+            self.session.close()
 
     def __enter__(self):
         return self
@@ -84,13 +86,33 @@ class DataDownloader:
                 logger.warning(f"无法加载断点文件: {e}")
         return {}
 
-    def _save_checkpoint(self):
-        """保存断点续传信息"""
+    def _save_checkpoint(self) -> bool:
+        """原子保存断点续传信息（调用方须持有 _checkpoint_lock）。"""
+        tmp_path: Optional[str] = None
         try:
-            with open(self.checkpoint_file, 'w', encoding='utf-8') as f:
-                json.dump(self.checkpoint, f, indent=2, ensure_ascii=False)
-        except Exception as e:
+            fd, tmp_path = tempfile.mkstemp(
+                dir=str(self.output_dir),
+                prefix=".download_checkpoint_",
+                suffix=".tmp",
+            )
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump(self.checkpoint, f, indent=2, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, self.checkpoint_file)
+                tmp_path = None
+                return True
+            except Exception:
+                if tmp_path is not None and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                raise
+        except (OSError, TypeError, ValueError) as e:
             logger.error(f"无法保存断点文件: {e}")
+            return False
 
     def _get_file_hash(self, file_path: Path, algorithm: str = 'sha256') -> str:
         """计算文件哈希值"""
@@ -176,7 +198,8 @@ class DataDownloader:
                 return True, output_path
 
         try:
-            response = self.session.get(url, stream=True, timeout=60)
+            with self._session_lock:
+                response = self.session.get(url, stream=True, timeout=60)
             response.raise_for_status()
 
             total_size = int(response.headers.get('content-length', 0))
@@ -232,8 +255,6 @@ class DataDownloader:
 
         except requests.exceptions.RequestException as e:
             logger.error(f"下载失败 [{filename}]: {e}")
-            if output_path.exists():
-                output_path.unlink()
             return False, ""
 
     def download_multiple(

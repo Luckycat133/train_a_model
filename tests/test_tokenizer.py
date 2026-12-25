@@ -32,7 +32,7 @@ logger = logging.getLogger("分词器测试")
 
 # 导入分词器组件
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-from tokenizer import ClassicalTokenizer
+from scripts.tokenizer import ClassicalTokenizer
 try:
     from tokenizers import Tokenizer
     from tokenizers.models import BPE
@@ -379,7 +379,7 @@ def check_basic_functionality(test_files, dry_run=False):
             test_texts.append("落霞与孤鹜齐飞")
             # train() is a documented no-op. Exercise the actual character-vocab
             # builder and save/load contract before testing known-text round trips.
-            from build_tokenizer import build_tokenizer_from_data
+            from scripts.build_tokenizer import build_tokenizer_from_data
             fixture_path = test_files["small_corpus_path"].parent / "roundtrip.jsonl"
             fixture_path.write_text("".join(
                 json.dumps({"text": text}, ensure_ascii=False) + "\n" for text in test_texts

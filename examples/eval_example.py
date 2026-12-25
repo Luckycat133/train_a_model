@@ -155,7 +155,7 @@ def evaluate_model(
     tok = None
     if os.path.exists(tokenizer_path):
         try:
-            from tokenizer import ClassicalTokenizer
+            from scripts.tokenizer import ClassicalTokenizer
             tok = ClassicalTokenizer()
             tok.load(tokenizer_path)
             logger.info(f"Tokenizer loaded: {len(tok.token_to_id)} tokens")
@@ -249,7 +249,7 @@ def evaluate_generation(
     tok = None
     if os.path.exists(tokenizer_path):
         try:
-            from tokenizer import ClassicalTokenizer
+            from scripts.tokenizer import ClassicalTokenizer
             tok = ClassicalTokenizer()
             tok.load(tokenizer_path)
         except Exception as e:

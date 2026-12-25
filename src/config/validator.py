@@ -120,6 +120,85 @@ def _make_fallback_schema_class(
 
 
 try:
+    from src.config._defaults import (
+        DEFAULT_ACCUMULATION_STEPS as _DEFAULT_ACCUMULATION_STEPS,
+        DEFAULT_BATCH_SIZE as _DEFAULT_BATCH_SIZE,
+        DEFAULT_CHECKPOINT_EVERY as _DEFAULT_CHECKPOINT_EVERY,
+        DEFAULT_CONTEXT_LENGTH as _DEFAULT_CONTEXT_LENGTH,
+        DEFAULT_D_MODEL as _DEFAULT_D_MODEL,
+        DEFAULT_DIM_FEEDFORWARD as _DEFAULT_DIM_FEEDFORWARD,
+        DEFAULT_DROPOUT as _DEFAULT_DROPOUT,
+        DEFAULT_EPOCHS as _DEFAULT_EPOCHS,
+        DEFAULT_LEARNING_RATE as _DEFAULT_LEARNING_RATE,
+        DEFAULT_MAX_CHUNKS as _DEFAULT_MAX_CHUNKS,
+        DEFAULT_MAX_GRAD_NORM as _DEFAULT_MAX_GRAD_NORM,
+        DEFAULT_MAX_LEN as _DEFAULT_MAX_LEN,
+        DEFAULT_NHEAD as _DEFAULT_NHEAD,
+        DEFAULT_NUM_LAYERS as _DEFAULT_NUM_LAYERS,
+        DEFAULT_STRIDE as _DEFAULT_STRIDE,
+        DEFAULT_VOCAB_SIZE as _DEFAULT_VOCAB_SIZE,
+        DEFAULT_WEIGHT_DECAY as _DEFAULT_WEIGHT_DECAY,
+        GRADIENT_CHECKPOINTING_CHUNKS as _GRADIENT_CHECKPOINTING_CHUNKS,
+        GRADIENT_CHECKPOINTING_RATIO as _GRADIENT_CHECKPOINTING_RATIO,
+        HEAD_DIM as _HEAD_DIM,
+        LABEL_SMOOTHING as _LABEL_SMOOTHING,
+        MEMMAP_THRESHOLD as _MEMMAP_THRESHOLD,
+        MIN_LR_RATIO as _MIN_LR_RATIO,
+        MLA_LATENT_DIM as _MLA_LATENT_DIM,
+        MLA_NUM_LATENT_HEADS as _MLA_NUM_LATENT_HEADS,
+        NUM_KV_HEADS as _NUM_KV_HEADS,
+        SAMPLE_ARRAY_INIT_SIZE as _SAMPLE_ARRAY_INIT_SIZE,
+        SWA_WINDOW_SIZE as _SWA_WINDOW_SIZE,
+        TOTAL_TRAINING_STEPS as _TOTAL_TRAINING_STEPS,
+        USE_CHECKPOINT as _USE_CHECKPOINT,
+        USE_COMPILE as _USE_COMPILE,
+        USE_MLA as _USE_MLA,
+        USE_SLIDING_WINDOW as _USE_SLIDING_WINDOW,
+        USE_WEIGHT_TYING as _USE_WEIGHT_TYING,
+        VERSION as _DEFAULT_VERSION,
+        WARMUP_STEPS as _WARMUP_STEPS,
+        BATCH_LOAD_SIZE as _BATCH_LOAD_SIZE,
+    )
+except Exception:
+    _DEFAULT_VERSION = "0.1.0"
+    _DEFAULT_D_MODEL = 768
+    _DEFAULT_NHEAD = 12
+    _DEFAULT_NUM_LAYERS = 12
+    _DEFAULT_DIM_FEEDFORWARD = 3072
+    _DEFAULT_DROPOUT = 0.1
+    _DEFAULT_MAX_LEN = 1024
+    _DEFAULT_VOCAB_SIZE = 30000
+    _NUM_KV_HEADS = None
+    _HEAD_DIM = 64
+    _USE_WEIGHT_TYING = True
+    _USE_SLIDING_WINDOW = False
+    _SWA_WINDOW_SIZE = 512
+    _USE_MLA = False
+    _MLA_LATENT_DIM = 128
+    _MLA_NUM_LATENT_HEADS = 4
+    _DEFAULT_CONTEXT_LENGTH = 512
+    _DEFAULT_BATCH_SIZE = 8
+    _DEFAULT_LEARNING_RATE = 5e-5
+    _DEFAULT_EPOCHS = 10
+    _DEFAULT_ACCUMULATION_STEPS = 4
+    _DEFAULT_MAX_GRAD_NORM = 1.0
+    _DEFAULT_WEIGHT_DECAY = 0.01
+    _DEFAULT_CHECKPOINT_EVERY = 1
+    _WARMUP_STEPS = 1000
+    _TOTAL_TRAINING_STEPS = 10000
+    _MIN_LR_RATIO = 0.1
+    _LABEL_SMOOTHING = 0.1
+    _USE_COMPILE = False
+    _USE_CHECKPOINT = False
+    _GRADIENT_CHECKPOINTING_CHUNKS = 1
+    _GRADIENT_CHECKPOINTING_RATIO = 1.0
+    _DEFAULT_STRIDE = 256
+    _DEFAULT_MAX_CHUNKS = None
+    _MEMMAP_THRESHOLD = 10000000
+    _BATCH_LOAD_SIZE = 100
+    _SAMPLE_ARRAY_INIT_SIZE = 1000
+
+try:
     from src.config.schema import (
         DatasetConfig,
         ExperimentConfig,
@@ -145,21 +224,21 @@ except ImportError:
         ModelConfig = _make_fallback_schema_class(
             "ModelConfig",
             {
-                "d_model": 768,
-                "nhead": 12,
-                "num_layers": 12,
-                "dim_feedforward": 3072,
-                "dropout": 0.1,
-                "max_len": 1024,
-                "vocab_size": 50000,
-                "num_kv_heads": None,
-                "head_dim": 64,
-                "use_weight_tying": True,
-                "use_sliding_window": False,
-                "swa_window_size": 512,
-                "use_mla": False,
-                "mla_latent_dim": 128,
-                "mla_num_latent_heads": 4,
+                "d_model": _DEFAULT_D_MODEL,
+                "nhead": _DEFAULT_NHEAD,
+                "num_layers": _DEFAULT_NUM_LAYERS,
+                "dim_feedforward": _DEFAULT_DIM_FEEDFORWARD,
+                "dropout": _DEFAULT_DROPOUT,
+                "max_len": _DEFAULT_MAX_LEN,
+                "vocab_size": _DEFAULT_VOCAB_SIZE,
+                "num_kv_heads": _NUM_KV_HEADS,
+                "head_dim": _HEAD_DIM,
+                "use_weight_tying": _USE_WEIGHT_TYING,
+                "use_sliding_window": _USE_SLIDING_WINDOW,
+                "swa_window_size": _SWA_WINDOW_SIZE,
+                "use_mla": _USE_MLA,
+                "mla_latent_dim": _MLA_LATENT_DIM,
+                "mla_num_latent_heads": _MLA_NUM_LATENT_HEADS,
                 "use_moe": False,
                 "num_experts": 8,
                 "top_k": 2,
@@ -169,33 +248,34 @@ except ImportError:
         TrainingConfig = _make_fallback_schema_class(
             "TrainingConfig",
             {
-                "context_length": 512,
-                "batch_size": 8,
-                "learning_rate": 5e-5,
-                "epochs": 10,
-                "accumulation_steps": 4,
-                "max_grad_norm": 1.0,
-                "weight_decay": 0.01,
-                "checkpoint_every": 1,
-                "warmup_steps": 1000,
-                "total_training_steps": 10000,
-                "min_lr_ratio": 0.1,
-                "label_smoothing": 0.1,
+                "context_length": _DEFAULT_CONTEXT_LENGTH,
+                "batch_size": _DEFAULT_BATCH_SIZE,
+                "learning_rate": _DEFAULT_LEARNING_RATE,
+                "epochs": _DEFAULT_EPOCHS,
+                "accumulation_steps": _DEFAULT_ACCUMULATION_STEPS,
+                "max_grad_norm": _DEFAULT_MAX_GRAD_NORM,
+                "weight_decay": _DEFAULT_WEIGHT_DECAY,
+                "checkpoint_every": _DEFAULT_CHECKPOINT_EVERY,
+                "warmup_steps": _WARMUP_STEPS,
+                "total_training_steps": _TOTAL_TRAINING_STEPS,
+                "min_lr_ratio": _MIN_LR_RATIO,
+                "label_smoothing": _LABEL_SMOOTHING,
                 "use_amp": True,
-                "use_compile": False,
-                "use_gradient_checkpointing": False,
-                "gradient_checkpointing_ratio": 1.0,
+                "use_compile": _USE_COMPILE,
+                "use_gradient_checkpointing": _USE_CHECKPOINT,
+                "gradient_checkpointing_chunks": _GRADIENT_CHECKPOINTING_CHUNKS,
+                "gradient_checkpointing_ratio": _GRADIENT_CHECKPOINTING_RATIO,
                 "log_stats_interval": 100,
             },
         )
         DatasetConfig = _make_fallback_schema_class(
             "DatasetConfig",
             {
-                "stride": 256,
-                "max_chunks": None,
-                "memmap_threshold": 10000000,
-                "batch_load_size": 100,
-                "sample_array_init_size": 1000,
+                "stride": _DEFAULT_STRIDE,
+                "max_chunks": _DEFAULT_MAX_CHUNKS,
+                "memmap_threshold": _MEMMAP_THRESHOLD,
+                "batch_load_size": _BATCH_LOAD_SIZE,
+                "sample_array_init_size": _SAMPLE_ARRAY_INIT_SIZE,
                 "train_file": None,
                 "test_file": None,
                 "val_file": None,
@@ -228,7 +308,7 @@ except ImportError:
             "rl": _FallbackRLConfig,
         }
         _BASE_DEFAULTS: Dict[str, Callable[[], Any] | Any] = {
-            "version": "0.8.5",
+            "version": _DEFAULT_VERSION,
             "experiment_name": None,
             "seed": 42,
             "tags": list,

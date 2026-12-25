@@ -1,6 +1,8 @@
 # My LLM Project
 
-[English](./README_en.md) | [Chinese](./README.md)
+> **Archived / Legacy Overview**: This bilingual summary is kept for link compatibility. The canonical closeout guide, verified commands, and archive boundaries live in [README.md](./README.md) and [EXPERIMENT_REPORT.md](./EXPERIMENT_REPORT.md).
+
+[English Overview](./README_en.md) | [Canonical README](./README.md)
 
 ---
 
@@ -29,7 +31,7 @@ This is a project for training and developing large language models, including c
 ├── docs/            # Project documentation
 ├── model_weights/   # Model weights
 ├── processors/      # Data processors
-└── test/            # Test cases
+└── tests/           # Test cases
 ```
 
 ### Dataset Collection Instructions
@@ -57,13 +59,13 @@ You can download the original data from the corresponding open-source repositori
 3. Run the tokenizer
 
    ```bash
-   python tokenizer.py
+   python scripts/tokenizer.py
    ```
 
 4. Run training
 
    ```bash
-   python train_model.py
+   python -m src.run --quick --no_cuda
    ```
 
 ---
@@ -103,7 +105,7 @@ This section provides a systematic and reproducible large language model (LLM) t
 1. Run the tokenizer script:
 
    ```bash
-   python tokenizer.py
+   python scripts/tokenizer.py
    ```
 
 2. Check the output tokenized files to ensure the results meet expectations.
@@ -115,7 +117,7 @@ This section provides a systematic and reproducible large language model (LLM) t
 2. Start training:
 
    ```bash
-   python train_model.py
+   python -m src.run --quick --no_cuda
    ```
 
 3. Monitor metrics like loss and accuracy during training and adjust parameters as needed.

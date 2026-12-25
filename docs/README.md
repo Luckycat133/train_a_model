@@ -13,6 +13,11 @@
 - [experiments/README.md](experiments/README.md) — 实验平台使用指南（预训练、SFT 与评估）
 - [experiments/quickstart.md](experiments/quickstart.md) — 训练实验快速开始指南
 
+## 开发与归档审查 (`development/`, `archive/`)
+
+- [development/VALIDATION.md](development/VALIDATION.md) — 验证门禁与证据规范
+- [archive/audits/AUDIT_2026-11-15.md](archive/audits/AUDIT_2026-11-15.md) — 2026-11-15 历史源码与证据审查归档
+
 ## 中文文档 (`cn/`)
 
 - [cn/DOCS_cn.md](cn/DOCS_cn.md) — 中文文档导航

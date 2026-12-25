@@ -64,7 +64,7 @@ def main():
     # Try generating something
     try:
         print("\nTesting generation...")
-        from tokenizer import ClassicalTokenizer
+        from scripts.tokenizer import ClassicalTokenizer
         
         tokenizer = ClassicalTokenizer()
         prompt = "床前明月光"

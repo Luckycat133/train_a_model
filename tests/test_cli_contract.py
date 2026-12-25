@@ -204,3 +204,21 @@ def test_validator_complete_coerces_nested_mappings_and_preserves_mla_kwargs(tmp
     c2 = ExperimentConfig()
     c1.tags.append("isolated")
     assert c2.tags == []
+
+
+def test_clean_before_run_skips_custom_save_dir_logs():
+    import shutil
+    from src import run as run_mod
+
+    repo_root = Path(run_mod.__file__).resolve().parent.parent
+    custom_save = repo_root / "tmp_custom_run_dir"
+    custom_logs = custom_save / "logs"
+    custom_logs.mkdir(parents=True, exist_ok=True)
+    marker = custom_logs / "keep.log"
+    marker.write_text("keep", encoding="utf-8")
+    try:
+        run_mod._clean_before_run(str(custom_save), clean_plots=False)
+        assert custom_logs.exists() and custom_logs.is_dir()
+        assert not marker.exists()
+    finally:
+        shutil.rmtree(custom_save, ignore_errors=True)

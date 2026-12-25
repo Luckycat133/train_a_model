@@ -23,15 +23,36 @@ except ImportError:
     print("请安装依赖: pip install tqdm")
     sys.exit(1)
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('prepare_data.log', encoding='utf-8'),
-        logging.StreamHandler(sys.stdout)
-    ]
-)
 logger = logging.getLogger(__name__)
+
+
+def _resolve_log_path(filename: str) -> str:
+    log_path = Path(filename)
+    if not log_path.is_absolute():
+        log_path = Path(__file__).resolve().parent.parent / log_path
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    return str(log_path)
+
+
+def _configure_logging(log_filename: str = "prepare_data.log") -> None:
+    root_logger = logging.getLogger()
+    log_path = Path(_resolve_log_path(log_filename))
+    if not root_logger.handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            handlers=[logging.StreamHandler(sys.stdout)],
+        )
+    resolved_log_path = log_path.resolve()
+    has_file_handler = any(
+        isinstance(h, logging.FileHandler)
+        and Path(getattr(h, 'baseFilename', '')).resolve() == resolved_log_path
+        for h in root_logger.handlers
+    )
+    if not has_file_handler:
+        file_handler = logging.FileHandler(resolved_log_path, encoding='utf-8')
+        file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+        root_logger.addHandler(file_handler)
 
 
 SPECIAL_TOKENS = {
@@ -96,7 +117,7 @@ class DataCleaner:
             if not content:
                 continue
 
-            content_hash = hashlib.md5(content.encode('utf-8')).hexdigest()
+            content_hash = hashlib.blake2b(content.encode('utf-8'), digest_size=16).hexdigest()
 
             if content_hash not in seen_hashes:
                 seen_hashes.add(content_hash)
@@ -183,6 +204,10 @@ class DataPreparer:
 
         try:
             if input_file.suffix == '.json':
+                max_json_bytes = 64 * 1024 * 1024
+                file_size = input_file.stat().st_size
+                if file_size > max_json_bytes:
+                    raise ValueError(f"JSON 文件超过大小上限 ({file_size} > {max_json_bytes} 字节): {input_file}")
                 with open(input_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
 
@@ -208,8 +233,9 @@ class DataPreparer:
                 if content:
                     cleaned = self.cleaner.clean_text(content)
                     if cleaned:
-                        item['content'] = cleaned
-                        cleaned_items.append(item)
+                        item_copy = dict(item)
+                        item_copy['content'] = cleaned
+                        cleaned_items.append(item_copy)
 
             stats['cleaned'] = len(cleaned_items)
 
@@ -222,7 +248,7 @@ class DataPreparer:
             final_items = []
             for item in filtered_items:
                 output_item = {
-                    'id': hashlib.md5(item.get('content', '').encode()).hexdigest()[:16],
+                    'id': hashlib.blake2b(item.get('content', '').encode('utf-8'), digest_size=16).hexdigest(),
                     'category': category,
                     'content': self.add_special_tokens(item['content']),
                     'source': item.get('source', str(input_file.name)),
@@ -379,6 +405,7 @@ def main():
     parser.add_argument('--workers', type=int, default=1, help='并行处理线程数')
 
     args = parser.parse_args()
+    _configure_logging('prepare_data.log')
 
     categories = None
     if 'all' not in args.categories:

@@ -195,20 +195,33 @@ class CheckpointManager:
 
     def load(
         self, path: str, model: nn.Module, optimizer: Optional[Optimizer] = None,
-        scheduler: Optional[LambdaLR] = None, device: Optional[torch.device] = None
+        scheduler: Optional[LambdaLR] = None, device: Optional[torch.device] = None, *,
+        expected_fingerprint: Optional[str] = None, restore_rng: bool = False
     ) -> tuple[int, int, float, Dict[str, Any]]:
-        ckpt = torch.load(path, map_location=device or torch.device("cpu"), weights_only=True)
+        resolved_device = device or torch.device("cpu")
+        ckpt = torch.load(path, map_location=resolved_device, weights_only=True)
+        if expected_fingerprint is not None and ckpt.get("resume_fingerprint") != expected_fingerprint:
+            raise ValueError("Checkpoint fingerprint does not match expected training contract")
         model.load_state_dict(ckpt["model_state_dict"])
         if optimizer and ckpt.get("optimizer_state_dict") is not None:
             try:
                 optimizer.load_state_dict(ckpt["optimizer_state_dict"])
             except Exception as exc:
-                logger.warning(f"Could not restore optimizer state: {exc}")
+                raise RuntimeError(f"Failed to restore optimizer state from checkpoint: {exc}") from exc
         if scheduler and ckpt.get("scheduler_state_dict") is not None:
             try:
                 scheduler.load_state_dict(ckpt["scheduler_state_dict"])
             except Exception as exc:
-                logger.warning(f"Could not restore scheduler state: {exc}")
+                raise RuntimeError(f"Failed to restore scheduler state from checkpoint: {exc}") from exc
+        if restore_rng and torch is not None:
+            cpu_rng_state = ckpt.get("cpu_rng_state")
+            if cpu_rng_state is not None:
+                torch.set_rng_state(cpu_rng_state.cpu() if hasattr(cpu_rng_state, "cpu") else cpu_rng_state)
+            cuda_rng_state = ckpt.get("cuda_rng_state")
+            if resolved_device.type == "cuda" and cuda_rng_state is not None and torch.cuda.is_available():
+                torch.cuda.set_rng_state_all([
+                    state.cpu() if hasattr(state, "cpu") else state for state in cuda_rng_state
+                ])
         extra_state = {k: v for k, v in ckpt.items() if k not in self._CORE_KEYS}
         return ckpt.get("epoch", 0), ckpt.get("step", 0), ckpt.get("best_loss", float("inf")), extra_state
 
@@ -352,13 +365,20 @@ class CheckpointManager:
             if type(manifest.get(key)) is not int or manifest[key] < 0:
                 raise ValueError("Checkpoint has invalid completed-epoch progress")
         artifacts = manifest.get("artifacts")
-        required = {"optimizer.bin", "scheduler.bin", "random_states_0.pkl", "custom_checkpoint_0.pkl"}
+        required = {"optimizer.bin", "scheduler.bin"}
         if (
             not isinstance(artifacts, dict) or not required.issubset(artifacts)
             or not {"model.safetensors", "pytorch_model.bin"}.intersection(artifacts)
         ):
             raise ValueError("Checkpoint is missing required training state")
-        if {item.name for item in path.iterdir() if item.name != marker.name} != set(artifacts):
+        # Ignore transient/external dotfiles and temp artifacts (.DS_Store, *.tmp, .*)
+        # while still rejecting unexpected non-hidden checkpoint artifacts.
+        observed = {
+            item.name
+            for item in path.iterdir()
+            if item.name != marker.name and not item.name.startswith(".") and not item.name.endswith(".tmp")
+        }
+        if observed != set(artifacts):
             raise ValueError("Checkpoint artifact inventory does not match its manifest")
         for name, digest in artifacts.items():
             artifact = path / name

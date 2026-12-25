@@ -2,8 +2,7 @@
 
 Matches AGENTS.md archive status: ClassicalTokenizer is a bounded character and
 greedy maximum-match prototype used by tests and legacy entrypoints. BPE or
-Unigram tokenization remains an unverified ROADMAP R3 gate rather than a pending
-in-file TODO.
+Unigram tokenization is tracked as a roadmap milestone rather than a pending TODO.
 """
 import re
 from typing import Iterable, List, Optional, Sequence

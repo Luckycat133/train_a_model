@@ -40,7 +40,7 @@ pip install -r requirements.txt
 运行分词器生成词表:
 
 ```bash
-python tokenizer.py
+python scripts/tokenizer.py
 ```
 
 ## 快速实验流程
@@ -116,7 +116,6 @@ python examples/pretrain_example.py \
 
 ```python
 from src.config.validator import load_and_validate_config
-from src.trainer import train_model
 
 # 加载并验证配置
 is_valid, config, warnings = load_and_validate_config("config/pretrain.yaml")

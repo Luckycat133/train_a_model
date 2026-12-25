@@ -14,25 +14,32 @@ permissions:
 
 jobs:
   baseline:
+    name: Baseline contracts and lint (Python 3.11 / 3.12)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: requirements-ci.txt
       - name: Install lightweight CI dependencies
         run: python -m pip install -r requirements-ci.txt 'ruff==0.9.10'
       - name: Compile sources
-        run: python -m compileall -q src tests test scripts
+        run: python -m compileall -q src tests scripts
       - name: Lint with ruff
         run: python -m ruff check .
       - name: Test CLI and JSONL merge contracts
         run: pytest -q tests/test_cli_contract.py tests/test_data_merge.py
 
       - name: Exercise the offline data pipeline
+        # Fixture contract: copies only scripts/data_pipeline.sh, tokenizer.py, and tokenizer.json
+        # into an isolated temp dir; runs dry-run, clean, tokenize, and hardlink merge-conflict checks.
         run: |
           fixture=$(mktemp -d)
           mkdir "$fixture/scripts"
@@ -51,7 +58,7 @@ jobs:
           python - <<'PY'
           import json
           from pathlib import Path
-          from tokenizer import ClassicalTokenizer
+          from scripts.tokenizer import ClassicalTokenizer
 
           tokenizer = ClassicalTokenizer()
           tokenizer.load("tokenizer.json")
@@ -105,7 +112,8 @@ jobs:
       - name: Run the public CPU smoke and complete offline test suite
         run: |
           python -m src.run --quick --no_cuda --model_save_dir "${RUNNER_TEMP}/train-smoke"
-          python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests test
+          test -d "${RUNNER_TEMP}/train-smoke"
+          python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests
 
       - name: Package the verified benchmark
         id: benchmark

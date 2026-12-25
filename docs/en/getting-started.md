@@ -21,7 +21,7 @@ Dataset expects JSONL files in `dataset/`. Each line should be a JSON object wit
 Before training, prepare the tokenizer:
 
 ```bash
-python tokenizer.py --data dataset/ --output tokenizer.json
+python scripts/tokenizer.py --data dataset/ --output tokenizer.json
 ```
 
 ## Training
@@ -33,11 +33,11 @@ python -m src.run --config config/default.yaml --epochs 10
 ## Generating
 
 ```bash
-python generate.py --checkpoint model_weights/best_model.pt --prompt "春眠不觉晓"
+python scripts/generate.py --checkpoint model_weights/best_model.pt --prompt "春眠不觉晓"
 ```
 
 ## Testing
 
 ```bash
-pytest test/
+pytest tests/
 ```

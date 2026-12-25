@@ -108,7 +108,11 @@ class BaseTrainer(ABC):
         return resolve_device()
 
     def _setup_signal_handlers(self) -> None:
+        trainer_ref = self
+
         def handler(sig: int, frame) -> None:
+            trainer_ref.terminate_training = True
+            trainer_ref.save_checkpoint_signal = True
             BaseTrainer.TERMINATE_TRAINING = True
             BaseTrainer.SAVE_CHECKPOINT_SIGNAL = True
             logger.warning("Termination signal received - will save checkpoint and exit")
@@ -155,9 +159,11 @@ class BaseTrainer(ABC):
                     self._normalize_accumulated_gradients()
                     if self.config.max_grad_norm > 0:
                         self.accelerator.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
-                self.optimizer.step()
-                updated = update and not self.accelerator.optimizer_step_was_skipped
-                self.optimizer.zero_grad(set_to_none=True)
+                    self.optimizer.step()
+                    updated = not self.accelerator.optimizer_step_was_skipped
+                    self.optimizer.zero_grad(set_to_none=True)
+                else:
+                    updated = False
             else:
                 (self.scaler.scale(weighted_loss) if self.scaler is not None else weighted_loss).backward()
                 update = self._pending_microbatches == self.config.accumulation_steps or is_last_batch
