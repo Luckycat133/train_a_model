@@ -269,7 +269,8 @@ def load_ledger(
                         ),
                     }
                 )
-            prev_ts = parsed_ts
+            else:
+                prev_ts = parsed_ts
 
             kind_val = obj.get("kind") if isinstance(obj.get("kind"), str) else ""
             source_val = obj.get("source") if isinstance(obj.get("source"), str) else ""
@@ -456,6 +457,8 @@ def append_event(
         existing_records = list(loaded["records"])
 
     new_ts = parse_aware_timestamp(event["at"])
+    new_kind = event.get("kind") if isinstance(event.get("kind"), str) else ""
+    new_source = event.get("source") if isinstance(event.get("source"), str) else ""
     if new_ts is not None and existing_records:
         last_ts = parse_aware_timestamp(existing_records[-1].get("at"))
         if last_ts is not None and new_ts < last_ts:
@@ -463,6 +466,16 @@ def append_event(
                 "out-of-order-timestamp",
                 f"Event timestamp {event['at']} precedes last ledger timestamp {last_ts.isoformat()}.",
             )
+        new_key = (new_ts.timestamp(), new_kind, new_source.strip())
+        for existing in existing_records:
+            ex_ts = parse_aware_timestamp(existing.get("at"))
+            ex_kind = existing.get("kind") if isinstance(existing.get("kind"), str) else ""
+            ex_source = existing.get("source") if isinstance(existing.get("source"), str) else ""
+            if ex_ts is not None and (ex_ts.timestamp(), ex_kind, ex_source.strip()) == new_key:
+                raise QuotaLedgerError(
+                    "duplicate-event",
+                    f"Duplicate event detected for timestamp {event['at']} and kind '{new_kind}'.",
+                )
 
     updated_records = [*existing_records, event]
     summary = summarize_ledger(
