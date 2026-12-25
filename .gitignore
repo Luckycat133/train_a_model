@@ -70,3 +70,9 @@ R4-inputs.zip
 experiments/classical_mlx/packed/
 experiments/classical_mlx/*.json
 scripts/colab_r4/deployment*.json
+
+# Packaging and demo outputs
+*.egg-info/
+build/
+dist/
+demo_out/

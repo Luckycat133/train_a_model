@@ -444,14 +444,15 @@ def _build_top_parser() -> argparse.ArgumentParser:
         description="Unified pure-stdlib CLI for Lingmao Moyun ops and evaluation.",
         allow_abbrev=False,
     )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {CLI_VERSION}")
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {CLI_VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_doc = sub.add_parser("doctor", help="Check pure-stdlib environment and module availability.")
     p_doc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
     p_demo = sub.add_parser("demo", help="Run offline synthetic end-to-end showcase.")
-    p_demo.add_argument("--out-dir", type=Path, default=None, help="Directory to write JSON artifacts.")
+    p_demo.add_argument("--out-dir", type=Path, default=None, help="Directory to write JSON and HTML artifacts.")
+    p_demo.add_argument("--open", action="store_true", dest="open_browser", help="Open generated dashboard.html in default browser.")
     p_demo.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     color_group = p_demo.add_mutually_exclusive_group()
     color_group.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
@@ -497,6 +498,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if cmd == "demo":
         demo_parser = argparse.ArgumentParser(prog="lingmao demo", allow_abbrev=False)
         demo_parser.add_argument("--out-dir", type=Path, default=None)
+        demo_parser.add_argument("--open", action="store_true", dest="open_browser")
         demo_parser.add_argument("--json", action="store_true", dest="as_json")
         grp = demo_parser.add_mutually_exclusive_group()
         grp.add_argument("--no-color", action="store_true")
@@ -511,6 +513,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             no_color=demo_args.no_color,
             force_color=demo_args.force_color,
         )
+        if demo_args.open_browser and demo_args.out_dir is not None and not os.environ.get("CI"):
+            dash_file = Path(demo_args.out_dir) / "dashboard.html"
+            if dash_file.is_file():
+                try:
+                    import webbrowser
+
+                    webbrowser.open(dash_file.resolve().as_uri())
+                except Exception:
+                    pass
         sys.stdout.write(out)
         return code
 

@@ -6,7 +6,7 @@
 [![Python](https://img.shields.io/badge/python-3.9%2B-38bdf8.svg)](./pyproject.toml)
 [![Ops%2FEval%20Deps](https://img.shields.io/badge/ops%20%26%20eval%20deps-0%20external%20(pure%20stdlib)-f59e0b.svg)](./pyproject.toml)
 [![Offline%20Tests](https://img.shields.io/badge/offline%20tests-440%2B%20passing-10b981.svg)](./tests/)
-[![License](https://img.shields.io/badge/license-MIT-64748b.svg)](./LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-64748b.svg)](./LICENSE)
 
 **From-scratch 126M Classical Chinese LLM pretraining platform paired with a zero-dependency, millisecond-fast reproducible ops, dual-domain evaluation, and interactive HTML5 dashboard toolkit.**
 
@@ -29,12 +29,13 @@
 ```bash
 git clone https://github.com/Luckycat133/train_a_model.git
 cd train_a_model
+# Recommended inside a virtualenv (or run directly without installing via python3 -m scripts.classical_ops)
 pip install -e . --no-deps
 
 # 1. Instant environment check (<100 ms)
 lingmao doctor
 
-# 2. Full 5-stage offline pipeline + interactive HTML dashboard (~4 ms)
+# 2. Full 5-stage offline pipeline + interactive HTML dashboard (~4 ms; pass --open to launch in browser)
 lingmao demo --out-dir ./demo_out
 ```
 
@@ -123,15 +124,17 @@ You can download the original data from the corresponding open-source repositori
 
 ## Documentation
 
-- [Project Overview](./docs/en/project_overview.md)
-- [Directory Structure](./docs/en/directory_structure.md)
-- [Change Log](./changelog/en/)
+- [Roadmap & Status](./ROADMAP.md)
+- [Experiment Report](./EXPERIMENT_REPORT.md)
+- [Classical Eval Guide](./scripts/classical_eval/README.md)
+- [Colab R4/R5 Ops Guide](./scripts/colab_r4/README.md)
+- [Change Log](./CHANGELOG.md)
 
 ---
 
 ## License
 
-This project is open source under MIT License.
+This project is open source under the [Apache-2.0 License](./LICENSE).
 
 ---
 

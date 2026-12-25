@@ -6,7 +6,7 @@
 [![Python](https://img.shields.io/badge/python-3.9%2B-38bdf8.svg)](./pyproject.toml)
 [![Ops%2FEval%20Deps](https://img.shields.io/badge/ops%20%26%20eval%20deps-0%20external%20(pure%20stdlib)-f59e0b.svg)](./pyproject.toml)
 [![Offline%20Tests](https://img.shields.io/badge/offline%20tests-440%2B%20passing-10b981.svg)](./tests/)
-[![License](https://img.shields.io/badge/license-MIT-64748b.svg)](./LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-64748b.svg)](./LICENSE)
 
 **面向古文 126M 从零预训练（From-Scratch Pretraining）的开源实验平台，以及零外部依赖、毫秒级响应的可复现训练运维、双域评测与交互可视化工具套件。**
 
@@ -29,12 +29,13 @@
 ```bash
 git clone https://github.com/Luckycat133/train_a_model.git
 cd train_a_model
+# 推荐先在虚拟环境内安装，或直接免安装运行 python3 -m scripts.classical_ops
 pip install -e . --no-deps
 
 # 1. 环境自检（<100 ms）
 lingmao doctor
 
-# 2. 一键跑完 5 阶段离线演练 + 生成交互式 HTML5 看板（~4 ms）
+# 2. 一键跑完 5 阶段离线演练 + 生成交互式 HTML5 看板（~4 ms，加 --open 自动用浏览器打开）
 lingmao demo --out-dir ./demo_out
 ```
 

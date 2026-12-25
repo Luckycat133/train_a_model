@@ -445,10 +445,11 @@ def _build_line_svg(
         r = "6" if is_best else "4"
         fill = "var(--gold)" if is_best else stroke_color
         cls = "data-point best-point" if is_best else "data-point"
+        aria_pt = html.escape(f"Step {step}: {val:.4f} {unit_label}", quote=True)
         parts.append(
             f'<circle class="{cls}" cx="{cx:.1f}" cy="{cy:.1f}" r="{r}" fill="{fill}" '
             f'data-step="{step}" data-value="{val:.4f}" data-unit="{html.escape(unit_label, quote=True)}" '
-            f'tabindex="0" />'
+            f'role="img" aria-label="{aria_pt}" tabindex="0"><title>{aria_pt}</title></circle>'
         )
         is_candidate = i == 0 or i == n - 1 or n <= 6 or i % max(1, n // 4) == 0
         if is_candidate:
