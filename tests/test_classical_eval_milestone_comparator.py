@@ -342,3 +342,39 @@ def test_cli_milestones_dir_missing_exit_2(tmp_path: Path, capsys: pytest.Captur
     assert rc == 2
     assert "invalid-dir" in capsys.readouterr().err
 
+
+def test_runtime_policy_integer_cudnn_cross_runtime_drift() -> None:
+    parent = _receipt(500, old_ppl=11.0, new_ppl=13.0)
+    parent["runtime_policy"] = {
+        "cudnn_version": 92900,
+        "cuda_runtime": "13.0",
+        "device_name": "Tesla T4",
+    }
+    target = _receipt(1000, old_ppl=10.5, new_ppl=12.5)
+    target["runtime_policy"] = {
+        "cudnn_version": 92400,
+        "cuda_runtime": "13.0",
+        "device_name": "Tesla T4",
+    }
+
+    report = mc.compare_milestones([target], parent=parent)
+    assert report["cross_runtime_reference"] is True
+    assert report["runtime_differences"] == [
+        {
+            "step": 1000,
+            "run_id": "run-1",
+            "differences": [
+                {"field": "cudnn_version", "parent": "92900", "target": "92400"},
+            ],
+        }
+    ]
+    assert report["advisory_note"] is not None
+
+
+def test_runtime_policy_bool_cudnn_rejected() -> None:
+    receipt = _receipt(1000)
+    receipt["runtime_policy"] = {"cudnn_version": True}
+    with pytest.raises(mc.MilestoneComparatorError) as exc_info:
+        mc.load_receipt(receipt)
+    assert exc_info.value.code == "invalid-runtime"
+

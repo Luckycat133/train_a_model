@@ -118,8 +118,13 @@ def _parse_split(raw: Any, label: str, split_name: str) -> Dict[str, Any]:
 
 def _extract_runtime_provenance(raw: Dict[str, Any], label: str) -> Dict[str, Optional[str]]:
     runtime = raw.get("runtime")
-    if runtime is None and isinstance(raw.get("receipt"), dict):
-        runtime = raw["receipt"].get("runtime")
+    receipt_dict = raw.get("receipt") if isinstance(raw.get("receipt"), dict) else None
+    if runtime is None and receipt_dict is not None:
+        runtime = receipt_dict.get("runtime")
+    if runtime is None:
+        runtime = raw.get("runtime_policy")
+    if runtime is None and receipt_dict is not None:
+        runtime = receipt_dict.get("runtime_policy")
     if runtime is None:
         runtime = raw.get("environment")
     if runtime is None:
@@ -132,10 +137,12 @@ def _extract_runtime_provenance(raw: Dict[str, Any], label: str) -> Dict[str, Op
         val = raw.get(key) if key in raw else runtime.get(key)
         if val is None:
             prov[key] = None
+        elif type(val) is int:
+            prov[key] = str(val)
         elif isinstance(val, str):
             prov[key] = val.strip() or None
         else:
-            raise MilestoneComparatorError("invalid-runtime", f"{label} runtime '{key}' must be a string or null")
+            raise MilestoneComparatorError("invalid-runtime", f"{label} runtime '{key}' must be a string, int, or null")
     return prov
 
 
