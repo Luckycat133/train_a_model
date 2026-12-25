@@ -258,3 +258,87 @@ def test_cli_exit_codes_and_exclusive_write_refusal(tmp_path: Path, capsys: pyte
         "--fail-on-alert",
     ])
     assert rc_alert == 1
+
+
+def test_panel_snapshot_parsing_and_mean_rep8_validation() -> None:
+    snap_receipt = _receipt(1000)
+    snap_receipt["panel_snapshot"] = {
+        "format": mc.PANEL_SNAPSHOT_FORMAT,
+        "rep4": {"mean": 0.75},
+        "mean_rep8": 0.8,
+        "cue_counts": {"a": 1, "b": 2},
+    }
+    norm = mc.load_receipt(snap_receipt)
+    assert norm["panel"] == {
+        "mean_rep4": 0.75,
+        "mean_rep8": 0.8,
+        "flagged_count": 3,
+        "source": mc.PANEL_SNAPSHOT_FORMAT,
+    }
+
+    for bad_val in (float("inf"), float("-inf"), float("nan"), True, False):
+        bad_panel = _receipt(1000)
+        bad_panel["panel"] = {"mean_rep4": 0.5, "mean_rep8": bad_val}
+        with pytest.raises(mc.MilestoneComparatorError) as exc_info:
+            mc.load_receipt(bad_panel)
+        assert exc_info.value.code == "invalid-panel"
+
+
+def test_insufficient_milestones_empty_input() -> None:
+    with pytest.raises(mc.MilestoneComparatorError) as exc_info:
+        mc.compare_milestones([])
+    assert exc_info.value.code == "insufficient-milestones"
+
+
+def test_invalid_threshold_negative_and_non_finite() -> None:
+    m1 = _receipt(1000)
+    for bad_threshold in (-0.1, float("nan"), float("inf"), True):
+        with pytest.raises(mc.MilestoneComparatorError) as exc_info:
+            mc.compare_milestones([m1], divergence_threshold_pct=bad_threshold)
+        assert exc_info.value.code == "invalid-threshold"
+
+
+def test_render_comparison_markdown_invalid_report() -> None:
+    with pytest.raises(mc.MilestoneComparatorError) as exc_info:
+        mc.render_comparison_markdown({"schema_version": "wrong"})
+    assert exc_info.value.code == "invalid-report"
+
+    with pytest.raises(mc.MilestoneComparatorError) as exc_info:
+        mc.render_comparison_markdown({"schema_version": mc.SCHEMA_VERSION, "deltas": []})
+    assert exc_info.value.code == "invalid-report"
+
+
+def test_cli_markdown_exclusive_write_refusal(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    m1_path = tmp_path / "m1.json"
+    m1_path.write_text(json.dumps(_receipt(1000)), encoding="utf-8")
+    md_target = tmp_path / "existing.md"
+    md_target.write_text("already here", encoding="utf-8")
+
+    rc = mc.main(["--milestones", str(m1_path), "--markdown", str(md_target)])
+    assert rc == 2
+    assert "output-exists" in capsys.readouterr().err
+
+
+def test_single_milestone_step_span_zero_slopes() -> None:
+    m1 = _receipt(1000, old_ppl=10.0, new_ppl=12.0)
+    report = mc.compare_milestones([m1])
+    assert report["slopes_per_1k_steps"] == {
+        "overall": {"old_ppl_per_1k_steps": 0.0, "new_ppl_per_1k_steps": 0.0},
+        "last_interval": {"old_ppl_per_1k_steps": 0.0, "new_ppl_per_1k_steps": 0.0},
+    }
+
+
+def test_duplicate_milestone_step_rejection() -> None:
+    m1 = _receipt(1000, run_id="r1")
+    m2 = _receipt(1000, run_id="r2")
+    with pytest.raises(mc.MilestoneComparatorError) as exc_info:
+        mc.compare_milestones([m1, m2])
+    assert exc_info.value.code == "duplicate-step"
+
+
+def test_cli_milestones_dir_missing_exit_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    missing_dir = tmp_path / "does_not_exist"
+    rc = mc.main(["--milestones-dir", str(missing_dir)])
+    assert rc == 2
+    assert "invalid-dir" in capsys.readouterr().err
+
