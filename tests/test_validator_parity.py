@@ -29,8 +29,11 @@ def test_config_validator_fallback_without_pydantic(monkeypatch):
         assert errors2 == []
         assert cfg2 is not None
         assert cfg2.model.d_model == 256
-        assert cfg2.to_trainer_kwargs() == {}
-        assert cfg2.to_model_kwargs() == {}
+        trainer_kwargs = cfg2.to_trainer_kwargs()
+        assert trainer_kwargs["context_length"] == cfg2.training.context_length
+        assert trainer_kwargs["batch_size"] == cfg2.training.batch_size
+        assert trainer_kwargs["tokenizer_path"] == "tokenizer.json"
+        assert cfg2.to_model_kwargs()["d_model"] == 256
     finally:
         for key, mod in (
             ("pydantic", saved_pydantic),
