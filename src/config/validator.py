@@ -57,7 +57,7 @@ def _make_fallback_schema_class(
                         raise TypeError(f"{key}: expected mapping or {target_cls.__name__}")
                     else:
                         setattr(self, key, copy.deepcopy(raw_val))
-                elif callable(default_val) and not isinstance(default_val, type):
+                elif callable(default_val):
                     setattr(self, key, default_val())
                 else:
                     setattr(self, key, copy.deepcopy(default_val))
@@ -410,8 +410,7 @@ class ConfigValidator:
 
         is_valid, config, errors = self.validate_with_schema(config_dict, config_class)
 
-        if not is_valid:
-            logger.warning(f"Configuration validation has errors: {errors}")
+        if not is_valid:\n            logger.warning(f"Configuration validation has errors: {errors}")
             if not self.strict:
                 logger.warning("Proceeding in non-strict mode")
             else:
