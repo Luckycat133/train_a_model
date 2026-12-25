@@ -334,9 +334,6 @@ class ConfigValidator:
             if config_dict is None:
                 logger.error("Configuration file is empty")
                 return False, None
-            if not isinstance(config_dict, dict):
-                logger.error("Configuration file must contain a top-level mapping")
-                return False, None
 
             return True, config_dict
 
@@ -410,7 +407,8 @@ class ConfigValidator:
 
         is_valid, config, errors = self.validate_with_schema(config_dict, config_class)
 
-        if not is_valid:\n            logger.warning(f"Configuration validation has errors: {errors}")
+        if not is_valid:
+            logger.warning(f"Configuration validation has errors: {errors}")
             if not self.strict:
                 logger.warning("Proceeding in non-strict mode")
             else:
