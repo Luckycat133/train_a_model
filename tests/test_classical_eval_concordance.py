@@ -1,7 +1,6 @@
 """Test R4 text lookups, including chunk edges. No model import."""
 
 import hashlib
-import itertools
 import random
 import struct
 from collections import Counter
@@ -54,10 +53,10 @@ def test_matches_literal_scan(tmp_path):
         if j >= 4 and (i, k) in {(4, 5), (4, 7), (6, 7)}
     )
     assert c["before"] == Counter(
-        (i, j) for i, j in itertools.pairwise(seq) if j >= 4 and i in [4, 6]
+        (i, j) for i, j in zip(seq, seq[1:]) if j >= 4 and i in [4, 6]
     )
     assert c["after"] == Counter(
-        (i, j) for i, j in itertools.pairwise(seq) if i >= 4 and j in [5, 7]
+        (i, j) for i, j in zip(seq, seq[1:]) if i >= 4 and j in [5, 7]
     )
     assert c["center"] == Counter(seq)
 
