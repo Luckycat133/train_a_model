@@ -145,12 +145,14 @@ class PretrainDataset(BaseDataset):
                 return None
             padding_length = self.context_length - len(tokens)
             padded_tokens = tokens + [0] * padding_length
+            # The final real input and padding have no next-token target.
+            next_tokens = tokens[1:] + [-100] * (padding_length + 1)
             
             return [{
                 'input_ids': padded_tokens,
-                'target_ids': tokens + [0] * padding_length,
+                'target_ids': next_tokens,
                 'attention_mask': [1] * len(tokens) + [0] * padding_length,
-                'labels': tokens + [-100] * padding_length,
+                'labels': next_tokens.copy(),
             }]
         
         samples = []

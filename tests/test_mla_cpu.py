@@ -106,7 +106,7 @@ def test_invalid_mla_configuration_fails_explicitly(kwargs, reason):
 
 
 def test_debug_entrypoint_runs_numerical_gate(capsys):
-    from debug_mla import main
+    from scripts.debug_mla import main
 
     main()
     assert "CPU FP32 full/prefill+decode parity passed." in capsys.readouterr().out

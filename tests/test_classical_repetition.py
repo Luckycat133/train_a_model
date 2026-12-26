@@ -1,10 +1,10 @@
 """Independent candidate oracle, normalization/gradient and continuation contracts."""
-import hashlib,importlib.util,json,sys
+import importlib.util,json,sys
 from pathlib import Path
 import pytest,torch
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from src.corpus.repetition import (DEFAULT_REPETITION_NGRAM,DEFAULT_REPETITION_WINDOW,DEFAULT_REPETITION_WEIGHT,repetition_defaults,validate_repetition_config,repetition_loss,repetition_candidates)
+from src.corpus.repetition import (DEFAULT_REPETITION_NGRAM,DEFAULT_REPETITION_WINDOW,repetition_defaults,validate_repetition_config,repetition_loss,repetition_candidates)
 def _load_module(name,path):
  s=importlib.util.spec_from_file_location(name,path);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
 

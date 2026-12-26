@@ -48,7 +48,7 @@ from src.config import (
     USE_GRADIENT_CHECKPOINTING, USE_SLIDING_WINDOW, USE_WEIGHT_TYING, VERSION, WARMUP_STEPS
 )
 from src.logger import get_logger
-from src.model import MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS, PositionalEncoding, SimpleTransformer
+from src.model import MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS, SimpleTransformer
 from src.model_config import ModelArchitectureConfig
 from src.training.runtime import (
     atomic_torch_save as _atomic_torch_save, attach_mla_metadata, build_adamw_optimizer, build_clm_dataloaders,
@@ -179,11 +179,18 @@ def save_checkpoint(
         model
     )
     _atomic_torch_save(checkpoint, checkpoint_path)
-    logger.info(f"Checkpoint saved → {checkpoint_path}")
+    logger.info(f"Checkpoint saved -> {checkpoint_path}")
     if is_best:
         best_path = save_dir / "best_model.pt"
-        _atomic_torch_save(checkpoint, best_path)
-        logger.info(f"Best model saved → {best_path}")
+        best_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_best = best_path.with_name(f".{best_path.name}.tmp.{os.getpid()}")
+        try:
+            import shutil
+            shutil.copyfile(checkpoint_path, tmp_best)
+            os.replace(tmp_best, best_path)
+        finally:
+            tmp_best.unlink(missing_ok=True)
+        logger.info(f"Best model saved -> {best_path}")
     return checkpoint_path
 
 
@@ -222,6 +229,8 @@ def evaluate_model(
 ) -> float:
     model.eval()
     total_loss = 0.0
+    evaluated_batches = 0
+    skipped_batches = 0
     use_autocast = use_amp and device.type == "cuda"
     eval_dtype = amp_dtype if (use_autocast and amp_dtype) else None
     with torch.no_grad():
@@ -230,13 +239,17 @@ def evaluate_model(
             try:
                 input_ids, target_ids = _unpack_batch(batch, device)
             except Exception as exc:
-                logger.warning(f"Skipping batch {step}: {exc}")
+                skipped_batches += 1
+                logger.warning(f"Skipping batch {step} (skipped={skipped_batches}): {exc}")
                 continue
             with autocast(device_type=device.type, dtype=eval_dtype) if use_autocast else nullcontext():
                 loss, _ = compute_clm_loss(model, input_ids, target_ids, criterion)
             total_loss += loss.item()
-            pbar.set_postfix({"loss": f"{total_loss / (step + 1):.4f}"})
-    return total_loss / max(len(test_loader), 1)
+            evaluated_batches += 1
+            pbar.set_postfix({"loss": f"{total_loss / evaluated_batches:.4f}"})
+    if evaluated_batches == 0:
+        return float("inf") if skipped_batches > 0 else 0.0
+    return total_loss / evaluated_batches
 
 
 def make_cosine_schedule_with_warmup(
@@ -343,7 +356,9 @@ def train_model(
     logger.info(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
 
     optimizer, amp_dtype, scaler = _build_optimizer_and_amp(model, device, learning_rate, weight_decay, use_amp)
-    scheduler = make_cosine_schedule_with_warmup(optimizer, warmup_steps=WARMUP_STEPS, total_steps=TOTAL_TRAINING_STEPS, min_lr_ratio=MIN_LR_RATIO)
+    scheduler = make_cosine_schedule_with_warmup(
+        optimizer, warmup_steps=WARMUP_STEPS, total_steps=TOTAL_TRAINING_STEPS, min_lr_ratio=MIN_LR_RATIO
+    )
     criterion = nn.CrossEntropyLoss(label_smoothing=LABEL_SMOOTHING)
 
     stats: Dict[str, List[Any]] = {

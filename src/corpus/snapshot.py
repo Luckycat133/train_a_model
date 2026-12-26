@@ -28,11 +28,29 @@ import os
 import shutil
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Set
 
-from datasketch import MinHash, MinHashLSH
-from opencc import OpenCC
-import xxhash
+try:
+    from datasketch import MinHash, MinHashLSH  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    MinHash = None  # type: ignore[assignment]
+    MinHashLSH = None  # type: ignore[assignment]
+
+try:
+    from opencc import OpenCC  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    OpenCC = None  # type: ignore[assignment]
+try:
+    import xxhash as _xxhash  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    _xxhash = None
+
+
+def _xxh32_intdigest(data: bytes) -> int:
+    if _xxhash is not None:
+        return int(_xxhash.xxh32_intdigest(data))
+    digest = hashlib.blake2b(data, digest_size=4).digest()
+    return int.from_bytes(digest, "little") & 0xFFFFFFFF
 from functools import lru_cache
 import tempfile
 
@@ -76,8 +94,11 @@ def _is_punct_or_space(ch: str) -> bool:
 
 class _OpenCC:
     def __init__(self):
-        self.converter = OpenCC('t2s')
-    def convert(self,text):
+        self.converter = OpenCC('t2s') if OpenCC is not None else None
+
+    def convert(self, text):
+        if self.converter is None:
+            return text
         return self.converter.convert(text)
 
 
@@ -104,7 +125,7 @@ def _gram_n(text: str) -> int:
 
 
 def _minhash(shingles, seed):
-    m = MinHash(num_perm=NUM_PERM, seed=seed, hashfunc=xxhash.xxh32_intdigest)
+    m = MinHash(num_perm=NUM_PERM, seed=seed, hashfunc=_xxh32_intdigest)
     batch=[]
     for sh in sorted(shingles):
         batch.append(sh.encode('utf-8'))

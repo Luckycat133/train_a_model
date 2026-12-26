@@ -15,7 +15,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 SCHEMA_VERSION = "classical-milestone-comparison-v1"
 PANEL_SNAPSHOT_FORMAT = "classical-panel-snapshot-v1"

@@ -514,7 +514,7 @@ def train(args, *, store=None):
                 log_components = rep_weight > 0 and (updates + 1) % 25 == 0
                 loss_parts = []
 
-                def loss_fn(x, y):
+                def loss_fn(x, y):  # noqa: B023
                     x_cpu, y_cpu = torch.from_numpy(x), torch.from_numpy(y)
                     x_t = x_cpu.to(device)
                     y_t = y_cpu.to(device)
@@ -522,11 +522,11 @@ def train(args, *, store=None):
                         logits = stage_logits(model, x_t, isolate).float()
                     loss = F.cross_entropy(logits.flatten(0, 1), y_t.flatten(),
                                            ignore_index=-100, reduction='sum')
-                    if rep_weight > 0:
-                        penalty = rep_weight * repetition_loss(
-                            logits, x_cpu, y_cpu, ngram=rep_ngram, window=rep_window, **rep_options)
-                        if log_components:
-                            loss_parts.append((loss.detach(), penalty.detach()))
+                    if rep_weight > 0:  # noqa: B023
+                        penalty = rep_weight * repetition_loss(  # noqa: B023
+                            logits, x_cpu, y_cpu, ngram=rep_ngram, window=rep_window, **rep_options)  # noqa: B023
+                        if log_components:  # noqa: B023
+                            loss_parts.append((loss.detach(), penalty.detach()))  # noqa: B023
                         loss = loss + penalty
                     return loss
                 loss, retries = optimizer_update(model, optimizer, scheduler, scaler, window, nvalid, loss_fn, cuda=cuda)

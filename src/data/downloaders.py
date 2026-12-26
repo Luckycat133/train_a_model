@@ -30,6 +30,12 @@ _DEFAULT_HEADERS = {
 }
 
 
+DEFAULT_MAX_ARCHIVE_MEMBER_BYTES = 512 * 1024 * 1024
+DEFAULT_MAX_ARCHIVE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+DEFAULT_MAX_ARCHIVE_MEMBERS = 4096
+DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+
+
 def safe_target_path(base_dir: Union[str, Path], relative_name: Union[str, Path]) -> Path:
     """Resolve ``relative_name`` inside ``base_dir``, rejecting traversal, absolute paths, and symlink escapes."""
     raw = str(relative_name)
@@ -40,6 +46,13 @@ def safe_target_path(base_dir: Union[str, Path], relative_name: Union[str, Path]
         raise ValueError(f"Target path escapes output directory: {relative_name}")
     root = Path(base_dir).resolve()
     candidate = root / rel
+    current = root
+    for part in rel.parts:
+        if part in ("", "."):
+            continue
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"Target path escapes output directory: {relative_name}")
     resolved = candidate.resolve()
     if resolved != root and root not in resolved.parents:
         raise ValueError(f"Target path escapes output directory: {relative_name}")
@@ -54,53 +67,122 @@ def verify_checksum(file_path: Union[str, Path], expected_hash: str, algorithm: 
     return sha256_file(target, algorithm=algorithm).lower() == expected_hash.strip().lower()
 
 
-def extract_archive(archive_path: Union[str, Path], extract_dir: Union[str, Path]) -> List[Path]:
+def _remove_extracted_artifacts(dest_root: Path, extracted: List[Path]) -> None:
+    """Best-effort rollback of files written during a failed archive extraction."""
+    for item in reversed(extracted):
+        try:
+            if item.is_symlink() or item.is_file():
+                item.unlink(missing_ok=True)
+        except OSError:
+            pass
+    resolved_root = dest_root.resolve()
+    dirs = {
+        p
+        for item in extracted
+        for p in item.parents
+        if p != dest_root and (dest_root in p.parents or p == dest_root)
+    }
+    for directory in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
+        try:
+            if directory.is_symlink() or directory.resolve() == resolved_root:
+                continue
+            directory.rmdir()
+        except OSError:
+            pass
+
+
+def _open_nofollow_write(target: Path):
+    """Open a regular file inside the destination tree without following symlinks."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(target, flags, 0o644)
+    return os.fdopen(fd, "wb")
+
+
+def extract_archive(
+    archive_path: Union[str, Path],
+    extract_dir: Union[str, Path],
+    *,
+    max_member_bytes: int = DEFAULT_MAX_ARCHIVE_MEMBER_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_ARCHIVE_TOTAL_BYTES,
+    max_members: int = DEFAULT_MAX_ARCHIVE_MEMBERS,
+) -> List[Path]:
     """Unpack ``.zip`` or ``.tar*`` archives into ``extract_dir`` while blocking ZipSlip/TarSlip traversal."""
     src = Path(archive_path)
     dest_root = Path(extract_dir)
     dest_root.mkdir(parents=True, exist_ok=True)
     resolved_root = dest_root.resolve()
     extracted: List[Path] = []
+    total_bytes = 0
 
     if zipfile.is_zipfile(src):
         with zipfile.ZipFile(src, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > max_members:
+                raise ValueError(f"Archive member count ({len(infos)}) exceeds limit ({max_members})")
             targets: List[Tuple[zipfile.ZipInfo, Path]] = []
-            for info in zf.infolist():
+            for info in infos:
                 mode = (info.external_attr >> 16) & 0o170000
                 if mode == 0o120000:
                     raise ValueError(f"Archive symlink entry rejected: {info.filename}")
+                if info.file_size > max_member_bytes:
+                    raise ValueError(f"Archive member exceeds size limit: {info.filename}")
                 target = safe_target_path(resolved_root, info.filename)
                 targets.append((info, target))
-            for info, target in targets:
-                if info.is_dir():
-                    target.mkdir(parents=True, exist_ok=True)
-                else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(info, "r") as src_f, open(target, "wb") as dst_f:
-                        while chunk := src_f.read(65536):
-                            dst_f.write(chunk)
-                    extracted.append(target)
+            try:
+                for info, target in targets:
+                    if info.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        member_bytes = 0
+                        with zf.open(info, "r") as src_f, _open_nofollow_write(target) as dst_f:
+                            while chunk := src_f.read(65536):
+                                member_bytes += len(chunk)
+                                total_bytes += len(chunk)
+                                if member_bytes > max_member_bytes or total_bytes > max_total_bytes:
+                                    raise ValueError(f"Archive extraction exceeded size limit on: {info.filename}")
+                                dst_f.write(chunk)
+                        extracted.append(target)
+            except Exception:
+                _remove_extracted_artifacts(dest_root, extracted)
+                raise
         return extracted
 
     if tarfile.is_tarfile(src):
         with tarfile.open(src, "r:*") as tf:
+            members = tf.getmembers()
+            if len(members) > max_members:
+                raise ValueError(f"Archive member count ({len(members)}) exceeds limit ({max_members})")
             tar_targets: List[Tuple[tarfile.TarInfo, Path]] = []
-            for member in tf.getmembers():
+            for member in members:
                 if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo():
                     raise ValueError(f"Unsafe tar member rejected: {member.name}")
+                if member.isfile() and member.size > max_member_bytes:
+                    raise ValueError(f"Archive member exceeds size limit: {member.name}")
                 target = safe_target_path(resolved_root, member.name)
                 tar_targets.append((member, target))
-            for member, target in tar_targets:
-                if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
-                elif member.isfile():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    reader = tf.extractfile(member)
-                    if reader is not None:
-                        with reader, open(target, "wb") as dst_f:
-                            while chunk := reader.read(65536):
-                                dst_f.write(chunk)
-                        extracted.append(target)
+            try:
+                for member, target in tar_targets:
+                    if member.isdir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    elif member.isfile():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        reader = tf.extractfile(member)
+                        if reader is not None:
+                            member_bytes = 0
+                            with reader, _open_nofollow_write(target) as dst_f:
+                                while chunk := reader.read(65536):
+                                    member_bytes += len(chunk)
+                                    total_bytes += len(chunk)
+                                    if member_bytes > max_member_bytes or total_bytes > max_total_bytes:
+                                        raise ValueError(f"Archive extraction exceeded size limit on: {member.name}")
+                                    dst_f.write(chunk)
+                            extracted.append(target)
+            except Exception:
+                _remove_extracted_artifacts(dest_root, extracted)
+                raise
         return extracted
 
     raise ValueError(f"Unsupported archive format: {src}")
@@ -184,26 +266,55 @@ class BaseDownloader(ABC):
             target.unlink()
 
         part_path = target.with_name(f"{target.name}.part")
+        if part_path.is_symlink():
+            raise ValueError(f"Refusing to use symlink part path: {part_path}")
         if not resume and part_path.exists():
             part_path.unlink()
 
         completed = False
         for attempt in range(self.max_retries):
-            offset = part_path.stat().st_size if (resume and part_path.is_file()) else 0
+            offset = part_path.stat().st_size if (resume and part_path.is_file() and not part_path.is_symlink()) else 0
             req_headers = {**_DEFAULT_HEADERS, **(headers or {})}
             if offset > 0:
                 req_headers["Range"] = f"bytes={offset}-"
             try:
                 with urlopen(Request(url, headers=req_headers), timeout=self.timeout) as resp:
                     status = getattr(resp, "status", None) or resp.getcode() or 200
-                    mode = "ab" if (offset > 0 and status == 206) else "wb"
-                    with open(part_path, mode) as out_f:
-                        while chunk := resp.read(65536):
-                            out_f.write(chunk)
-                        out_f.flush()
-                        os.fsync(out_f.fileno())
-                completed = True
-                break
+                    resp_headers = getattr(resp, "headers", None)
+                    content_range = resp_headers.get("Content-Range", "") if resp_headers is not None else ""
+                    resumed = False
+                    if offset > 0 and status == 206:
+                        expected_prefix = f"bytes {offset}-"
+                        if not content_range or content_range.startswith(expected_prefix):
+                            resumed = True
+                        else:
+                            logger.warning(
+                                f"Invalid Content-Range '{content_range}' for offset {offset}; restarting download: {url}"
+                            )
+                            part_path.unlink(missing_ok=True)
+                    elif offset > 0 and status != 206:
+                        logger.warning(
+                            f"Server ignored Range request (status={status}); discarding stale .part file: {url}"
+                        )
+                        part_path.unlink(missing_ok=True)
+                    if part_path.is_symlink():
+                        raise ValueError(f"Refusing to write to symlink part path: {part_path}")
+                    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if resumed else os.O_TRUNC)
+                    if hasattr(os, "O_NOFOLLOW"):
+                        flags |= os.O_NOFOLLOW
+                    fd = os.open(part_path, flags, 0o644)
+                    try:
+                        with os.fdopen(fd, "ab" if resumed else "wb") as out_f:
+                            while chunk := resp.read(65536):
+                                out_f.write(chunk)
+                            out_f.flush()
+                            if attempt == self.max_retries - 1:
+                                os.fsync(out_f.fileno())
+                    except Exception:
+                        logger.warning(f"写入分片失败，保留已有 .part 进度以便续传: {part_path}")
+                        raise
+                    completed = True
+                    break
             except (URLError, HTTPError) as exc:
                 logger.warning(f"文件下载失败（第{attempt + 1}次尝试）: {url}, 错误: {exc}")
                 if attempt < self.max_retries - 1 and self.backoff_base > 0:
@@ -218,6 +329,8 @@ class BaseDownloader(ABC):
             self._stats["total_failed"] += 1
             raise ValueError(f"Checksum verification failed for {filename}")
 
+        if target.is_symlink():
+            raise ValueError(f"Refusing to replace symlink target: {target}")
         os.replace(part_path, target)
         size = target.stat().st_size
         self._stats["total_downloaded"] += 1
@@ -230,7 +343,8 @@ class BaseDownloader(ABC):
         return self._stats.copy()
 
     def _make_request(
-        self, url: str, headers: Optional[Dict[str, str]] = None, params: Optional[Dict[str, Any]] = None
+        self, url: str, headers: Optional[Dict[str, str]] = None, params: Optional[Dict[str, Any]] = None,
+        max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     ) -> Optional[bytes]:
         if params:
             url = f"{url}?{urllib.parse.urlencode(params)}"
@@ -239,7 +353,17 @@ class BaseDownloader(ABC):
         for attempt in range(self.max_retries):
             try:
                 with urlopen(Request(url, headers=merged_headers), timeout=self.timeout) as response:
-                    return response.read()
+                    chunks: List[bytes] = []
+                    total = 0
+                    while True:
+                        chunk = response.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError(f"Response exceeds max size ({max_bytes} bytes): {url}")
+                        chunks.append(chunk)
+                    return b"".join(chunks)
             except (URLError, HTTPError) as exc:
                 logger.warning(f"请求失败（第{attempt + 1}次尝试）: {url}, 错误: {exc}")
                 if attempt < self.max_retries - 1 and self.backoff_base > 0:

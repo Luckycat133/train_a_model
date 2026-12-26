@@ -54,7 +54,7 @@ def benchmark(out: Path, source: str, work: Path) -> None:
     from src.model import MultiHeadLatentAttention
     from src.trainer import train_model
     from src.training.sft_trainer import SFTConfig, SFTTrainer
-    from tokenizer import ClassicalTokenizer
+    from scripts.tokenizer import ClassicalTokenizer
 
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)

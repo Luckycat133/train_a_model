@@ -173,7 +173,7 @@ class IngestTests(unittest.TestCase):
         with store:
             _add_source(store, "s1", status="approved")
             import hashlib
-            orig_sha = hashlib.sha256("原文内容".encode("utf-8")).hexdigest()
+            hashlib.sha256("原文内容".encode("utf-8")).hexdigest()
             clean_sha = hashlib.sha256("清洗后内容".encode("utf-8")).hexdigest()
             doc_id = store.ingest(source_id="s1", record_id="rec1", work_id="w1",
                                   original_text="原文内容", clean_text="清洗后内容",

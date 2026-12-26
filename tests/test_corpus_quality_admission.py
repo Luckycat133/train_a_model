@@ -33,7 +33,7 @@ def test_admission_excludes_gaiji_but_search_retains_original_and_review(tmp_pat
                 original_text=text,clean_text=text,pipeline_version='classical-clean-v2')
     audit_quality(db)
     with CorpusStore(db) as store:
-        report = export_snapshot(store, tmp_path/'snapshot', near_dedup=False)
+        export_snapshot(store, tmp_path/'snapshot', near_dedup=False)
     # The sealed output itself must never contain the placeholder.
     text = ''.join(p.read_text() for p in (tmp_path/'snapshot').rglob('*.jsonl'))
     assert '&ZX-' not in text

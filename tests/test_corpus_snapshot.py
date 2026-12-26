@@ -188,7 +188,7 @@ class BasicExportTests(unittest.TestCase):
         ]
         store = _FakeStore(docs)
         out_dir = self.env.out("snapshot_out")
-        manifest = export_snapshot(store, out_dir, seed=SEED, near_dedup=True)
+        export_snapshot(store, out_dir, seed=SEED, near_dedup=True)
 
         self.assertTrue(store.last_admitted_only is True)
         for split in ("train", "validation", "test"):

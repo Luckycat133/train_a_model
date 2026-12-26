@@ -21,7 +21,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from scripts.classical_eval import milestone_comparator, stage_trajectory  # noqa: E402
-from scripts.colab_r4 import checkpoint_inventory, quota_ledger, receipt_validator  # noqa: E402
+from scripts.colab_r4 import checkpoint_inventory, quota_ledger  # noqa: E402
 
 CLI_VERSION = "0.10.35"
 

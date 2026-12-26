@@ -265,7 +265,7 @@ def test_build_ablation_verdict_deterministic_and_policy_exit():
 def test_build_ablation_verdict_rejects_self_comparison_and_mismatches():
     spec = _make_spec()
     ctrl_report = _make_report(SHA_CTRL, FP_CTRL, 1200)
-    treat_report = _make_report(SHA_TREAT, FP_TREAT, 1200)
+    _make_report(SHA_TREAT, FP_TREAT, 1200)
     ctrl_receipt = _make_receipt(SHA_CTRL, FP_CTRL, 1200)
     treat_receipt = _make_receipt(SHA_TREAT, FP_TREAT, 1200)
 

@@ -96,7 +96,7 @@ def test_pilot_evidence_retention_and_selection():
         raise AssertionError("accepted invalid result")
 
     for changed in (None, receipt(67), receipt(69), dict(rec, file_id="elsewhere")):
-        reject(lambda: m.check_same_cloud_point(changed, rec))
+        reject(lambda c=changed: m.check_same_cloud_point(c, rec))
     for change in [
         {"updates": 42, "stop_reason": "signal", "signals": [15]},
         {"updates": 67},
@@ -165,14 +165,14 @@ def test_pilot_evidence_retention_and_selection():
     assert not m.choose(both)["unlikelihood_enabled"]
     assert m.choose(both, repetition_weight=0.1)["unlikelihood_enabled"]
     y["common_validation"]["splits"]["new"]["nll"] += 0.03
-    reject(lambda: choose(x, y))
+    reject(lambda y_=y: choose(x, y_))
     new = y["common_validation"]["splits"]["new"]
     new["ppl"] = math.exp(new["nll"])
     assert choose(x, y) == "shared"
     for key, value in (("batch", 1), ("precision", "fp32")):
         y = trial()
         y["common_validation"][key] = value
-        reject(lambda: choose(x, y))
+        reject(lambda y_=y: choose(x, y_))
     y = trial()
     y["samples_after"][1].update(continuation="月", generated_tokens=1, ended_eos=True)
     assert choose(x, y) == "shared"
@@ -188,19 +188,19 @@ def test_pilot_evidence_retention_and_selection():
     reject(lambda: ok(y))
     y = trial()
     y["common_validation"]["splits"]["old"]["sha256"] = "other"
-    reject(lambda: choose(x, y))
+    reject(lambda y_=y: choose(x, y_))
     y = trial()
     y["common_validation"]["splits"]["new"]["nll"] = float("nan")
-    reject(lambda: choose(x, y))
+    reject(lambda y_=y: choose(x, y_))
     y = trial()
     y["common_validation"]["receipt"] = receipt(67)
-    reject(lambda: choose(x, y))
+    reject(lambda y_=y: choose(x, y_))
     y = trial()
     y["tokens"] += 1
-    reject(lambda: choose(x, y))
+    reject(lambda y_=y: choose(x, y_))
     y = trial()
     y["common_validation"]["attention"] = "other"
-    reject(lambda: choose(x, y))
+    reject(lambda y_=y: choose(x, y_))
 
 
 def test_different_runs_do_not_share_rates():

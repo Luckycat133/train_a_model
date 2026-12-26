@@ -272,6 +272,9 @@ class SentenceFormatter(BaseFormatter):
         with self._open_output(in_path, out_path) as out_f:
             for item in self._read_jsonl(in_path, encoding=self.encoding):
                 self.stats.input_count += 1
+                if not isinstance(item, dict):
+                    self.stats.skipped_count += 1
+                    continue
                 sentences = self.format(item.get(text_key, ""))
                 if not sentences:
                     self.stats.skipped_count += 1

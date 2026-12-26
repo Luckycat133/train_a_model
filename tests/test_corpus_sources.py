@@ -1,6 +1,6 @@
 import json,tempfile,unittest
 from pathlib import Path
-from src.corpus.sources import poetry_records,kanripo_records,catalogue_entries,work_id
+from src.corpus.sources import poetry_records,kanripo_records,work_id
 class SourcesTest(unittest.TestCase):
  def test_poetry_lists_nested_original_fields(self):
   with tempfile.TemporaryDirectory() as d:

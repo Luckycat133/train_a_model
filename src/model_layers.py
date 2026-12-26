@@ -31,11 +31,9 @@ except Exception:  # pragma: no cover - fallback for lightweight non-PyTorch env
 TORCH_AVAILABLE = torch is not None
 
 from src.config import (
-    DEFAULT_D_MODEL, DEFAULT_DIM_FEEDFORWARD, DEFAULT_DROPOUT, DEFAULT_MAX_LEN, DEFAULT_NHEAD,
-    DEFAULT_NUM_LAYERS, MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS, SWA_WINDOW_SIZE, USE_FLASH_ATTENTION,
-    USE_SLIDING_WINDOW, USE_WEIGHT_TYING
+    DEFAULT_DIM_FEEDFORWARD, DEFAULT_DROPOUT, DEFAULT_MAX_LEN, MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS, SWA_WINDOW_SIZE, USE_FLASH_ATTENTION,
+    USE_SLIDING_WINDOW
 )
-from src.model_config import ModelArchitectureConfig
 
 
 def _validate_and_reshape_mask(

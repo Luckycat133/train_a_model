@@ -1,6 +1,5 @@
 """General-purpose utility functions for the Lingmao Moyun system."""
 
-import os
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
@@ -84,13 +83,15 @@ def plot_training_stats(stats: Dict[str, Any], save_dir: Union[str, Path]) -> st
     save_path = str(save_dir / f"training_stats_{int(time.time())}.png")
 
     if MATPLOTLIB_AVAILABLE:
-        plt.figure()
-        plt.plot(stats.get("losses", []))
-        plt.xlabel("epoch")
-        plt.ylabel("loss")
-        plt.tight_layout()
-        plt.savefig(save_path)
-        plt.close()
+        fig = plt.figure()
+        try:
+            plt.plot(stats.get("losses", []))
+            plt.xlabel("epoch")
+            plt.ylabel("loss")
+            plt.tight_layout()
+            plt.savefig(save_path)
+        finally:
+            plt.close(fig)
     else:
         plt.savefig(save_path)  # writes empty sentinel
 

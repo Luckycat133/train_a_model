@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,23 +7,21 @@ name = "lingmao-moyun"
 version = "0.10.35"
 description = "Classical Chinese 126M LLM pretraining & zero-dependency reproducible ops/eval toolkit"
 readme = "README.md"
-license = {text = "Apache-2.0"}
 requires-python = ">=3.9"
 dependencies = []
-
-[project.optional-dependencies]
-train = [
-    "torch>=2.13.0",
-    "numpy>=2.5.1,<3.0.0",
-    "tqdm>=4.70.0",
-    "pyyaml>=6.0.3",
-]
-dev = [
-    "pytest>=8.0",
-]
 
 [project.scripts]
 lingmao = "scripts.classical_ops:main"
 
 [tool.setuptools.packages.find]
 include = ["scripts*", "src*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E9", "F", "W605", "B018", "B023", "E722"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/__init__.py" = ["F401"]

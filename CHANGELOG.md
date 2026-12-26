@@ -4,7 +4,15 @@
 
 ## Unreleased
 
-- 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
+- Snapshot synced to `refactor/audit-20261220` (`f4d2be9` — resolve validator lint errors, sync docs, and harden config; supersedes the earlier `b7bea72`, `85d0dd1`, and `74f0c7a` notes, as of 2026-12-23).
+- Documented contract boundaries for `src/training/sft_trainer.py:175` (`SFTTrainer.__init__` single-process CPU guard), `src/evaluation/base_evaluator.py:286` (`BaseEvaluator._evaluate` abstract hook), and `src/data/base_dataset.py:123` (`BaseDataset._process_single_item` abstract hook).
+- Harden `CheckpointManager.restore_training_state` to raise `RuntimeError` on optimizer/scheduler state restoration failure, ignore transient dotfiles and `*.tmp` artifacts during manifest validation, and sample head/tail/strided indices in `compute_resume_fingerprint`.
+- Harden `api/server.py` to reject booleans in `validate_generation_params`, deduplicate terminal SSE `done` frames in `generate_stream_endpoint`, and wrap streaming inference in `iter_sse_events` with sanitized SSE error frames.
+- Remove import-time `download.log` file handler in `scripts/download_data.py`, harden `_resolve_output_path` and atomic temp-file writes, return a boolean status from `_save_checkpoint`, and reject trailing-slash URLs in `download_multiple`.
+- Sort discovered `**/*.jsonl` directory inputs in `src/dataset.py` for deterministic ordering, harden `compute_resume_fingerprint` in `src/training/runtime.py` with `blake2b` sample hashing and non-list/mapping dataset fallbacks, and verify `--model_save_dir` output directory creation in `.github/workflows/ci.yml`.
+- Harden `src/trainer.py` `evaluate_model` batch accounting (track `evaluated_batches` and `skipped_batches`, return `inf` when all batches are skipped), add `expected_fingerprint` and `restore_rng` guards to `CheckpointManager.load` in `src/training/checkpoint_manager.py`, and read `model_config` architecture metadata when loading checkpoints in `scripts/quantize_model.py`.
+- Convert `scripts/prepare_data.py` Unicode regex to a raw string literal, update `tokenizer.py` archive-status docstring, add `__all__` in `processor.py`, and clear Ruff lint checks across owned scripts/tests.
+- Add `ruff.toml` (`ruff==0.9.10` in CI baseline) with `refactor/*` push trigger and concurrency cancellation; fix `tests/tokenizer.py` undefined/shadowed names, remove unused variables across legacy test scripts, and sync relative documentation links.
 
 ## [0.10.35] - 2026-12-26
 

@@ -21,8 +21,7 @@
 import json
 import re
 from pathlib import Path
-from typing import Any, Counter, Dict, List, Optional, Set, Tuple, Union
-from collections import defaultdict
+from typing import Any, Counter, Dict, List, Optional, Tuple, Union
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -347,18 +346,18 @@ class DataAnalyzer:
         print(f"总词数: {self.stats.total_words}")
         print(f"唯一字符数: {self.stats.unique_chars}")
         print(f"唯一词数: {self.stats.unique_words}")
-        print(f"\n长度统计:")
+        print("\n长度统计:")
         print(f"  平均长度: {self.stats.avg_length:.2f}")
         print(f"  中位长度: {self.stats.median_length:.2f}")
         print(f"  最小长度: {self.stats.min_length}")
         print(f"  最大长度: {self.stats.max_length}")
         print(f"  标准差: {self.stats.std_length:.2f}")
 
-        print(f"\n长度分布:")
+        print("\n长度分布:")
         for label, count in list(self.stats.length_distribution.items())[:10]:
             print(f"  {label}: {count}")
 
-        print(f"\n高频字符 Top 20:")
+        print("\n高频字符 Top 20:")
         for char, count in list(self.stats.char_frequency.items())[:20]:
             display_char = char if char not in "\n\t" else f"\\{ord(char):02x}"
             print(f"  '{display_char}': {count}")
@@ -479,9 +478,8 @@ class VocabularyAnalyzer:
         return words
 
     def _build_vocab(self):
-        """根据频率构建词汇表。"""
-        special_token_count = len(self.special_tokens)
-        max_tokens = self.max_vocab_size - special_token_count
+        """按累计频率为新词分配空闲 ID，保留已有词条的编号。"""
+        max_tokens = self.max_vocab_size - len(self.token_to_id)
 
         if max_tokens <= 0:
             return
@@ -489,13 +487,13 @@ class VocabularyAnalyzer:
         filtered_tokens = [
             (token, freq)
             for token, freq in self.freq.items()
-            if freq >= self.min_freq
+            if freq >= self.min_freq and token not in self.token_to_id
         ]
 
         sorted_tokens = sorted(filtered_tokens, key=lambda x: (-x[1], x[0]))
 
-        for idx, (token, _) in enumerate(sorted_tokens[:max_tokens]):
-            token_id = special_token_count + idx
+        free_ids = (i for i in range(self.max_vocab_size) if i not in self.id_to_token)
+        for (token, _), token_id in zip(sorted_tokens[:max_tokens], free_ids):
             self.token_to_id[token] = token_id
             self.id_to_token[token_id] = token
 
@@ -672,19 +670,20 @@ class VocabularyAnalyzer:
             format: 文件格式（json/txt）。
         """
         input_path = Path(input_path)
+        token_to_id, id_to_token, freq = self.token_to_id, self.id_to_token, self.freq
 
         if format == "json":
             with open(input_path, "r", encoding="utf-8") as f:
                 vocab_data = json.load(f)
 
-            self.token_to_id = vocab_data["token_to_id"]
-            self.id_to_token = {int(k): v for k, v in vocab_data["id_to_token"].items()}
-            if "frequency" in vocab_data:
-                self.freq = Counter(vocab_data["frequency"])
+            token_to_id = vocab_data["token_to_id"]
+            id_to_token = {int(k): v for k, v in vocab_data["id_to_token"].items()}
+            freq = Counter(vocab_data.get("frequency", {}))
 
         elif format == "txt":
-            self.token_to_id = self.special_tokens.copy()
-            self.id_to_token = {v: k for k, v in self.special_tokens.items()}
+            token_to_id = self.special_tokens.copy()
+            id_to_token = {v: k for k, v in self.special_tokens.items()}
+            freq = Counter()
 
             with open(input_path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -692,12 +691,15 @@ class VocabularyAnalyzer:
                     if len(parts) >= 2:
                         token_id = int(parts[0])
                         token = parts[1]
-                        self.token_to_id[token] = token_id
-                        self.id_to_token[token_id] = token
+                        token_to_id[token] = token_id
+                        id_to_token[token_id] = token
                         if len(parts) >= 3:
-                            self.freq[token] = int(parts[2])
+                            freq[token] = int(parts[2])
 
-        logger.info(f"词汇表已加载: {len(self.token_to_id)} 个词条")
+        # 读完并完成原有转换、计数后再一起替换，失败时不污染现有词表。
+        size = len(token_to_id)
+        self.token_to_id, self.id_to_token, self.freq = token_to_id, id_to_token, freq
+        logger.info(f"词汇表已加载: {size} 个词条")
 
     def print_summary(self):
         """打印词汇表摘要。"""
@@ -711,13 +713,13 @@ class VocabularyAnalyzer:
         print(f"词条类型: {stats['vocab_type']}")
         print(f"最小频率: {stats['min_freq']}")
         print(f"特殊标记: {', '.join(stats['special_tokens'])}")
-        print(f"\n频率统计:")
+        print("\n频率统计:")
         print(f"  平均频率: {stats['freq_mean']:.2f}")
         print(f"  标准差: {stats['freq_std']:.2f}")
         print(f"  最大频率: {stats['freq_max']}")
         print(f"  最小频率: {stats['freq_min']}")
 
-        print(f"\n高频词 Top 30:")
+        print("\n高频词 Top 30:")
         sorted_by_freq = sorted(self.freq.items(), key=lambda x: -x[1])
         for token, freq in sorted_by_freq[:30]:
             display_token = token if len(token) < 10 else token[:7] + "..."

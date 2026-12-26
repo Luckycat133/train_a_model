@@ -20,8 +20,6 @@ except Exception:  # pragma: no cover
 from src.evaluation._shared import DatasetMetric, can_share_collection
 from src.evaluation.base_evaluator import BaseEvaluator, EvaluationResult, EvaluatorType
 
-_TokenMetric = DatasetMetric
-
 
 @dataclass
 class DiversityMetrics:
@@ -305,7 +303,7 @@ class StreamingDiversityEvaluator(DiversityEvaluator):
         stats["total_tokens"] += len(tokens)
         stats["unique_tokens"].update(tokens)
         stats["token_frequencies"].update(tokens)
-        for n in range(self.ngram_range[0], min(self.ngram_range[1] + 1, 5)):
+        for n in range(self.ngram_range[0], self.ngram_range[1] + 1):
             stats["ngram_frequencies"][n].update(_extract_ngrams(tokens, n))
 
     def get_metrics(self) -> Dict[str, float]:

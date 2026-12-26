@@ -7,9 +7,6 @@ Only synthetic placeholder IDs and hashes appear here.
 import hashlib
 import os
 import shutil
-import stat
-import time
-from pathlib import Path
 
 import pytest
 

@@ -30,17 +30,16 @@ import zipfile
 import pytest
 import torch
 
-from src.config import ModelArchitectureConfig, VERSION
-from src.data.cleaners import CleaningPipeline, DataCleaner, TextCleaner
+from src.config import VERSION
+from src.data.cleaners import CleaningPipeline, TextCleaner
 from src.data.downloaders import (
     CustomDownloader, PoetryDownloader, WikiDownloader, create_downloader, extract_archive, safe_target_path,
     verify_checksum
 )
 from src.data.formatters import JSONLFormatter, SentenceFormatter
-from src.model import ModernAttention, MultiHeadLatentAttention, SimpleTransformer
-from src.trainer import train_model
+from src.model import ModernAttention, MultiHeadLatentAttention
 from src.training.pretrain import CausalLMTrainingConfig, create_pretrain_trainer
-from src.training.rl_trainer import DPOTrainer, GRPOTrainer, PreferenceDataset, RLConfig, create_rl_trainer
+from src.training.rl_trainer import GRPOTrainer, PreferenceDataset, RLConfig, create_rl_trainer
 from src.training.sft_trainer import create_sft_trainer
 from tokenizer import ClassicalTokenizer
 

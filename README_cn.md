@@ -1,6 +1,8 @@
 # My LLM Project
 
-[English](./README.md) | [中文](./README_cn.md)
+> **Archived / Legacy Overview**: This bilingual summary is kept for link compatibility. The canonical closeout guide, verified commands, and archive boundaries live in [README.md](./README.md) and [EXPERIMENT_REPORT.md](./EXPERIMENT_REPORT.md).
+
+[Canonical README](./README.md) | [English Overview](./README_en.md)
 
 ---
 
@@ -29,7 +31,7 @@
 ├── docs/            # 项目文档
 ├── model_weights/   # 模型权重
 ├── processors/      # 数据处理器
-└── test/            # 测试用例
+└── tests/           # 测试用例
 ```
 
 ### 数据集收集说明
@@ -56,21 +58,21 @@
 3. 运行分词器
 
    ```bash
-   python tokenizer.py
+   python scripts/tokenizer.py
    ```
 
 4. 运行训练
 
    ```bash
-   python train_model.py
+   python -m src.run --quick --no_cuda
    ```
 
 ---
 
 ## 文档
 
-- [项目概览](./docs/cn/project_overview.md)
-- [目录结构说明](./docs/cn/standards/directory_structure.md)
+- [项目概览](./docs/cn/DOCS_cn.md)
+- [目录结构说明](./docs/README.md)
 - [更新日志](./changelog/cn/)
 
 ---
@@ -102,7 +104,7 @@
 1. 运行分词器脚本：
 
    ```bash
-   python tokenizer.py
+   python scripts/tokenizer.py
    ```
 
 2. 检查输出的分词文件，确保分词效果符合预期。
@@ -114,7 +116,7 @@
 2. 启动训练：
 
    ```bash
-   python train_model.py
+   python -m src.run --quick --no_cuda
    ```
 
 3. 训练过程中可观察 loss、accuracy 等指标，及时调整参数。

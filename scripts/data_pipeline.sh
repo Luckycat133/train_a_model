@@ -367,25 +367,35 @@ with open(input_file, 'r', encoding='utf-8') as f:
         
         try:
             record = json.loads(line)
-            
-            for field in required_fields:
-                if field not in record:
-                    errors.append(f"Line {line_num}: Missing required field '{field}'")
-                    stats['errors'] += 1
-                    break
-            
-            content = record.get('content', '')
-            stats['total_length'] += len(content)
-            
-            book = record.get('book', 'unknown')
-            stats['by_book'][book] = stats['by_book'].get(book, 0) + 1
-            
         except json.JSONDecodeError as e:
             errors.append(f"Line {line_num}: Invalid JSON - {e}")
             stats['errors'] += 1
+            continue
 
-if stats['total'] > 0:
-    stats['avg_length'] = stats['total_length'] / stats['total']
+        if not isinstance(record, dict):
+            errors.append(f"Line {line_num}: Expected a JSON object")
+            stats['errors'] += 1
+            continue
+
+        missing = next((field for field in required_fields if field not in record), None)
+        if missing is not None:
+            errors.append(f"Line {line_num}: Missing required field '{missing}'")
+            stats['errors'] += 1
+            continue
+
+        invalid = next((field for field in ('content', 'book') if not isinstance(record[field], str)), None)
+        if invalid is not None:
+            errors.append(f"Line {line_num}: Field '{invalid}' must be a string")
+            stats['errors'] += 1
+            continue
+
+        stats['total_length'] += len(record['content'])
+        book = record['book']
+        stats['by_book'][book] = stats['by_book'].get(book, 0) + 1
+
+valid_count = stats['total'] - stats['errors']
+if valid_count:
+    stats['avg_length'] = stats['total_length'] / valid_count
 
 print("\n" + "="*50)
 print("VALIDATION REPORT")
@@ -438,7 +448,7 @@ input_file, output_file, project_root = sys.argv[1:]
 sys.path.insert(0, project_root)
 
 from pathlib import Path
-from tokenizer import ClassicalTokenizer
+from scripts.tokenizer import ClassicalTokenizer
 
 tokenizer = ClassicalTokenizer()
 tokenizer.load(str(Path(project_root) / "tokenizer.json"))
@@ -482,7 +492,16 @@ show_stats() {
     for file in "$PROCESSED_DIR"/*.jsonl "$DATA_DIR"/*.jsonl "$DATA_DIR"/*.json; do
         if [ -f "$file" ]; then
             local records
-            records=$(wc -l < "$file" 2>/dev/null || echo "0")
+            if [[ "$file" == *.jsonl ]]; then
+                # Match validate's nonblank row boundaries without parsing JSON.
+                records=$(python3 -c '
+import sys
+with open(sys.argv[1], encoding="utf-8", errors="surrogateescape") as source:
+    print(sum(bool(line.strip()) for line in source))
+' "$file" 2>/dev/null || echo "0")
+            else
+                records=$(wc -l < "$file" 2>/dev/null || echo "0")
+            fi
             local size
             size=$(du -h "$file" | cut -f1)
             local filename

@@ -8,28 +8,21 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, field
-import glob
+from dataclasses import asdict
 import json
 import math
-import os
 from pathlib import Path
 import signal
 import time
 from typing import Any, Dict, List, Optional, Union
 
 from src.config import (
-    DEFAULT_ACCUMULATION_STEPS, DEFAULT_BATCH_SIZE, DEFAULT_CHECKPOINT_EVERY, DEFAULT_CONTEXT_LENGTH,
-    DEFAULT_D_MODEL, DEFAULT_DIM_FEEDFORWARD, DEFAULT_DROPOUT, DEFAULT_EPOCHS, DEFAULT_LEARNING_RATE,
-    DEFAULT_MAX_GRAD_NORM, DEFAULT_NHEAD, DEFAULT_NUM_LAYERS, DEFAULT_VOCAB_SIZE, DEFAULT_WEIGHT_DECAY,
-    MIN_LR_RATIO, MLA_LATENT_DIM, MLA_NUM_LATENT_HEADS, MODEL_SAVE_DIR, TOTAL_TRAINING_STEPS, VERSION,
-    WARMUP_STEPS
+    VERSION
 )
 from src.logger import get_logger
-from src.model_config import ModelArchitectureConfig
 from src.training.runtime import (
-    atomic_torch_save, build_adamw_optimizer, clip_and_step_optimizer, prepare_device_batch,
-    record_step_metrics, resolve_device, sha256_file
+    build_adamw_optimizer, clip_and_step_optimizer, prepare_device_batch,
+    record_step_metrics, resolve_device
 )
 
 try:
@@ -115,7 +108,11 @@ class BaseTrainer(ABC):
         return resolve_device()
 
     def _setup_signal_handlers(self) -> None:
+        trainer_ref = self
+
         def handler(sig: int, frame) -> None:
+            trainer_ref.terminate_training = True
+            trainer_ref.save_checkpoint_signal = True
             BaseTrainer.TERMINATE_TRAINING = True
             BaseTrainer.SAVE_CHECKPOINT_SIGNAL = True
             logger.warning("Termination signal received - will save checkpoint and exit")
@@ -162,9 +159,11 @@ class BaseTrainer(ABC):
                     self._normalize_accumulated_gradients()
                     if self.config.max_grad_norm > 0:
                         self.accelerator.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
-                self.optimizer.step()
-                updated = update and not self.accelerator.optimizer_step_was_skipped
-                self.optimizer.zero_grad(set_to_none=True)
+                    self.optimizer.step()
+                    updated = not self.accelerator.optimizer_step_was_skipped
+                    self.optimizer.zero_grad(set_to_none=True)
+                else:
+                    updated = False
             else:
                 (self.scaler.scale(weighted_loss) if self.scaler is not None else weighted_loss).backward()
                 update = self._pending_microbatches == self.config.accumulation_steps or is_last_batch

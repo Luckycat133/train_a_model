@@ -1,6 +1,5 @@
 """Real SQLite -> sealed files -> read-only audit integration and tamper refusal."""
 import importlib.util
-import json
 from pathlib import Path
 import pytest
 from src.corpus.store import CorpusStore

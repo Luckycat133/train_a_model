@@ -3,7 +3,7 @@ import json
 import pytest
 
 from src.dataset import LMDataset
-from tokenizer import ClassicalTokenizer
+from scripts.tokenizer import ClassicalTokenizer
 
 
 def write_vocab(tmp_path, vocab):

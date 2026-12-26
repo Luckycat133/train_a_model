@@ -97,9 +97,9 @@ def load_model_for_eval(
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     
     if config is None:
-        model_config = ModelConfig()
+        _ = ModelConfig()
     else:
-        model_config = config.model
+        _ = config.model
     
     model_kwargs = config.to_model_kwargs() if config else {}
     
@@ -155,7 +155,7 @@ def evaluate_model(
     tok = None
     if os.path.exists(tokenizer_path):
         try:
-            from tokenizer import ClassicalTokenizer
+            from scripts.tokenizer import ClassicalTokenizer
             tok = ClassicalTokenizer()
             tok.load(tokenizer_path)
             logger.info(f"Tokenizer loaded: {len(tok.token_to_id)} tokens")
@@ -249,7 +249,7 @@ def evaluate_generation(
     tok = None
     if os.path.exists(tokenizer_path):
         try:
-            from tokenizer import ClassicalTokenizer
+            from scripts.tokenizer import ClassicalTokenizer
             tok = ClassicalTokenizer()
             tok.load(tokenizer_path)
         except Exception as e:

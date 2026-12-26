@@ -53,7 +53,7 @@ def test_pyproject_toml_metadata_and_entrypoints() -> None:
     data = tomllib.loads(raw)
 
     assert data["build-system"]["build-backend"] == "setuptools.build_meta"
-    assert "setuptools>=61" in data["build-system"]["requires"]
+    assert any(req.startswith("setuptools>=61") for req in data["build-system"]["requires"])
 
     project = data["project"]
     assert project["name"] == "lingmao-moyun"

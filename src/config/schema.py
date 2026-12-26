@@ -7,6 +7,8 @@ data across different training modes: pretraining, SFT, and RL.
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field, field_validator
 
+from src.model_config import ModelArchitectureConfig
+
 
 class ModelConfig(BaseModel):
     """Model architecture configuration."""
@@ -33,8 +35,14 @@ class ModelConfig(BaseModel):
     @field_validator('num_kv_heads')
     @classmethod
     def validate_kv_heads(cls, v, info):
-        if v is not None and v.nhead > info.data['nhead']:
-            raise ValueError(f"num_kv_heads ({v}) cannot exceed nhead ({info.data['nhead']})")
+        if v is None:
+            return v
+        nhead = info.data.get('nhead')
+        if nhead is not None:
+            if v > nhead:
+                raise ValueError(f"num_kv_heads ({v}) cannot exceed nhead ({nhead})")
+            if nhead % v != 0:
+                raise ValueError(f"nhead ({nhead}) must be divisible by num_kv_heads ({v})")
         return v
 
 
@@ -99,7 +107,7 @@ class TokenizerConfig(BaseModel):
     vocab_size: int = Field(default=16000, ge=1000, le=100000, description="Tokenizer vocabulary size")
     special_tokens: List[str] = Field(
         default=["<pad>", "<unk>", "<bos>", "<eos>", "<sep>", "<cls>"],
-        description="Special tokens list"
+        description="Special tokens list",
     )
     use_bpe: bool = Field(default=False, description="Use BPE tokenizer")
     bpe_vocab_size: int = Field(default=32768, ge=1000, le=100000, description="BPE vocabulary size")
@@ -152,7 +160,7 @@ class ExperimentConfig(BaseModel):
 
     def to_trainer_kwargs(self) -> Dict[str, Any]:
         """Convert experiment config to keyword arguments for trainer."""
-        kwargs = {
+        kwargs: Dict[str, Any] = {
             "context_length": self.training.context_length,
             "batch_size": self.training.batch_size,
             "learning_rate": self.training.learning_rate,
@@ -178,6 +186,10 @@ class ExperimentConfig(BaseModel):
         if self.model.use_sliding_window:
             kwargs["use_sliding_window"] = True
             kwargs["window_size"] = self.model.swa_window_size
+        if self.model.use_mla:
+            kwargs["use_mla"] = True
+            kwargs["mla_latent_dim"] = self.model.mla_latent_dim
+            kwargs["mla_num_latent_heads"] = self.model.mla_num_latent_heads
         if self.model.use_moe:
             kwargs["use_moe"] = True
             kwargs["num_experts"] = self.model.num_experts
@@ -186,23 +198,8 @@ class ExperimentConfig(BaseModel):
         return kwargs
 
     def to_model_kwargs(self) -> Dict[str, Any]:
-        """Convert model config to keyword arguments for SimpleTransformer."""
-        return {
-            "vocab_size": self.model.vocab_size,
-            "d_model": self.model.d_model,
-            "nhead": self.model.nhead,
-            "num_layers": self.model.num_layers,
-            "dim_feedforward": self.model.dim_feedforward,
-            "dropout": self.model.dropout,
-            "num_kv_heads": self.model.num_kv_heads,
-            "use_weight_tying": self.model.use_weight_tying,
-            "use_sliding_window": self.model.use_sliding_window,
-            "window_size": self.model.swa_window_size,
-            "mode": self.model.mode,
-            "use_moe": self.model.use_moe,
-            "num_experts": self.model.num_experts,
-            "top_k": self.model.top_k,
-        }
+        """Convert model config to keyword arguments for ``SimpleTransformer``."""
+        return ModelArchitectureConfig.from_source(self.model).to_model_kwargs()
 
 
 class PretrainConfig(ExperimentConfig):

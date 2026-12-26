@@ -4,17 +4,17 @@
 将原始数据转换为项目格式（JSONL），进行数据清洗、去重，添加特殊标记，生成训练/验证/测试集
 """
 
-import os
 import sys
 import re
 import json
 import hashlib
 import argparse
+from bisect import bisect_left
+from itertools import accumulate
 import logging
 from pathlib import Path
 from typing import Dict, List, Set, Optional, Tuple
 from datetime import datetime
-from concurrent.futures import ProcessPoolExecutor, as_completed
 import random
 
 try:
@@ -35,6 +35,35 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _resolve_log_path(filename: str) -> str:
+    log_path = Path(filename)
+    if not log_path.is_absolute():
+        log_path = Path(__file__).resolve().parent.parent / log_path
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    return str(log_path)
+
+
+def _configure_logging(log_filename: str = "prepare_data.log") -> None:
+    root_logger = logging.getLogger()
+    log_path = Path(_resolve_log_path(log_filename))
+    if not root_logger.handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            handlers=[logging.StreamHandler(sys.stdout)],
+        )
+    resolved_log_path = log_path.resolve()
+    has_file_handler = any(
+        isinstance(h, logging.FileHandler)
+        and Path(getattr(h, 'baseFilename', '')).resolve() == resolved_log_path
+        for h in root_logger.handlers
+    )
+    if not has_file_handler:
+        file_handler = logging.FileHandler(resolved_log_path, encoding='utf-8')
+        file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+        root_logger.addHandler(file_handler)
+
+
 SPECIAL_TOKENS = {
     'cls': '[CLS]',
     'sep': '[SEP]',
@@ -52,6 +81,7 @@ class DataCleaner:
     """数据清洗器"""
 
     def __init__(self):
+        self.unicode_pattern = re.compile('[^一-\u9fff㐀-䶿\uff00-\uffef\u3000-〿\u2000-\u206fa-zA-Z0-9\\s,.!?;:\'"。，！？；：""\'\'【】《》（）\\(\\)\\[\\]\\{\\}\\u2014\\u2018\\u2019\\u201c\\u201d\\u3001\\u3002\\uff0c\\uff0e]+')
         self.unicode_pattern = re.compile(
             '[^\u4e00-\u9fff\u3400-\u4dbf\uff00-\uffef'
             '\u3000-\u303f\u2000-\u206f'
@@ -103,7 +133,7 @@ class DataCleaner:
             if not content:
                 continue
 
-            content_hash = hashlib.md5(content.encode('utf-8')).hexdigest()
+            content_hash = hashlib.blake2b(content.encode('utf-8'), digest_size=16).hexdigest()
 
             if content_hash not in seen_hashes:
                 seen_hashes.add(content_hash)
@@ -133,6 +163,16 @@ class DataCleaner:
                 stats['filtered'] += 1
 
         return filtered, stats
+
+
+def _nearest_group_boundary(offsets: List[int], target: int) -> int:
+    """Return a group index; on a tie give the whole group to the earlier split."""
+    right = bisect_left(offsets, target)
+    if right == len(offsets):
+        return right - 1
+    if right and target - offsets[right - 1] < offsets[right] - target:
+        return right - 1
+    return right
 
 
 class DataPreparer:
@@ -180,6 +220,10 @@ class DataPreparer:
 
         try:
             if input_file.suffix == '.json':
+                max_json_bytes = 64 * 1024 * 1024
+                file_size = input_file.stat().st_size
+                if file_size > max_json_bytes:
+                    raise ValueError(f"JSON 文件超过大小上限 ({file_size} > {max_json_bytes} 字节): {input_file}")
                 with open(input_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
 
@@ -205,8 +249,9 @@ class DataPreparer:
                 if content:
                     cleaned = self.cleaner.clean_text(content)
                     if cleaned:
-                        item['content'] = cleaned
-                        cleaned_items.append(item)
+                        item_copy = dict(item)
+                        item_copy['content'] = cleaned
+                        cleaned_items.append(item_copy)
 
             stats['cleaned'] = len(cleaned_items)
 
@@ -219,7 +264,7 @@ class DataPreparer:
             final_items = []
             for item in filtered_items:
                 output_item = {
-                    'id': hashlib.md5(item.get('content', '').encode()).hexdigest()[:16],
+                    'id': hashlib.blake2b(item.get('content', '').encode('utf-8'), digest_size=16).hexdigest(),
                     'category': category,
                     'content': self.add_special_tokens(item['content']),
                     'source': item.get('source', str(input_file.name)),
@@ -241,6 +286,8 @@ class DataPreparer:
 
         except Exception as e:
             logger.error(f"转换文件失败 [{input_file}]: {e}")
+            # Abort before prepare_dataset can read an earlier run's processed shard.
+            raise
 
         return stats
 
@@ -267,9 +314,11 @@ class DataPreparer:
             'dialogue': '对话'
         }
 
-        all_data = []
-
-        for input_file in tqdm(json_files, desc="处理文件"):
+        # Plan shard ownership before writing: later merge steps consume these
+        # files by name, not the in-memory split rows.
+        jobs = []
+        owners: Dict[Path, Path] = {}
+        for input_file in json_files:
             category = "general"
             for cat, _ in category_map.items():
                 if cat in input_file.stem.lower():
@@ -280,6 +329,19 @@ class DataPreparer:
                 continue
 
             output_file = self.output_dir / f"{input_file.stem}_processed.jsonl"
+            if output_file in owners:
+                raise ValueError(
+                    f"处理分片重名: {owners[output_file].name} 与 {input_file.name} 均输出到 "
+                    f"{output_file.name}；请先重命名一个源文件"
+                )
+            owners[output_file] = input_file
+            jobs.append((input_file, output_file, category))
+        if not jobs:
+            logger.warning("输入文件均不匹配所选类别 %s，未写入输出", categories)
+            return {}
+
+        by_content: Dict[str, List[Dict]] = {}
+        for input_file, output_file, category in tqdm(jobs, desc="处理文件"):
             stats = self.convert_to_jsonl(input_file, output_file, category)
 
             logger.info(f"文件处理完成: {input_file.name}")
@@ -291,27 +353,32 @@ class DataPreparer:
 
             with open(output_file, 'r', encoding='utf-8') as f:
                 for line in f:
-                    all_data.append(json.loads(line))
+                    item = json.loads(line)
+                    # The same normalized text may carry distinct source metadata.
+                    # Keep every emitted row, but never evaluate on training text.
+                    by_content.setdefault(item['content'], []).append(item)
 
-        random.shuffle(all_data)
-
-        total_size = len(all_data)
+        groups = list(by_content.values())
+        del by_content
+        random.shuffle(groups)
+        offsets = [0, *accumulate(map(len, groups))]
+        total_size = offsets[-1]
         train_size = int(total_size * train_ratio)
         val_size = int(total_size * val_ratio)
-
-        train_data = all_data[:train_size]
-        val_data = all_data[train_size:train_size + val_size]
-        test_data = all_data[train_size + val_size:]
+        train_end = _nearest_group_boundary(offsets, train_size)
+        val_end = _nearest_group_boundary(offsets, train_size + val_size)
 
         split_stats = {}
-
-        for split_name, split_data in [('train', train_data), ('val', val_data), ('test', test_data)]:
+        for split_name, start, end in (
+            ('train', 0, train_end), ('val', train_end, val_end), ('test', val_end, len(groups))
+        ):
             split_file = self.output_dir / f"{split_name}.jsonl"
             with open(split_file, 'w', encoding='utf-8') as f:
-                for item in split_data:
-                    f.write(json.dumps(item, ensure_ascii=False) + '\n')
-            split_stats[split_name] = len(split_data)
-            logger.info(f"生成 {split_name} 集: {len(split_data)} 条数据 -> {split_file}")
+                for index in range(start, end):
+                    for item in groups[index]:
+                        f.write(json.dumps(item, ensure_ascii=False) + '\n')
+            split_stats[split_name] = offsets[end] - offsets[start]
+            logger.info(f"生成 {split_name} 集: {split_stats[split_name]} 条数据 -> {split_file}")
 
         summary = {
             'total_processed': total_size,
@@ -354,6 +421,7 @@ def main():
     parser.add_argument('--workers', type=int, default=1, help='并行处理线程数')
 
     args = parser.parse_args()
+    _configure_logging('prepare_data.log')
 
     categories = None
     if 'all' not in args.categories:

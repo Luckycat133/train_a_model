@@ -5,10 +5,15 @@ perplexity, bits per character (BPC), cross-entropy, and other standard metrics
 for measuring language model performance.
 """
 
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 import math
 from dataclasses import dataclass, field
-from collections import Counter
+from collections.abc import Sequence
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 try:
     import torch
@@ -19,11 +24,21 @@ except Exception:
     F = None
     nn = None
 
+if torch is None:
+    class _TorchFallback:
+        Tensor = Any
+
+    torch = _TorchFallback()
+
 from src.evaluation.base_evaluator import (
     BaseEvaluator,
     EvaluationResult,
     EvaluatorType,
 )
+
+
+def _nats_to_bits(nats: float) -> float:
+    return nats / math.log(2)
 
 
 @dataclass
@@ -74,46 +89,38 @@ class LMMETRICS:
     
     @staticmethod
     def bits_per_character(log_probs: List[float], vocab_size: int = 256) -> float:
-        """Calculate bits per character (BPC).
-        
-        BPC measures the average number of bits needed to encode each character.
-        Lower BPC indicates better compression and better model performance.
-        
-        Args:
-            log_probs: List of log probabilities
-            vocab_size: Size of the vocabulary
-            
-        Returns:
-            BPC score
+        """Calculate bits per character from one natural-log probability per character.
+
+        The vocabulary size is retained for compatibility, not used to
+        normalize the score. For non-character tokens the same conversion
+        yields bits per token, not bits per character.
         """
         if not log_probs:
             return float("inf")
         
         avg_log_prob = sum(log_probs) / len(log_probs)
-        log2_vocab = math.log2(vocab_size)
-        bpc = -avg_log_prob / log2_vocab
-        return bpc
+        return _nats_to_bits(-avg_log_prob)
     
     @staticmethod
-    def cross_entropy_loss(logits: torch.Tensor, targets: torch.Tensor) -> float:
+    def cross_entropy_loss(logits: Any, targets: Any) -> float:
         """Calculate cross-entropy loss.
-        
+
         Args:
             logits: Model predictions (logits)
             targets: Ground truth targets
-            
+
         Returns:
             Cross-entropy loss value
         """
         if torch is None:
             return float("inf")
-        
+
         loss_fn = nn.CrossEntropyLoss()
         loss = loss_fn(logits, targets)
         return loss.item()
-    
+
     @staticmethod
-    def token_accuracy(predictions: torch.Tensor, targets: torch.Tensor) -> float:
+    def token_accuracy(predictions: Any, targets: Any) -> float:
         """Calculate token-level accuracy.
         
         Args:
@@ -144,13 +151,8 @@ class LMMETRICS:
         Returns:
             Per-sequence perplexity
         """
-        if not log_probs or len(log_probs) == 0:
-            return float("inf")
-        
-        n = len(log_probs)
-        avg_log_prob = sum(log_probs) / n
-        perplexity = math.exp(-avg_log_prob * n) ** (1.0 / n)
-        return perplexity
+        # Avoid exponentiating the total loss, which can overflow for long sequences.
+        return LMMETRICS.perplexity(log_probs)
     
     @staticmethod
     def entropy(probabilities: List[float]) -> float:
@@ -220,30 +222,79 @@ def _next_token_scores(model, input_ids):
     return logits[..., :-1, :].contiguous(), input_ids[..., 1:].contiguous()
 
 
+def _binary_sequence_bits(value):
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return [_binary_sequence_bits(item) for item in value]
+    if np is not None and isinstance(value, np.ndarray):
+        if value.dtype.kind not in "biufc" or not ((value == 0) | (value == 1)).all():
+            raise ValueError("attention_mask must contain only 0 or 1")
+        # Preserve array shape and dtype for the existing tensor constructor.
+        # Treating a one-element array as a scalar drops a mask dimension.
+        return value
+    # Compare in the original numeric type. In particular, torch.as_tensor
+    # may otherwise round a Python float to 0 or 1 at the default dtype.
+    try:
+        if value in (0, 1):
+            return bool(value)
+    except ArithmeticError:
+        pass
+    raise ValueError("attention_mask must contain only 0 or 1")
+
+
 def _batch_scores(model, dataset, *, need_loss, need_accuracy):
-    """Yield summed loss, correct predictions, and shifted label count per batch."""
+    """Yield summed loss, correct predictions, and valid shifted label count."""
     if torch is None or not (need_loss or need_accuracy):
         return
     model.eval()
     with torch.no_grad():
         for batch in dataset:
+            attention_mask = None
             if isinstance(batch, dict):
                 input_ids = batch.get("input_ids")
                 if input_ids is None:
                     continue
+                attention_mask = batch.get("attention_mask")
             elif isinstance(batch, torch.Tensor):
                 input_ids = batch
             else:
                 continue
 
+            valid_pairs = None
+            if attention_mask is not None:
+                if isinstance(attention_mask, Sequence):
+                    bits = _binary_sequence_bits(attention_mask)
+                    if np is not None:
+                        try:
+                            mask = torch.as_tensor(np.asarray(bits))
+                        except (TypeError, ValueError):
+                            mask = torch.as_tensor(bits)
+                    else:
+                        mask = torch.as_tensor(bits)
+                else:
+                    mask = torch.as_tensor(attention_mask)
+                if mask.shape != input_ids.shape:
+                    raise ValueError("attention_mask must have the same shape as input_ids")
+                if mask.dtype != torch.bool and not ((mask == 0) | (mask == 1)).all().item():
+                    raise ValueError("attention_mask must contain only 0 or 1")
+                mask = mask.to(device=input_ids.device, dtype=torch.bool)
+                # Both positions must be real tokens. This also excludes the
+                # first real token after left padding or a masked gap.
+                valid_pairs = mask[..., :-1] & mask[..., 1:]
+
             logits, labels = _next_token_scores(model, input_ids)
+            if valid_pairs is not None:
+                logits, labels = logits[valid_pairs], labels[valid_pairs]
+            tokens = labels.numel()
+            if tokens == 0:
+                continue
+
             loss = 0.0
             if need_loss:
                 loss = F.cross_entropy(
                     logits.view(-1, logits.size(-1)), labels.view(-1), reduction="sum",
                 ).item()
             correct = (logits.argmax(dim=-1) == labels).sum().item() if need_accuracy else 0
-            yield loss, correct, labels.numel()
+            yield loss, correct, tokens
 
 
 class LMEvaluator(BaseEvaluator):
@@ -251,12 +302,15 @@ class LMEvaluator(BaseEvaluator):
     
     This evaluator computes comprehensive language model metrics
     including perplexity, bits per character, cross-entropy, and accuracy.
-    
+    A binary attention_mask in a dataset dictionary excludes padded token
+    pairs from scoring. Python sequence values and nested NumPy rows are
+    checked before tensor conversion. The mask is not forwarded to the model.
+
     Attributes:
         compute_perplexity: Whether to compute perplexity
         compute_bpc: Whether to compute BPC
         compute_accuracy: Whether to compute token accuracy
-        vocab_size: Size of the vocabulary for BPC calculation
+        vocab_size: Size of the vocabulary recorded in report metadata
     """
     
     def __init__(
@@ -273,9 +327,9 @@ class LMEvaluator(BaseEvaluator):
         Args:
             name: Name of the evaluator
             compute_perplexity: Whether to compute perplexity
-            compute_bpc: Whether to compute BPC
+            compute_bpc: Report bits per scored token under the legacy BPC key.
             compute_accuracy: Whether to compute token accuracy
-            vocab_size: Vocabulary size for BPC calculation
+            vocab_size: Vocabulary size included in the report metadata
             config: Additional configuration
         """
         super().__init__(
@@ -311,7 +365,7 @@ class LMEvaluator(BaseEvaluator):
         if perplexity:
             metrics["perplexity"] = math.exp(total_loss / total_tokens) if total_tokens else float("inf")
         if bpc:
-            metrics["bpc"] = total_loss / total_tokens / math.log2(self.vocab_size) if total_tokens else float("inf")
+            metrics["bpc"] = _nats_to_bits(total_loss / total_tokens) if total_tokens else float("inf")
         if accuracy:
             metrics["accuracy"] = total_correct / total_tokens if total_tokens else 0.0
         return metrics
@@ -361,7 +415,7 @@ class LMEvaluator(BaseEvaluator):
                 EvaluationResult(
                     metric_name="bits_per_character",
                     value=metrics["bpc"],
-                    metadata={"lower_is_better": True, "vocab_size": self.vocab_size},
+                    metadata={"lower_is_better": True, "vocab_size": self.vocab_size, "unit": "bits_per_token"},
                 )
             )
         
@@ -388,7 +442,8 @@ class LMEvaluator(BaseEvaluator):
             token_ids: List of token IDs
             
         Returns:
-            Dictionary of metrics for the sequence
+            Sequence metrics. The legacy "bpc" key is in bits per scored
+            token, equal to bits per character only for character-aligned inputs.
         """
         if torch is None:
             return {"perplexity": float("inf"), "bpc": float("inf"), "accuracy": 0.0}
@@ -412,8 +467,7 @@ class LMEvaluator(BaseEvaluator):
             accuracy = (predictions == shift_labels).float().mean().item()
         
         perplexity = math.exp(loss.item())
-        log2_vocab = math.log2(self.vocab_size)
-        bpc = loss.item() / log2_vocab
+        bpc = _nats_to_bits(loss.item())
         
         return {
             "perplexity": perplexity,
@@ -498,8 +552,7 @@ class StreamingLMEvaluator(LMEvaluator):
         avg_log_likelihood = stats["total_log_likelihood"] / stats["total_tokens"]
         perplexity = math.exp(-avg_log_likelihood)
         
-        log2_vocab = math.log2(self.vocab_size)
-        bpc = -avg_log_likelihood / log2_vocab
+        bpc = _nats_to_bits(-avg_log_likelihood)
         
         accuracy = stats["total_correct"] / stats["total_tokens"]
         
@@ -530,7 +583,11 @@ class StreamingLMEvaluator(LMEvaluator):
         if torch is None:
             return [
                 EvaluationResult(metric_name="perplexity", value=float("inf")),
-                EvaluationResult(metric_name="bits_per_character", value=float("inf")),
+                EvaluationResult(
+                    metric_name="bits_per_character",
+                    value=float("inf"),
+                    metadata={"streaming": True, "vocab_size": self.vocab_size, "unit": "bits_per_token"},
+                ),
                 EvaluationResult(metric_name="token_accuracy", value=0.0),
             ]
         
@@ -556,7 +613,7 @@ class StreamingLMEvaluator(LMEvaluator):
                 EvaluationResult(
                     metric_name="bits_per_character",
                     value=metrics["bpc"],
-                    metadata={"streaming": True, "vocab_size": self.vocab_size},
+                    metadata={"streaming": True, "vocab_size": self.vocab_size, "unit": "bits_per_token"},
                 )
             )
         

@@ -5,7 +5,6 @@ Status: **Experimental — Preparing for Archive**
 ## Classical Chinese sample repetition inspector and full Python 3.9 CI gate — 2026-12-26 (0.10.35)
 
 Adds a pure-stdlib Classical Chinese continuation quality & repetition inspector ([scripts/classical_eval/sample_inspector.py](scripts/classical_eval/sample_inspector.py), wired as `lingmao samples` with `inspect` and side-by-side `compare` subcommands; [25 offline regressions](tests/test_classical_eval_sample_inspector.py) pass) supporting Stage R5 `stats.rows` and legacy panel dumps, highlighting exact merged repeated 4-gram/8-gram spans in terminal and zero-CDN dark/light HTML5 reports with `distinct_2`/`distinct_4`, Han ratio, XSS escaping, basename-only privacy, symlink/non-finite JSON guards, and conservative `quality_passed=false`. Eliminates the remaining Python 3.10+/3.11+ gaps across [protocol.py](scripts/classical_eval/protocol.py), [test_classical_reuse.py](tests/test_classical_reuse.py), and [test_classical_eval_concordance.py](tests/test_classical_eval_concordance.py), and adds a dedicated `stdlib-py39` GitHub Actions job enforcing all 28 pure-stdlib test suites and zero-dependency `lingmao` (20/20 tools) editable-install smoke on Python 3.9. Frozen active training source, data, and checkpoints remain untouched; offline inspection and unit tests do not substitute for live T4 execution or human literary quality acceptance.
-
 ## Atomic epoch closeout bundler, full 19-tool lingmao CLI catalog, and CI baseline hardening — 2026-12-26 (0.10.34)
 
 Adds a pure-stdlib atomic stage/epoch closeout bundler and tamper-evident verifier ([scripts/classical_eval/epoch_closeout.py](scripts/classical_eval/epoch_closeout.py): `classical-epoch-closeout-v1` / `classical-epoch-closeout-verify-v1`, composing `stage_trajectory`, `milestone_comparator`, `dashboard`, `quota_ledger`, and `checkpoint_inventory` into `closeout-report.json`, `closeout-summary.md`, `dashboard.html`, and `SHA256SUMS`, enforcing required-artifact attestation, untracked-file detection, symlink and non-finite JSON rejection, basename-only privacy hygiene, and conservative `quality_passed=false`; [28 offline regressions](tests/test_classical_eval_epoch_closeout.py) pass). Expands [scripts/classical_ops.py](scripts/classical_ops.py) to wire all 19 pure-stdlib ops/eval tools into `lingmao` with categorized `lingmao list`, full-module `lingmao doctor` (19/19), `lingmao demo --json` (`lingmao-demo-summary-v1`), hardened `SystemExit` normalization, and fixes an unescaped `%` crash in `stage_trajectory.py --help` ([46 offline regressions](tests/test_classical_ops_cli.py) pass). Upgrades `.github/workflows/ci.yml` `baseline` to execute all 23 pure-stdlib test suites plus zero-dependency editable install and `lingmao` CLI smoke checks on every push/PR. Frozen active training source, data, and checkpoints remain untouched; offline bundles and unit tests do not substitute for live T4 execution or semantic quality acceptance.
@@ -148,7 +147,13 @@ The current **external** authorized schedule is once daily at 15:00 Asia/Shangha
 
 ## Current engineering evidence — 2026-11-29
 
-The 2026-11-15 audit preserved below is a historical snapshot. Its statements about missing MLA and unverified CPU training describe that earlier commit, not the current branch. The project remains experimental; bounded engineering tests do not establish production model quality, corpus rights, GPU performance, or archive completion.
+Branch head: `6c24a37` (`fix(audit): harden server, cleanup, config, and training runtime`) on `refactor/audit-20261220` (superseding the earlier `f4d2be9`, `b7bea72`, `85d0dd1`, `0c7e197`, `213b060`, `55da8a6`, `9e8179b`, `d015ecf`, and `74f0c7a` audit notes; `src/training/checkpoint_manager.py` raises on optimizer/scheduler restore failure and ignores transient dotfiles/`*.tmp` during manifest checks, while `compute_resume_fingerprint` uses bounded head/tail/strided `blake2b` sampling). The 2026-11-15 audit preserved below is a historical snapshot. Its statements about missing MLA and unverified CPU training describe that earlier commit, not the current branch. The project remains experimental; bounded engineering tests do not establish production model quality, corpus rights, GPU performance, or archive completion.
+
+### Contract boundaries
+
+- `src/training/sft_trainer.py:175` (`SFTTrainer.__init__`): raises `NotImplementedError("Experimental SFT supports only single-process CPU")` when `accelerator is not None` or `device` is not `None`/CPU; also enforces single-batch accumulation, response-only masking, and eager modern attention without sliding window or checkpointing.
+- `src/evaluation/base_evaluator.py:286` (`BaseEvaluator._evaluate`): abstract hook raising `NotImplementedError("Subclasses must implement _evaluate method")`; concrete evaluation flows must subclass and implement `_evaluate`.
+- `src/data/base_dataset.py:123` (`BaseDataset._process_single_item`): abstract item-transform hook raising `NotImplementedError("Subclasses must implement _process_single_item")`; concrete dataset subclasses must implement per-item sample construction.
 
 The GitHub Actions run [46243864424](https://github.com/Luckycat133/train_a_model/actions/runs/46243864424) was rechecked against commit `4003de4914eb10178fe057710cabd57991ce828b`: all three jobs succeeded. The [workflow](.github/workflows/ci.yml) and [README](README.md#验证范围与入口) define the scope:
 
@@ -163,11 +168,11 @@ The benchmark packaging/upload steps were skipped on the refactor branch; this r
 The isolated 0.9.5 candidate passed **430 tests, with 1 skipped**, exit 0 (5.97 seconds), using:
 
 ```bash
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests test
-python -m compileall -q src tests test
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q -W error::pytest.PytestReturnNotNoneWarning tests
+python -m compileall -q src tests
 ```
 
-Environment: macOS arm64, Python 3.12.15, PyTorch 2.15.0, NumPy 2.5.5, pandas 3.1.1, chardet 7.7.0, matplotlib 3.11.2, Accelerate 1.16.0, huggingface-hub 2.5.0, safetensors 0.8.0 and pytest 9.2.0. Extra test dependencies were installed in isolated temporary directories, not the global environment. Compilation exited 0. The single skipped gate is `test/test_arch_upgrades.py::TestFlashAttention::test_flash_attention_performance`, guarded by CUDA availability; CUDA was unavailable. Candidate results do not imply a new remote CI run or publication.
+Environment: macOS arm64, Python 3.12.15, PyTorch 2.15.0, NumPy 2.5.5, pandas 3.1.1, chardet 7.7.0, matplotlib 3.11.2, Accelerate 1.16.0, huggingface-hub 2.5.0, safetensors 0.8.0 and pytest 9.2.0. Extra test dependencies were installed in isolated temporary directories, not the global environment. Compilation exited 0. The single skipped gate is `tests/arch_upgrades.py::TestFlashAttention::test_flash_attention_performance`, guarded by CUDA availability; CUDA was unavailable. Candidate results do not imply a new remote CI run or publication.
 
 The lightweight job was also reproduced in a clean environment containing only `requirements-ci.txt` and NumPy: tokenizer ID plus formatter tests passed **37 tests** without PyTorch. The formatter gate therefore runs with tokenizer-id dependencies, while CPU CI installs full test dependencies and Accelerate and runs both test directories. Returned values from pytest tests are now treated as errors rather than silently accepted as passing assertions.
 
@@ -269,10 +274,10 @@ The unchanged `4003de49` snapshot, with broad legacy-test dependencies supplied,
 
 | Initial group | Failed | Resolution |
 |---|---:|---|
-| `test/test_training.py` | 31 | Resolve actual source paths from the test file; isolate working directories instead of requiring `/workspace`. |
-| `test/test_gradient_checkpointing.py` | 16 | Implement the shared real model policy and test actual outputs/gradients and layer ratios. |
-| `test/test_compile.py` | 9 | Replace unsupported private-wrapper assumptions with PyTorch's supported compile and trainer contracts. |
-| `test/test_accelerate.py` | 1 | Replace misleading mocked division with real gradients; then exercise the optional Accelerate implementation and its genuine update/resume defects. |
+| `tests/training.py` | 31 | Resolve actual source paths from the test file; isolate working directories instead of requiring `/workspace`. |
+| `tests/gradient_checkpointing.py` | 16 | Implement the shared real model policy and test actual outputs/gradients and layer ratios. |
+| `tests/compile.py` | 9 | Replace unsupported private-wrapper assumptions with PyTorch's supported compile and trainer contracts. |
+| `tests/accelerate.py` | 1 | Replace misleading mocked division with real gradients; then exercise the optional Accelerate implementation and its genuine update/resume defects. |
 
 Ten legacy pytest wrappers also returned booleans/tuples that pytest ignored, and a second `test_edge_cases` definition shadowed ten parameterized cases. The wrappers now assert helper outcomes while script helpers retain their return values; the shadowed cases were restored. Failure injection verifies that false helper results and failing script checks yield failures/nonzero exits. This closes a test-result reliability issue rather than hiding failures with skips.
 
@@ -287,7 +292,7 @@ This date records a source/evidence review, not successful full training verific
 
 A classical-Chinese-oriented Transformer training experiment with data/tokenizer prototypes, a public CLI training path, and a separate experimental trainer family. Modern model components and pretrain/SFT code exist, but interface and numerical blockers prevent acceptance as a complete platform. The audited model file does not define the MLA class referenced by debug/tests.
 
-See the [audit](docs/development/AUDIT_2026-11-15.md), [roadmap](ROADMAP.md), and [gates](docs/development/VALIDATION.md). This documentation change fixes no training code and adds no CI jobs.
+See the [audit](docs/archive/audits/AUDIT_2026-11-15.md), [roadmap](ROADMAP.md), and [gates](docs/development/VALIDATION.md). This documentation change fixes no training code and adds no CI jobs.
 
 ## Smoke experiment: acceptance target, not a passing result
 

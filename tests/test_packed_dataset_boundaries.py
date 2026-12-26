@@ -1,8 +1,10 @@
 """Packing preserves document payloads and counts separators only between documents."""
 
+import json
+
 import pytest
 
-from src.data.packed_dataset import PackedDataset
+from src.data.packed_dataset import DynamicPackingDataset, PackedDataset
 
 
 def pack(sequences, context_length, delimiter=(0,)):
@@ -41,3 +43,25 @@ def test_best_fit_reuses_tightest_bin_without_losing_earlier_documents():
 
 def test_empty_input_produces_no_bins():
     assert pack([], 4) == []
+
+
+@pytest.mark.parametrize("dataset_class, options", [
+    (PackedDataset, {}),
+    (DynamicPackingDataset, {"shuffle_buffer": False}),
+])
+@pytest.mark.parametrize("extension", [".json", ".jsonl"])
+@pytest.mark.parametrize("primary, expected", [(" \t", "乙"), ("丙" * 16, "丙")])
+def test_packing_selects_first_nonblank_text_field(
+    tmp_path, dataset_class, options, extension, primary, expected
+):
+    records = [
+        {"text": "甲" * 16},
+        {"text": primary, "content": "乙" * 16, "body": "丁" * 16},
+    ]
+    corpus = tmp_path / ("corpus" + extension)
+    contents = json.dumps(records) if extension == ".json" else "\n".join(map(json.dumps, records))
+    corpus.write_text(contents, encoding="utf-8")
+    dataset = dataset_class(corpus, context_length=33, **options)
+    ids = list(dataset[0]["input_ids"])
+    assert ids[:16] == [ord("甲") % 30000] * 16
+    assert ids[-16:] == [ord(expected) % 30000] * 16

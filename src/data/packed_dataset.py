@@ -5,7 +5,7 @@
 """
 
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 
@@ -112,7 +112,9 @@ class PackedDataset(BaseDataset):
         """
         for field in ["text", "content", "body", "document"]:
             if field in item and isinstance(item[field], str):
-                return item[field].strip()
+                text = item[field].strip()
+                if text:
+                    return text
 
         if "title" in item:
             return str(item.get("title", "")).strip()
@@ -154,6 +156,8 @@ class PackedDataset(BaseDataset):
         token_sequences = []
 
         for item in items:
+            if not isinstance(item, dict):
+                continue
             processed = self._process_single_item(item)
             if processed:
                 token_sequences.extend(processed)
@@ -462,11 +466,14 @@ class DynamicPackingDataset(BaseDataset):
         self._sequences = []
 
         for item in items:
+            if not isinstance(item, dict):
+                continue
             text = None
             for field in ["text", "content", "body"]:
                 if field in item and isinstance(item[field], str):
                     text = item[field].strip()
-                    break
+                    if text:
+                        break
 
             if text:
                 tokens = self._tokenize_text(text)
@@ -518,8 +525,10 @@ class DynamicPackingDataset(BaseDataset):
         if len(input_ids) < self.context_length:
             pad_len = self.context_length - len(input_ids)
             input_ids = input_ids + [0] * pad_len
-            labels = labels + [-100] * pad_len
             attention_mask = attention_mask + [0] * pad_len
+
+        # A bin can end exactly at context length with no next token to score.
+        labels += [-100] * (self.context_length - len(labels))
 
         if torch is not None:
             return {

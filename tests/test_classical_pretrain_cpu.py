@@ -1,7 +1,6 @@
 """Real CPU state recovery, full coverage tails and data identity refusal."""
 import hashlib,importlib.util,json,subprocess,sys
 from pathlib import Path
-import numpy as np
 import pytest
 import torch
 ROOT=Path(__file__).resolve().parents[1];SCRIPT=ROOT/'scripts/pretrain_classical.py'

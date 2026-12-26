@@ -11,13 +11,6 @@ import re
 from typing import Any, Dict, List, Optional, Set, Union
 from pathlib import Path
 
-try:
-    from zhon import characters, pinyin  # noqa: F401
-
-    HAS_ZHON = True
-except ImportError:  # pragma: no cover
-    HAS_ZHON = False
-
 from src.data.records import EMAIL_REGEX, WEB_URL_REGEX, ensure_distinct_paths, iter_jsonl, write_jsonl
 from src.logger import get_logger
 
@@ -32,6 +25,7 @@ _CJK_RANGES = (
     (0x4E00, 0x9FFF), (0x3400, 0x4DBF), (0x20000, 0x2A6DF), (0x2A700, 0x2B73F), (0x2B740, 0x2B81F),
     (0x2B820, 0x2CEAF), (0x2F800, 0x2FA1F)
 )
+_CJK_REGEX = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\U00020000-\U0002a6df\U0002a700-\U0002b73f\U0002b740-\U0002b81f\U0002b820-\U0002ceaf\U0002f800-\U0002fa1f]")
 
 _SIMP_TO_TRAD_PAIRS: Dict[str, str] = {
     "与": "與", "为": "為", "当": "當", "发": "發", "开": "開", "无": "無",

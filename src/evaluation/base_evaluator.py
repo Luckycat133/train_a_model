@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import time
 import json
+import math
 from pathlib import Path
 
 
@@ -125,12 +126,26 @@ class EvaluationReport:
     
     def save(self, path: Union[str, Path]) -> None:
         """Save the evaluation report to a JSON file."""
+        def json_metric(value):
+            # NaN is the evaluator's in-memory failure sentinel, not a JSON number.
+            return None if isinstance(value, float) and not math.isfinite(value) else value
+
+        payload = self.to_dict()
+        payload["results"] = [
+            {**result, "value": json_metric(result["value"]),
+             "confidence": json_metric(result["confidence"])}
+            for result in payload["results"]
+        ]
+        payload["summary"] = {
+            key: json_metric(value) for key, value in payload["summary"].items()
+        }
+        # Reject invalid custom metadata/configuration before opening an old report.
+        text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        
         with open(path, "w", encoding="utf-8") as f:
-            json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
-    
+            f.write(text)
+
     def __str__(self) -> str:
         """String representation of the evaluation report."""
         lines = [f"Evaluation Report: {self.evaluator_name}"]

@@ -3,10 +3,13 @@
 Provides experiment version control, comparison, and result tracking.
 """
 
+import errno
 import json
 import os
 import hashlib
 import shutil
+import stat
+from tempfile import TemporaryDirectory
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -101,15 +104,27 @@ class ExperimentTracker:
     def _load_experiments(self) -> None:
         """Load existing experiments from disk."""
         index_file = self.experiment_dir / "experiments_index.json"
-        if index_file.exists():
-            try:
-                with open(index_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    for exp_data in data.get("experiments", []):
-                        exp = Experiment.from_dict(exp_data)
-                        self.experiments[exp.experiment_id] = exp
-            except Exception:
-                pass
+        try:
+            with index_file.open(encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not isinstance(data.get("experiments"), list):
+                raise ValueError("expected an experiments list")
+            loaded = {}
+            for row in data["experiments"]:
+                if not isinstance(row, dict):
+                    raise ValueError("expected an experiment object")
+                exp = Experiment.from_dict(row)
+                if not isinstance(exp.experiment_id, str) or not exp.experiment_id:
+                    raise ValueError("missing experiment ID")
+                if exp.experiment_id in loaded:
+                    raise ValueError(f"duplicate experiment ID: {exp.experiment_id}")
+                loaded[exp.experiment_id] = exp
+        except FileNotFoundError:
+            return  # A new experiment directory has no index yet.
+        except (TypeError, ValueError) as exc:
+            # Never let a later save replace the original with an empty or partial index.
+            raise ValueError(f"Invalid experiment index {index_file}: {exc}") from exc
+        self.experiments = loaded
 
     def _save_index(self) -> None:
         """Save experiments index to disk."""
@@ -119,8 +134,26 @@ class ExperimentTracker:
                 exp.to_dict() for exp in self.experiments.values()
             ]
         }
-        with open(index_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        # Stage beside the destination: a partial JSON write must never replace
+        # the only complete index. Resolve a configured symlink, not the link itself.
+        target = index_file.resolve()
+        try:
+            existing = target.stat()
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1:
+                raise OSError(f"Cannot atomically update non-regular or hard-linked index: {target}")
+            if not os.access(target, os.W_OK):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), target)
+
+        with TemporaryDirectory(dir=target.parent, prefix=".experiment-index-") as work:
+            staged = Path(work) / "index.json"
+            with staged.open("x", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            if existing is not None:
+                staged.chmod(stat.S_IMODE(existing.st_mode))
+            os.replace(staged, target)
 
     def _generate_experiment_id(self, name: str) -> str:
         """Generate unique experiment ID."""
@@ -137,6 +170,7 @@ class ExperimentTracker:
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=5,
             )
             return result.stdout.strip() if result.returncode == 0 else None
         except Exception:
@@ -160,7 +194,24 @@ class ExperimentTracker:
         Returns:
             Created Experiment instance.
         """
-        experiment_id = self._generate_experiment_id(name)
+        # Validate serialization before reserving a directory or changing the index.
+        config_json = json.dumps(config, indent=2, ensure_ascii=False)
+        base_id = self._generate_experiment_id(name)
+        suffix = 0
+        while True:
+            experiment_id = f"{base_id}_{suffix}" if suffix else base_id
+            suffix += 1
+            if experiment_id in self.experiments:
+                continue
+            exp_dir = self.experiment_dir / experiment_id
+            try:
+                exp_dir.mkdir()
+            except FileExistsError:
+                # Keep existing evidence even when the directory is not indexed.
+                continue
+            break
+
+        (exp_dir / "config.json").write_text(config_json, encoding="utf-8")
 
         experiment = Experiment(
             experiment_id=experiment_id,
@@ -175,13 +226,6 @@ class ExperimentTracker:
         self.experiments[experiment_id] = experiment
         self.current_experiment = experiment
         self._save_index()
-
-        exp_dir = self.experiment_dir / experiment_id
-        exp_dir.mkdir(parents=True, exist_ok=True)
-
-        config_file = exp_dir / "config.json"
-        with open(config_file, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2, ensure_ascii=False)
 
         return experiment
 
@@ -221,6 +265,10 @@ class ExperimentTracker:
             raise ValueError(f"Experiment {experiment_id} not found")
 
         exp = self.experiments[experiment_id]
+        metrics_file = self.experiment_dir / experiment_id / "metrics.json"
+        # A retry after this known failure must not duplicate an indexed metric.
+        if metrics_file.is_dir():
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), metrics_file)
 
         for name, value in metrics.items():
             if name not in exp.metrics:
@@ -233,8 +281,6 @@ class ExperimentTracker:
 
         self._save_index()
 
-        exp_dir = self.experiment_dir / experiment_id
-        metrics_file = exp_dir / "metrics.json"
         with open(metrics_file, "w", encoding="utf-8") as f:
             json.dump(exp.metrics, f, indent=2)
 
@@ -283,7 +329,7 @@ class ExperimentTracker:
         self,
         experiment_ids: List[str],
         metric_names: Optional[List[str]] = None,
-    ) -> pd.DataFrame:
+    ) -> "pd.DataFrame":
         """Compare multiple experiments.
 
         Args:

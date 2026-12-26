@@ -1,9 +1,7 @@
 """Dataset module for the Lingmao Moyun language model training system."""
 
 import json
-import math
 import os
-import shutil
 import tempfile
 import time
 from numbers import Integral
@@ -27,15 +25,17 @@ from src.config import (
     DEFAULT_CONTEXT_LENGTH,
     DEFAULT_MAX_CHUNKS,
     DEFAULT_STRIDE,
-    MAX_CACHE_SIZE,
     MEMMAP_THRESHOLD,
     MEMORY_MAP_SUFFIX,
     SAMPLE_ARRAY_INIT_SIZE,
-    SPECIAL_TOKENS,
 )
 from src.logger import get_logger
 
 logger = get_logger("LingmaoMoyun.Dataset")
+
+__all__ = [
+    "LMDataset",
+]
 
 # ─── Memory tracking ──────────────────────────────────────────────────────────
 
@@ -113,7 +113,7 @@ class LMDataset(Dataset):
             raise FileNotFoundError(f"Data path does not exist: {data_path}")
 
         if path.is_dir():
-            files: Iterable[Path] = path.glob("**/*.jsonl")
+            files: Iterable[Path] = sorted(path.glob("**/*.jsonl"))
             logger.info(f"Loading JSONL files from directory {path}")
         else:
             files = [path]
@@ -175,6 +175,13 @@ class LMDataset(Dataset):
 
                 self.token_chunks.append(content)
                 new_chunks += 1
+
+                if new_chunks % 1000 == 0 and _track_memory() > 2048:
+                    logger.warning(
+                        "Memory usage exceeded 2 GB limit while reading %s, stopping early",
+                        file_path,
+                    )
+                    break
 
                 if (
                     self.max_chunks is not None
@@ -294,5 +301,5 @@ class LMDataset(Dataset):
         if self.use_memmap and self.memmap_path and os.path.exists(self.memmap_path):
             try:
                 os.unlink(self.memmap_path)
-            except Exception:
-                pass
+            except OSError:
+                logger.debug(f"Failed to remove memmap file {self.memmap_path}")

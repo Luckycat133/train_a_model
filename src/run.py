@@ -40,24 +40,44 @@ logger = get_logger("LingmaoMoyun")
 
 
 def _clean_before_run(model_save_dir: str, clean_plots: bool = True) -> None:
-    """Delete old log directories and optionally plot files before training."""
-    log_dir = Path("logs") / "train_model"
-    if log_dir.exists():
-        shutil.rmtree(log_dir)
-        log_dir.mkdir(parents=True, exist_ok=True)
-        logger.info(f"Cleaned log directory: {log_dir}")
+    """Delete run-scoped stale logs and optionally plot files before training."""
+    repo_root = Path(__file__).resolve().parent.parent
+    save_path = Path(model_save_dir)
+    resolved_save = save_path.resolve()
+    log_dir = repo_root / "logs" / "train_model"
+    resolved_log_dir = log_dir.resolve()
+
+    # Only clean shared logs/train_model when targeting the default repo-local save directory
+    # and when no other run/checkpoint artifacts exist outside that run scope.
+    default_save_dir = (repo_root / MODEL_SAVE_DIR).resolve()
+    run_scoped_log_dir = resolved_save / "logs"
+    if resolved_save != default_save_dir and run_scoped_log_dir.exists() and run_scoped_log_dir.is_dir():
+        if resolved_save == repo_root or repo_root not in resolved_save.parents:
+            logger.warning(f"Refusing to clean unsafe run-scoped log directory: {run_scoped_log_dir}")
+        else:
+            shutil.rmtree(run_scoped_log_dir)
+            run_scoped_log_dir.mkdir(parents=True, exist_ok=True)
+            logger.info(f"Cleaned run-scoped log directory: {run_scoped_log_dir}")
+    elif resolved_save == default_save_dir and resolved_log_dir.exists():
+        if resolved_log_dir == repo_root or repo_root not in resolved_log_dir.parents:
+            logger.warning(f"Refusing to clean unsafe log directory: {resolved_log_dir}")
+        else:
+            shutil.rmtree(resolved_log_dir)
+            resolved_log_dir.mkdir(parents=True, exist_ok=True)
+            logger.info(f"Cleaned log directory: {resolved_log_dir}")
 
     if clean_plots:
-        plot_dir = Path(model_save_dir)
-        removed = 0
-        for pf in plot_dir.glob("training_stats_*.png"):
-            try:
-                pf.unlink()
-                removed += 1
-            except OSError:
-                pass
-        if removed:
-            logger.info(f"Removed {removed} old plot file(s)")
+        plot_dir = resolved_save
+        if plot_dir.exists() and plot_dir.is_dir():
+            removed = 0
+            for pf in plot_dir.glob("training_stats_*.png"):
+                try:
+                    pf.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+            if removed:
+                logger.info(f"Removed {removed} old plot file(s)")
 
 
 def _apply_quick_preset(args: argparse.Namespace) -> None:
@@ -136,15 +156,30 @@ def main() -> None:
 
     config_probe, _ = parser.parse_known_args()
     if config_probe.config:
-        with open(config_probe.config, encoding="utf-8") as f:
-            config_overrides = yaml.safe_load(f) or {}
+        config_path = Path(config_probe.config)
+        if not config_path.is_file():
+            parser.error(f"Config file not found: {config_path}")
+        with open(config_path, encoding="utf-8") as f:
+            config_overrides = yaml.safe_load(f)
+        if config_overrides is None:
+            config_overrides = {}
+        if not isinstance(config_overrides, dict):
+            parser.error("Config file must contain a YAML mapping")
         valid_destinations = {action.dest for action in parser._actions}
         unknown_keys = sorted(set(config_overrides) - valid_destinations)
         if unknown_keys:
             parser.error("Unknown config keys: " + ", ".join(unknown_keys))
+        type_map = {action.dest: action.type for action in parser._actions if action.type is not None}
+        for key, value in config_overrides.items():
+            expected_type = type_map.get(key)
+            if expected_type is int and (isinstance(value, bool) or not isinstance(value, int)):
+                parser.error(f"Config key '{key}' expects an integer")
+            if expected_type is float and (isinstance(value, bool) or not isinstance(value, (int, float))):
+                parser.error(f"Config key '{key}' expects a number")
         parser.set_defaults(**config_overrides)
-
-    args = parser.parse_args()
+        args = parser.parse_args()
+    else:
+        args = parser.parse_args()
     _apply_quick_preset(args)
     if args.resume:
         args.auto_resume = True

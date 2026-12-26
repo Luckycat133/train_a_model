@@ -12,7 +12,7 @@ description: 审查、开发和验收 Luckycat133/train_a_model 古典中文训�
 从仓库根目录依次阅读：
 
 1. `README.md`、`ROADMAP.md`：产品边界、交付状态和下一阶段。
-2. `docs/development/AUDIT_2026-11-15.md`：已知阻断及证据级别。
+2. `docs/archive/audits/AUDIT_2026-11-15.md`：已知阻断及证据级别。
 3. `docs/development/VALIDATION.md`、`BEST_PRACTICES.md`、`docs/en/architecture.md`：验收门禁和契约。
 4. 本次修改实际触及的源码、调用者、配置及测试；不能只读取 changelog 或 benchmark 结论。
 

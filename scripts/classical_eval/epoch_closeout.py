@@ -368,7 +368,7 @@ def _render_summary_markdown(report: Dict[str, Any]) -> str:
         "",
         f"- Schema: `{report['schema_version']}`",
         f"- Stage: `{report['stage_name']}`",
-        f"- `quality_passed`: `false` (automated closeout bundling never certifies human literary quality)",
+        "- `quality_passed`: `false` (automated closeout bundling never certifies human literary quality)",
         f"- `ready_for_epoch_closeout`: `{str(report['ready_for_epoch_closeout']).lower()}`",
         f"- Current step: `{report['current_step']}`",
     ]

@@ -58,7 +58,7 @@ At `4003de49`, [CI run 46243864424](https://github.com/Luckycat133/train_a_model
 # Architecture: implementation and acceptance boundaries
 
 Audit date: 2026-11-15. Source baseline: `01a5b3b9faf04ff0a70bfdbbd2ee97f76c5a2c4f`.
-This is an experimental repository preparing for archive, not an accepted end-to-end training platform. See the [roadmap](../../ROADMAP.md), [audit](../development/AUDIT_2026-11-15.md), and [validation gates](../development/VALIDATION.md).
+This is an experimental repository preparing for archive, not an accepted end-to-end training platform. See the [roadmap](../../ROADMAP.md), [audit](../archive/audits/AUDIT_2026-11-15.md), and [validation gates](../development/VALIDATION.md).
 
 ## Actual public training path
 

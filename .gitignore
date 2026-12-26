@@ -2,7 +2,6 @@
 __pycache__/
 *.py[cod]
 *$py.class
-**/__pycache__/
 .cache/
 
 # 系统文件
@@ -10,6 +9,15 @@ __pycache__/
 Thumbs.db
 *.swp
 *.swo
+*~
+
+# 本地 Claude 配置
+.claude/settings.local.json
+
+# 构建产物
+build/
+dist/
+*.egg-info/
 
 # 临时文件和日志
 temp/
@@ -47,12 +55,10 @@ env/
 model_weights/*
 !model_weights/README.md
 quick_runs/
+.ruff_cache/
 
 # 日志文件
 *.log
-logs/**/
-logs/train_model/*.log
-logs/**/*.log
 
 # Jupyter notebooks缓存
 .ipynb_checkpoints/

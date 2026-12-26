@@ -9,7 +9,81 @@ import sys
 from pathlib import Path
 
 if __name__ == __package__ and __name__ in sys.modules:
-    from ._defaults import *
+    from ._defaults import (
+        BATCH_LOAD_SIZE,
+        BEST_MODEL_NAME,
+        BPE_MODEL_TYPE,
+        BPE_VOCAB_SIZE,
+        BYTE_FALLBACK,
+        CHAR_COVERAGE,
+        CHECKPOINT_NAME_PREFIX,
+        CPU_OFFLOAD,
+        DEFAULT_ACCUMULATION_STEPS,
+        DEFAULT_BATCH_SIZE,
+        DEFAULT_CHECKPOINT_EVERY,
+        DEFAULT_CONTEXT_LENGTH,
+        DEFAULT_D_MODEL,
+        DEFAULT_DIM_FEEDFORWARD,
+        DEFAULT_DROPOUT,
+        DEFAULT_EPOCHS,
+        DEFAULT_GPU_MEMORY_FRAC,
+        DEFAULT_LEARNING_RATE,
+        DEFAULT_MAX_CHUNKS,
+        DEFAULT_MAX_GRAD_NORM,
+        DEFAULT_MAX_LEN,
+        DEFAULT_NIGHT_MODE_CORES_DIVISOR,
+        DEFAULT_NHEAD,
+        DEFAULT_NUM_LAYERS,
+        DEFAULT_STRIDE,
+        DEFAULT_TOKENIZER_PATH,
+        DEFAULT_VOCAB_SIZE,
+        DEFAULT_WEIGHT_DECAY,
+        EXCLUDED_DIRS,
+        EXCLUDED_EXTENSIONS,
+        FINAL_MODEL_NAME_PREFIX,
+        FORCE_EXIT_DELAY_SECONDS,
+        GB,
+        GRADIENT_CHECKPOINTING_CHUNKS,
+        HEAD_DIM,
+        KB,
+        LABEL_SMOOTHING,
+        LOG_DIR,
+        LOG_FORMAT_CONSOLE,
+        LOG_FORMAT_FILE,
+        LOG_SUBDIR,
+        MB,
+        MAX_CACHE_SIZE,
+        MEMMAP_THRESHOLD,
+        MEMORY_MAP_SUFFIX,
+        MIN_LR_RATIO,
+        MLA_LATENT_DIM,
+        MLA_NUM_LATENT_HEADS,
+        MODEL_SAVE_DIR,
+        NIGHT_MODE_BATCH_DIVISOR,
+        NIGHT_MODE_END_HOUR,
+        NIGHT_MODE_GPU_MEMORY_FRAC,
+        NIGHT_MODE_START_HOUR,
+        NUM_KV_HEADS,
+        PROTECTED_PATTERNS,
+        SAMPLE_ARRAY_INIT_SIZE,
+        SECONDS_PER_HOUR,
+        SECONDS_PER_MINUTE,
+        SPECIAL_TOKENS,
+        SWA_WINDOW_SIZE,
+        TOKENIZER_CACHE_MAXSIZE,
+        TOTAL_TRAINING_STEPS,
+        USE_BPE_TOKENIZER,
+        USE_CHECKPOINT,
+        USE_COMPILE,
+        USE_FLASH_ATTENTION,
+        USE_FUSED_ADAMW,
+        USE_MLA,
+        USE_SLIDING_WINDOW,
+        USE_WEIGHT_TYING,
+        VERSION,
+        WARMUP_RATIO,
+        WARMUP_STEPS,
+    )
 else:
     # This initializer can also be loaded directly by filename.
     from runpy import run_path as _run_path
@@ -19,7 +93,7 @@ else:
 
 LOG_DIR = os.environ.get("LOG_DIR", LOG_DIR)
 LOG_SUBDIR = os.environ.get("LOG_SUBDIR", LOG_SUBDIR)
-USE_GRADIENT_CHECKPOINTING = False
+USE_GRADIENT_CHECKPOINTING = USE_CHECKPOINT
 GRADIENT_CHECKPOINTING_RATIO = 1.0
 
 try:

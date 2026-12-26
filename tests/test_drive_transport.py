@@ -9,12 +9,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import threading
 
-from google.auth.credentials import AnonymousCredentials
-import google_auth_httplib2
-from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
-from googleapiclient.http import MediaFileUpload
-import httplib2
+try:
+    from google.auth.credentials import AnonymousCredentials
+    import google_auth_httplib2
+    from googleapiclient.discovery import build
+    from googleapiclient.errors import HttpError
+    import httplib2
+except ModuleNotFoundError as exc:
+    import pytest
+
+    pytest.skip(f"optional Drive SDK dependency missing: {exc}", allow_module_level=True)
 import pytest
 
 spec = importlib.util.spec_from_file_location('drive_transport_test',

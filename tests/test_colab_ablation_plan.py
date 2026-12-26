@@ -16,7 +16,6 @@ from scripts.colab_r4.ablation_plan import (
     AblationSpecError,
     build_ablation_spec,
     evaluate_ablation_gate,
-    parser,
     verify_ablation_spec,
 )
 
