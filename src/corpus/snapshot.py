@@ -30,8 +30,16 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Set
 
-from datasketch import MinHash, MinHashLSH
-from opencc import OpenCC
+try:
+    from datasketch import MinHash, MinHashLSH  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    MinHash = None  # type: ignore[assignment]
+    MinHashLSH = None  # type: ignore[assignment]
+
+try:
+    from opencc import OpenCC  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    OpenCC = None  # type: ignore[assignment]
 try:
     import xxhash as _xxhash  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover
@@ -86,8 +94,11 @@ def _is_punct_or_space(ch: str) -> bool:
 
 class _OpenCC:
     def __init__(self):
-        self.converter = OpenCC('t2s')
-    def convert(self,text):
+        self.converter = OpenCC('t2s') if OpenCC is not None else None
+
+    def convert(self, text):
+        if self.converter is None:
+            return text
         return self.converter.convert(text)
 
 
