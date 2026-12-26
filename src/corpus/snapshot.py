@@ -294,7 +294,13 @@ def export_snapshot(store, out, seed=SEED_DEFAULT, near_dedup=True):
           'counts':{'admitted_input_documents':len(meta),'dedup_groups':len(comps),'output_rows':len(reps),**counts,'near_candidate_pairs':pairs,'verified_near_edges':len(edges),'split_components':len(groups)},
           'files':written,'source_identity_summary':sources,'source_registry':source_identities,'pipeline_identity_summary':pipelines,'dependency_versions':_dependency_versions(),
           'near_dedup_note':'LSH candidate retrieval is probabilistic, is not exhaustive and may have false negatives; candidates are confirmed with exact shingle Jaccard >=0.85. Canonicalization is used for exact and near fingerprints only.'}
-        (temp/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,sort_keys=True,indent=2)+'\n',encoding='utf-8')
+        manifest_tmp = temp / '.manifest.json.tmp'
+        manifest_payload = json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + '\n'
+        with manifest_tmp.open('w', encoding='utf-8') as mf:
+            mf.write(manifest_payload)
+            mf.flush()
+            os.fsync(mf.fileno())
+        os.replace(manifest_tmp, temp / 'manifest.json')
         if out.exists():raise FileExistsError(out)
         os.rename(temp,out)
         return manifest
