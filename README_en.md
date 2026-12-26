@@ -1,17 +1,14 @@
 # Lingmao Moyun (灵猫墨韵)
 
-<<<<<<< HEAD
 > **Archived / Legacy Overview**: This bilingual summary is kept for link compatibility. The canonical closeout guide, verified commands, and archive boundaries live in [README.md](./README.md) and [EXPERIMENT_REPORT.md](./EXPERIMENT_REPORT.md).
 
 [English Overview](./README_en.md) | [Canonical README](./README.md)
-=======
-[English](./README_en.md) | [简体中文](./README.md)
 
-[![Version](https://img.shields.io/badge/version-0.10.35-10b981.svg)](./CHANGELOG.md)
-[![Python](https://img.shields.io/badge/python-3.9%2B-38bdf8.svg)](./pyproject.toml)
-[![Ops%2FEval%20Deps](https://img.shields.io/badge/ops%20%26%20eval%20deps-0%20external%20(pure%20stdlib)-f59e0b.svg)](./pyproject.toml)
-[![Offline%20Tests](https://img.shields.io/badge/offline%20tests-620%2B%20passing-10b981.svg)](./tests/)
-[![License](https://img.shields.io/badge/license-Apache--2.0-64748b.svg)](./LICENSE)
+[![Version](https://img.shields.https://img.shields.io/badge/version-0.10.35-10b981.svg)](./CHANGELOG.md)
+[![Python](https://img.shields.io/badge/python-3.9%https://img.shields.io/badge/python-3.9%2B-38bdf8.svg)](./pyproject.toml)
+[![Ops%2FEval%20Deps](https://img.shields.io/badge/ops%20%26%20eval%20deps-0%https://img.shields.io/badge/ops%20%26%20eval%20deps-0%20external%20(pure%20stdlib)-f59e0b.svg)](./pyproject.toml)
+[![Offline%20Tests](https://img.shields.io/badge/offline%2https://img.shields.io/badge/offline%20tests-620%2B%20passing-10b981.svg)](./tests/)
+[![License](https://img.shields.io/badge/license-Apache--2.0https://img.shields.io/badge/license-Apache--2.0-64748b.svg)](./LICENSE)
 
 **From-scratch 126M Classical Chinese LLM pretraining platform paired with a zero-dependency, millisecond-fast reproducible ops, dual-domain evaluation, and interactive HTML5 dashboard toolkit.**
 
@@ -67,7 +64,6 @@ For full PyTorch training dependencies: `pip install -e ".[train]"`.
 | R5 step `6,000` | `46.3106` | `250.8497` | `-0.5844 / -0.0054` | First dual-domain surpass of parent reference |
 | R5 step `7,000` | `46.2440` | **`249.3818`** | `-0.6510 / -1.4733` | First break below `250.0` (best new-domain PPL) |
 | R5 step `13,056` | **`45.9465`** | `249.8305` | **`-0.9485 / -1.0246`** | First break below `46.0` + Epoch 2 return below `250.0` |
->>>>>>> refs/remotes/origin/main
 
 ---
 
@@ -137,17 +133,12 @@ You can download the original data from the corresponding open-source repositori
 
 ## Documentation
 
-<<<<<<< HEAD
-- [Project Overview](./docs/en/DOCS_en.md)
-- [Directory Structure](./docs/README.md)
-- [Change Log](./changelog/en/)
-=======
 - [Roadmap & Status](./ROADMAP.md)
 - [Experiment Report](./EXPERIMENT_REPORT.md)
 - [Classical Eval Guide](./scripts/classical_eval/README.md)
 - [Colab R4/R5 Ops Guide](./scripts/colab_r4/README.md)
+- [Directory Structure](./docs/README.md)
 - [Change Log](./CHANGELOG.md)
->>>>>>> refs/remotes/origin/main
 
 ---
 

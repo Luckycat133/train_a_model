@@ -35,7 +35,7 @@ jobs:
       - name: Lint with ruff
         run: python -m ruff check .
       - name: Test CLI and JSONL merge contracts
-        run: pytest -q tests/test_cli_contract.py tests/test_data_merge.py
+        run: pytest -q tests/test_cli_contract.py tests/test_merge_balanced.py tests/test_merge_invalid_input.py tests/test_merge_output_identity.py
 
       - name: Verify checkpoint transport and Colab policy without model dependencies
         run: >-
