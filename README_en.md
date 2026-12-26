@@ -1,11 +1,8 @@
 # Lingmao Moyun (灵猫墨韵)
 
-<<<<<<< HEAD
 > **Archived / Legacy Overview**: This bilingual summary is kept for link compatibility. The canonical closeout guide, verified commands, and archive boundaries live in [README.md](./README.md) and [EXPERIMENT_REPORT.md](./EXPERIMENT_REPORT.md).
 
 [English Overview](./README_en.md) | [Canonical README](./README.md)
-=======
-[English](./README_en.md) | [简体中文](./README.md)
 
 [![Version](https://img.shields.io/badge/version-0.10.35-10b981.svg)](./CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-38bdf8.svg)](./pyproject.toml)
@@ -67,7 +64,6 @@ For full PyTorch training dependencies: `pip install -e ".[train]"`.
 | R5 step `6,000` | `46.3106` | `250.8497` | `-0.5844 / -0.0054` | First dual-domain surpass of parent reference |
 | R5 step `7,000` | `46.2440` | **`249.3818`** | `-0.6510 / -1.4733` | First break below `250.0` (best new-domain PPL) |
 | R5 step `13,056` | **`45.9465`** | `249.8305` | **`-0.9485 / -1.0246`** | First break below `46.0` + Epoch 2 return below `250.0` |
->>>>>>> refs/remotes/origin/main
 
 ---
 
@@ -137,17 +133,12 @@ You can download the original data from the corresponding open-source repositori
 
 ## Documentation
 
-<<<<<<< HEAD
-- [Project Overview](./docs/en/DOCS_en.md)
-- [Directory Structure](./docs/README.md)
-- [Change Log](./changelog/en/)
-=======
 - [Roadmap & Status](./ROADMAP.md)
 - [Experiment Report](./EXPERIMENT_REPORT.md)
 - [Classical Eval Guide](./scripts/classical_eval/README.md)
 - [Colab R4/R5 Ops Guide](./scripts/colab_r4/README.md)
+- [Directory Structure](./docs/README.md)
 - [Change Log](./CHANGELOG.md)
->>>>>>> refs/remotes/origin/main
 
 ---
 

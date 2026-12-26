@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- Snapshot synced to `refactor/audit-20261220` (`f4d2be9` — resolve validator lint errors, sync docs, and harden config; supersedes the earlier `b7bea72`, `85d0dd1`, and `74f0c7a` notes, as of 2026-12-23).
+- Audit sync for squash-merged PR #23 (`725f6c7` on `main`, 2026-12-26): unified MLA config validation (`src/config/validator.py`, `src/model_config.py`), hardened `api/server.py` and `scripts/download_data.py`, moved root scripts into `scripts/` (with root `tokenizer.py` compatibility shim), and consolidated `test/` into `tests/` (superseding the earlier `refactor/audit-20261220` / `f4d2be9` snapshot note).
 - Documented contract boundaries for `src/training/sft_trainer.py:175` (`SFTTrainer.__init__` single-process CPU guard), `src/evaluation/base_evaluator.py:286` (`BaseEvaluator._evaluate` abstract hook), and `src/data/base_dataset.py:123` (`BaseDataset._process_single_item` abstract hook).
 - Harden `CheckpointManager.restore_training_state` to raise `RuntimeError` on optimizer/scheduler state restoration failure, ignore transient dotfiles and `*.tmp` artifacts during manifest validation, and sample head/tail/strided indices in `compute_resume_fingerprint`.
 - Harden `api/server.py` to reject booleans in `validate_generation_params`, deduplicate terminal SSE `done` frames in `generate_stream_endpoint`, and wrap streaming inference in `iter_sse_events` with sanitized SSE error frames.
