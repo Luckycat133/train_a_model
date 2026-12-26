@@ -21,7 +21,8 @@ description: 审查、开发和验收 Luckycat133/train_a_model 古典中文训�
 ## 当前边界：不是已验收的完整训练平台
 
 - 默认定位仍为 **Experimental — Preparing for Archive**。先修复并保存最小可复现实验，再由维护者决定是否继续研究。
-- `src/run.py -> src/trainer.py -> LMDataset/SimpleTransformer` 是当前公开 CLI 路径。`src/training/{base_trainer,pretrain,sft_trainer}.py` 是另一条原型路径，不能默认替代前者。
+- `src/run.py -> src/trainer.py -> LMDataset/SimpleTransformer` 是当前公开 CLI 路径。`src/training/{base_trainer,pretrain,sft_trainer,rl_trainer}.py` 已收敛复用 `src/training/runtime.py`（梯度裁剪、`GradScaler` 步进、MLA 元数据挂载/对齐、CLM loss 与采样原语）及 `src/training/checkpoint_manager.py`（checkpoint 持久化，打破了 `base_trainer -> trainer` 反向导入），但仍属独立训练器路径，不能默认替代公开 CLI。
+- 纯 Python 架构与预设配置位于 `src/model_config.py`（`ModelArchitectureConfig`、`TrainingPreset`），注意力/FFN/MLA 层实现已拆至 `src/model_layers.py`，评测单遍采集辅助位于 `src/evaluation/_shared.py`；修改模型或配置时须同步核对拆分模块与 `src/config/_defaults.py`、`src/config.py` 双入口。
 - `SimpleTransformer` 包含 modern/legacy 分支。现代组件、缓存、MoE 和 checkpoint 开关的存在不代表数值正确。
 - `MultiHeadLatentAttention` 是 modern 模式的可选后端；参见 `tests/test_mla_cpu.py` 的压缩状态及数值门禁。不能根据配置常量、CPU 门禁或调试输出推断 GPU 性能。
 - `ClassicalTokenizer.train()` 是 no-op；`build_tokenizer.py` 构建字符词表，不是已验收的 BPE/Unigram 训练器。

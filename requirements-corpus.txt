@@ -1,0 +1,4 @@
+# Optional, reproducible classical-corpus tooling (CPU only).
+datasketch==2.0.0
+opencc-python-reimplemented==0.1.7
+xxhash==4.1.0

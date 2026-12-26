@@ -1,0 +1,4 @@
+# Optional durable-checkpoint adapter and its real loopback transport regression.
+google-api-python-client==2.203.0
+google-auth-httplib2==0.4.4
+httplib2==0.32.1

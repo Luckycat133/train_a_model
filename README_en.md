@@ -1,14 +1,76 @@
-# My LLM Project
+# Lingmao Moyun (灵猫墨韵)
 
+<<<<<<< HEAD
 > **Archived / Legacy Overview**: This bilingual summary is kept for link compatibility. The canonical closeout guide, verified commands, and archive boundaries live in [README.md](./README.md) and [EXPERIMENT_REPORT.md](./EXPERIMENT_REPORT.md).
 
 [English Overview](./README_en.md) | [Canonical README](./README.md)
+=======
+[English](./README_en.md) | [简体中文](./README.md)
+
+[![Version](https://img.shields.io/badge/version-0.10.34-10b981.svg)](./CHANGELOG.md)
+[![Python](https://img.shields.io/badge/python-3.9%2B-38bdf8.svg)](./pyproject.toml)
+[![Ops%2FEval%20Deps](https://img.shields.io/badge/ops%20%26%20eval%20deps-0%20external%20(pure%20stdlib)-f59e0b.svg)](./pyproject.toml)
+[![Offline%20Tests](https://img.shields.io/badge/offline%20tests-490%2B%20passing-10b981.svg)](./tests/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-64748b.svg)](./LICENSE)
+
+**From-scratch 126M Classical Chinese LLM pretraining platform paired with a zero-dependency, millisecond-fast reproducible ops, dual-domain evaluation, and interactive HTML5 dashboard toolkit.**
+
+- **Blazing Fast & Zero-Friction**: The entire ops, quota-audit, cross-runtime provenance, dual-domain evaluation, and interactive HTML5 dashboard stack uses **pure Python 3.9+ stdlib only** (`0` external dependencies). Run `lingmao demo` to execute all 5 stages and render a 28 KB offline dashboard in **~4 ms**.
+- **Battle-Tested on Free Colab T4**: Designed for real-world interruptible single-GPU pretraining — strict deterministic resume proofs, cuDNN runtime-drift isolation, non-limit disconnect vs. explicit usage-limit accounting, and controlled repetition-unlikelihood ablation (`-48.5% rep4`).
+- **Scientifically Honest Guardrails**: Never markets smoke tests or raw PPL as final generation quality. Every evaluation tool enforces `quality_passed: false` and marks cross-runtime comparisons as `cross_runtime_reference: true`.
+
+---
+
+## Demo Showcase (18s: 4.4 ms CLI Pipeline + Zero-CDN Interactive Dashboard)
+
+![Lingmao Moyun Demo Showcase](./docs/assets/demo_showcase.gif)
+
+> Full 1080p MP4: [docs/assets/demo_showcase.mp4](./docs/assets/demo_showcase.mp4) · Live Offline Sample Dashboard: [docs/assets/sample_dashboard.html](./docs/assets/sample_dashboard.html) (zero network requests).
+
+---
+
+## 3-Second Quickstart (No GPU, No PyTorch Required for Ops & Eval)
+
+```bash
+git clone https://github.com/Luckycat133/train_a_model.git
+cd train_a_model
+# Recommended inside a virtualenv (or run directly without installing via python3 -m scripts.classical_ops)
+pip install -e . --no-deps
+
+# 1. Instant environment check & full 22-command catalog (<100 ms)
+lingmao doctor
+lingmao list
+
+# 2. Full 5-stage offline pipeline + interactive HTML dashboard (~4 ms; pass --open to launch in browser)
+lingmao demo --out-dir ./demo_out
+
+# 3. Build & verify a tamper-evident stage/epoch closeout bundle (SHA256SUMS + report + dashboard)
+lingmao closeout --help
+```
+
+Or run without installing: `python3 -m scripts.classical_ops demo --out-dir ./demo_out`.
+For full PyTorch training dependencies: `pip install -e ".[train]"`.
+
+---
+
+## Real 126M Classical Chinese Pretraining Highlights (Free Colab T4)
+
+- **Controlled Repetition Ablation (200-step 126M T4)**: `han_local` (`repetition_weight=0.1`) reduced 4-gram repetition `rep4` from `1.183%` to **`0.610%` (-48.5%)** without harming dual-domain PPL.
+- **Stage R5 Dual-Domain Convergence (14 milestones, 0 `stage_trajectory` alerts, cross-runtime `cuDNN 92900 -> 92400` advisory reference)**:
+
+| Milestone | Old-Domain PPL (727,369) | New-Domain PPL (60,847) | Delta vs. Frozen Parent (`46.8950 / 250.8551`) | Highlight |
+| --- | ---: | ---: | --- | --- |
+| R5 step `200` | `46.9689` | `252.8597` | `+0.0739 / +2.0046` | Winning `han_local` ablation start |
+| R5 step `6,000` | `46.3106` | `250.8497` | `-0.5844 / -0.0054` | First dual-domain surpass of parent reference |
+| R5 step `7,000` | `46.2440` | **`249.3818`** | `-0.6510 / -1.4733` | First break below `250.0` (best new-domain PPL) |
+| R5 step `13,056` | **`45.9465`** | `249.8305` | **`-0.9485 / -1.0246`** | First break below `46.0` + Epoch 2 return below `250.0` |
+>>>>>>> refs/remotes/origin/main
 
 ---
 
 ## Project Overview
 
-This is a project for training and developing large language models, including complete data processing, tokenization, training and evaluation workflows. The project adopts a modular design for easy extension and optimization.
+This repository provides modular data cleaning, custom tokenization, PyTorch from-scratch training, and pure-stdlib evaluation/ops automation.
 
 ---
 
@@ -17,7 +79,7 @@ This is a project for training and developing large language models, including c
 - Data preprocessing and cleaning
 - Custom tokenizer training
 - Model training and optimization
-- Performance evaluation and quality control
+- Zero-dependency ops, dual-domain evaluation, and interactive HTML5 dashboarding
 
 ---
 
@@ -72,15 +134,23 @@ You can download the original data from the corresponding open-source repositori
 
 ## Documentation
 
+<<<<<<< HEAD
 - [Project Overview](./docs/en/DOCS_en.md)
 - [Directory Structure](./docs/README.md)
 - [Change Log](./changelog/en/)
+=======
+- [Roadmap & Status](./ROADMAP.md)
+- [Experiment Report](./EXPERIMENT_REPORT.md)
+- [Classical Eval Guide](./scripts/classical_eval/README.md)
+- [Colab R4/R5 Ops Guide](./scripts/colab_r4/README.md)
+- [Change Log](./CHANGELOG.md)
+>>>>>>> refs/remotes/origin/main
 
 ---
 
 ## License
 
-This project is open source under MIT License.
+This project is open source under the [Apache-2.0 License](./LICENSE).
 
 ---
 

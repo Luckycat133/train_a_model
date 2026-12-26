@@ -2,7 +2,11 @@ name: CI
 
 on:
   push:
+<<<<<<< HEAD
     branches: [main, 'chore/refactor-redundancy-*', 'refactor/*']
+=======
+    branches: [main, 'chore/refactor-redundancy-*', 'feat/classical-corpus-*', 'feat/classical-v3-*', 'fix/drive-resumable-*']
+>>>>>>> refs/remotes/origin/main
   pull_request:
 
 concurrency:
@@ -31,11 +35,64 @@ jobs:
       - name: Install lightweight CI dependencies
         run: python -m pip install -r requirements-ci.txt 'ruff==0.9.10'
       - name: Compile sources
+<<<<<<< HEAD
         run: python -m compileall -q src tests scripts
       - name: Lint with ruff
         run: python -m ruff check .
+=======
+        run: python -m compileall -q src scripts/classical_eval scripts/colab_r4 experiments/classical_mlx
+>>>>>>> refs/remotes/origin/main
       - name: Test CLI and JSONL merge contracts
         run: pytest -q tests/test_cli_contract.py tests/test_data_merge.py
+
+      - name: Verify checkpoint transport and Colab policy without model dependencies
+        run: >-
+          python -m pytest -q tests/test_classical_mlx_checkpoint.py
+          tests/test_colab_r4.py tests/test_drive_discovery.py
+
+      - name: Check classical evaluation controls without weights or models
+        run: >-
+          python -m pytest -q tests/test_classical_eval_panels.py
+          tests/test_classical_eval_protocol.py tests/test_classical_eval_identity.py
+          tests/test_classical_eval_concordance.py
+
+      - name: Run full pure-stdlib ops and eval test suites
+        run: >-
+          python -m pytest -q
+          tests/test_classical_ops_cli.py
+          tests/test_classical_eval_ablation_bridge.py
+          tests/test_classical_eval_dashboard.py
+          tests/test_classical_eval_epoch_closeout.py
+          tests/test_classical_eval_eval_cadence_planner.py
+          tests/test_classical_eval_milestone_comparator.py
+          tests/test_classical_eval_panel_regression.py
+          tests/test_classical_eval_stage_trajectory.py
+          tests/test_classical_repetition_local.py
+          tests/test_classical_repetition_scope.py
+          tests/test_classical_reuse.py
+          tests/test_classical_runtime_policy.py
+          tests/test_colab_ablation_archive.py
+          tests/test_colab_ablation_dry_run_report.py
+          tests/test_colab_ablation_orchestrator.py
+          tests/test_colab_ablation_plan.py
+          tests/test_colab_ablation_runner.py
+          tests/test_colab_checkpoint_inventory.py
+          tests/test_colab_eval_copy.py
+          tests/test_colab_migration_provenance.py
+          tests/test_colab_quota_ledger.py
+          tests/test_colab_readiness_check.py
+          tests/test_colab_receipt_validator.py
+
+      - name: Verify zero-dependency editable install and lingmao CLI smoke
+        run: |
+          set -euo pipefail
+          python -m pip install --no-deps -e .
+          lingmao doctor --json
+          lingmao list --json
+          lingmao demo --out-dir "$RUNNER_TEMP/lingmao-demo" --no-color --json
+          test -s "$RUNNER_TEMP/lingmao-demo/dashboard.html"
+          test -s "$RUNNER_TEMP/lingmao-demo/quota_summary.json"
+          lingmao closeout --help >/dev/null
 
       - name: Exercise the offline data pipeline
         # Fixture contract: copies only scripts/data_pipeline.sh, tokenizer.py, and tokenizer.json
@@ -85,6 +142,8 @@ jobs:
         run: python -m pip install -r requirements-ci.txt 'numpy>=2.5.1,<3.0.0'
       - name: Test tokenizer ID, dataset and formatter contracts
         run: python -m pytest -q tests/test_tokenizer_id_contract.py tests/test_data_formatters.py
+      - name: Check sampler recovery and same-document prefix coverage
+        run: python -m pytest -q tests/test_corpus_sampling.py tests/test_classical_windows.py
 
   cpu-training:
     name: Real CPU training and epoch resume
@@ -101,7 +160,7 @@ jobs:
       - name: Install CPU training dependencies
         run: |
           python -m pip install 'torch==2.15.0' --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install -r requirements-ci.txt 'numpy>=2.5.1,<3.0.0' 'psutil>=7.2.2' 'tqdm>=4.70.0' 'pandas>=3.0.5' 'chardet>=7.4.3' 'matplotlib>=3.11.1' 'accelerate==1.16.0'
+          python -m pip install -r requirements-ci.txt -r requirements-corpus.txt -r requirements-drive.txt 'numpy>=2.5.1,<3.0.0' 'psutil>=7.2.2' 'tqdm>=4.70.0' 'pandas>=3.0.5' 'chardet>=7.4.3' 'matplotlib>=3.11.1' 'accelerate==1.16.0'
       - name: Rebuild and compare the micro MLA benchmark twice
         run: |
           set -euo pipefail

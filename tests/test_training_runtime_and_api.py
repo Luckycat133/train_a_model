@@ -191,7 +191,7 @@ def test_model_config_validation_under_optimize_and_cache_guards():
         attn(x, past_key_values=(torch.randn(1, 2, 4, 8),))
     with pytest.raises(ValueError, match="Invalid MLA cache"):
         mla(x, past_key_values=(torch.randn(1, 2, 2, 4),))
-    assert VERSION == "0.1.0"
+    assert VERSION == "0.10.34"
 
 
 def test_checkpoint_manager_save_final_accelerate_single_rank(tmp_path):

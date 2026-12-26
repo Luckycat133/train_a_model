@@ -23,6 +23,15 @@ except ImportError:
     print("请安装依赖: pip install tqdm")
     sys.exit(1)
 
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        # basicConfig ignores its handlers when the caller already configured logging.
+        logging.FileHandler('prepare_data.log', encoding='utf-8', delay=True),
+        logging.StreamHandler(sys.stdout)
+    ]
+)
 logger = logging.getLogger(__name__)
 
 
@@ -73,6 +82,13 @@ class DataCleaner:
 
     def __init__(self):
         self.unicode_pattern = re.compile('[^一-\u9fff㐀-䶿\uff00-\uffef\u3000-〿\u2000-\u206fa-zA-Z0-9\\s,.!?;:\'"。，！？；：""\'\'【】《》（）\\(\\)\\[\\]\\{\\}\\u2014\\u2018\\u2019\\u201c\\u201d\\u3001\\u3002\\uff0c\\uff0e]+')
+        self.unicode_pattern = re.compile(
+            '[^\u4e00-\u9fff\u3400-\u4dbf\uff00-\uffef'
+            '\u3000-\u303f\u2000-\u206f'
+            'a-zA-Z0-9\\s,.!?;:\'\"。，！？；：""'
+            r'【】《》（）\(\)\[\]\{\}'
+            '\u2014\u2018\u2019\u201c\u201d\u3001\u3002\uff0c\uff0e]+'
+        )
         self.whitespace_pattern = re.compile(r'\s+')
         self.html_pattern = re.compile(r'<[^>]+>')
         # Keep URL separators (including IPv6 brackets); the final dash is literal.
