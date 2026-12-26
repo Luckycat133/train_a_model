@@ -120,7 +120,10 @@ def test_against_exhaustive_oracle(tmp_path):
                 edits.add(
                     sum(
                         x != y
-                        for x, y in zip(text, host[s : s + len(text)], strict=True)
+                        for x, y in zip(
+                            text,
+                            host[s : s + len(text)],
+                        )
                     )
                 )
         if 0 in edits:
@@ -135,7 +138,7 @@ def test_against_exhaustive_oracle(tmp_path):
         u = rows[ex["line"] - 1]
         v = rows[ex["host_line"] - 1][ex["start"] : ex["end"]]
         assert len(u) == len(v)
-        mismatch = [k for k, (x, y) in enumerate(zip(u, v, strict=True)) if x != y]
+        mismatch = [k for k, (x, y) in enumerate(zip(u, v)) if x != y]
         assert mismatch == (
             [] if ex["match"] == "contained" else [ex["changed_offset"]]
         )
