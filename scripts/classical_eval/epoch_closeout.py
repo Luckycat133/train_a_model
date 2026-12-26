@@ -70,6 +70,20 @@ def _is_strict_int(value: Any) -> bool:
     return type(value) is int
 
 
+def _strict_int(value: Any, default: int = 0) -> int:
+    if type(value) is int:
+        return value
+    return default
+
+
+def _reject_non_finite(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+
+def _loads_strict_json(raw: str) -> Any:
+    return json.loads(raw, parse_constant=_reject_non_finite)
+
+
 def _is_finite_number(value: Any) -> bool:
     return (
         isinstance(value, (int, float))
@@ -117,7 +131,7 @@ def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
 def _load_json_object(path: Path, label: str) -> Dict[str, Any]:
     try:
         raw = path.read_text(encoding="utf-8")
-        data = json.loads(raw)
+        data = _loads_strict_json(raw)
     except Exception as exc:
         raise EpochCloseoutError("invalid-json", f"failed to read {label} from {path}: {exc}") from exc
     if not isinstance(data, dict):
@@ -129,10 +143,16 @@ def _discover_milestone_paths(entries: Sequence[str]) -> List[Path]:
     paths: List[Path] = []
     for raw_entry in entries:
         p = Path(raw_entry)
+        if p.is_symlink():
+            raise EpochCloseoutError("unsafe-symlink", f"symlink milestone path rejected: {p}")
         if not p.exists():
             raise EpochCloseoutError("missing-input", f"milestone path does not exist: {p}")
         if p.is_dir():
-            found = sorted(child for child in p.iterdir() if child.is_file() and child.suffix == ".json")
+            found = sorted(
+                child
+                for child in p.iterdir()
+                if not child.is_symlink() and child.is_file() and child.suffix == ".json"
+            )
             paths.extend(found)
         elif p.is_file():
             paths.append(p)
@@ -174,17 +194,17 @@ def _load_quota_summary(quota_path: Path, alerts: List[str]) -> Dict[str, Any]:
             "schema_version": summary.get("schema_version", QUOTA_SUMMARY_SCHEMA_VERSION),
             "source": quota_path.name,
             "valid": len(all_errors) == 0,
-            "event_count": int(summary.get("event_count", len(loaded.get("records", [])))),
+            "event_count": _strict_int(summary.get("event_count"), len(loaded.get("records", []))),
             "counts": counts,
-            "t4_grants": int(counts.get("t4_granted", 0)),
-            "t4_observed": int(counts.get("t4_observed", 0)),
-            "disconnects": int(counts.get("disconnected", 0)),
-            "limits": int(counts.get("limit", 0)),
+            "t4_grants": _strict_int(counts.get("t4_granted"), 0),
+            "t4_observed": _strict_int(counts.get("t4_observed"), 0),
+            "disconnects": _strict_int(counts.get("disconnected"), 0),
+            "limits": _strict_int(counts.get("limit"), 0),
             "error_count": len(all_errors),
             "open_negative_observations_count": len(open_neg),
             "open_negative_observations": open_neg,
             "closed_observation_intervals": list(summary.get("closed_observation_intervals", [])),
-            "non_limit_disconnect_streak": int(summary.get("non_limit_disconnect_streak", 0)),
+            "non_limit_disconnect_streak": _strict_int(summary.get("non_limit_disconnect_streak"), 0),
             "fixed_reset_time_known": False,
         }
 
@@ -196,7 +216,7 @@ def _load_quota_summary(quota_path: Path, alerts: List[str]) -> Dict[str, Any]:
         if isinstance(data.get("open_negative_observations"), list)
         else []
     )
-    error_count = int(data["error_count"]) if _is_strict_int(data.get("error_count")) else len(raw_errors)
+    error_count = _strict_int(data.get("error_count"), len(raw_errors))
     if error_count > 0:
         alerts.append(f"quota-audit-errors:{error_count}")
     if open_neg:
@@ -205,17 +225,17 @@ def _load_quota_summary(quota_path: Path, alerts: List[str]) -> Dict[str, Any]:
         "schema_version": str(data.get("schema_version") or QUOTA_SUMMARY_SCHEMA_VERSION),
         "source": quota_path.name,
         "valid": bool(data.get("valid", error_count == 0)),
-        "event_count": int(data.get("event_count", sum(v for v in counts.values() if _is_strict_int(v)))),
+        "event_count": _strict_int(data.get("event_count"), sum(v for v in counts.values() if _is_strict_int(v))),
         "counts": counts,
-        "t4_grants": int(counts.get("t4_granted", 0)),
-        "t4_observed": int(counts.get("t4_observed", 0)),
-        "disconnects": int(counts.get("disconnected", 0)),
-        "limits": int(counts.get("limit", 0)),
+        "t4_grants": _strict_int(counts.get("t4_granted"), 0),
+        "t4_observed": _strict_int(counts.get("t4_observed"), 0),
+        "disconnects": _strict_int(counts.get("disconnected"), 0),
+        "limits": _strict_int(counts.get("limit"), 0),
         "error_count": error_count,
         "open_negative_observations_count": len(open_neg),
         "open_negative_observations": open_neg,
         "closed_observation_intervals": list(data.get("closed_observation_intervals", [])),
-        "non_limit_disconnect_streak": int(data.get("non_limit_disconnect_streak", 0)),
+        "non_limit_disconnect_streak": _strict_int(data.get("non_limit_disconnect_streak"), 0),
         "fixed_reset_time_known": False,
     }
 
@@ -239,7 +259,11 @@ def _load_checkpoint_summary(ckpt_path: Path, alerts: List[str]) -> Dict[str, An
                 else:
                     receipts.append(obj)
             elif child.suffix == ".pt":
-                match = re.search(r"(\d+)", child.stem)
+                match = (
+                    re.search(r"step[_-]?(\d+)", child.stem, flags=re.IGNORECASE)
+                    or re.search(r"(\d+)$", child.stem)
+                    or re.search(r"(\d+)", child.stem)
+                )
                 if match:
                     pt_steps.append(int(match.group(1)))
         if receipts:
@@ -421,6 +445,8 @@ def _render_summary_markdown(report: Dict[str, Any]) -> str:
 def _write_sha256sums(out_dir: Path) -> Path:
     entries: List[str] = []
     for child in sorted(out_dir.iterdir(), key=lambda p: p.name):
+        if child.is_symlink():
+            raise EpochCloseoutError("unsafe-symlink", f"symlink rejected in bundle output: {child.name}")
         if not child.is_file() or child.name == "SHA256SUMS":
             continue
         digest = _sha256_file(child)
@@ -459,6 +485,10 @@ def build_closeout_bundle(
             raise EpochCloseoutError("invalid-milestone", str(exc)) from exc
         normalized_milestones.append(receipt)
     normalized_milestones.sort(key=lambda m: (m["step"], m["run_id"]))
+    unique_steps = {m["step"] for m in normalized_milestones}
+    duplicate_step_count = len(normalized_milestones) - len(unique_steps)
+    if duplicate_step_count > 0:
+        alerts.append(f"duplicate-milestone-steps:{duplicate_step_count}")
 
     parent_receipt: Optional[Dict[str, Any]] = None
     if parent_path is not None:
@@ -527,11 +557,15 @@ def build_closeout_bundle(
             latest_delta = comparison_report["deltas"][-1]
             vp = latest_delta.get("vs_parent") if isinstance(latest_delta, dict) else None
             if isinstance(vp, dict):
+                old_delta = float(vp["old_ppl_delta"])
+                new_delta = float(vp["new_ppl_delta"])
+                if not (math.isfinite(old_delta) and math.isfinite(new_delta)):
+                    raise EpochCloseoutError("non-finite-delta", "parent comparison deltas must be finite")
                 parent_comparison = {
                     "parent_step": parent_receipt["step"],
                     "parent_run_id": parent_receipt["run_id"],
-                    "old_ppl_delta": float(vp["old_ppl_delta"]),
-                    "new_ppl_delta": float(vp["new_ppl_delta"]),
+                    "old_ppl_delta": old_delta,
+                    "new_ppl_delta": new_delta,
                     "parent_surpassed_dual_domain": bool(vp["beats_parent_both"]),
                     "cross_runtime_reference": bool(comparison_report.get("cross_runtime_reference", False)),
                 }
@@ -639,9 +673,22 @@ def verify_closeout_bundle(bundle_dir: Path) -> Dict[str, Any]:
     checked_files: List[str] = []
     missing_files: List[str] = []
     mismatched_files: List[str] = []
+    untracked_files: List[str] = []
     errors: List[str] = []
 
     sums_path = bdir / "SHA256SUMS"
+    if sums_path.is_symlink():
+        errors.append("unsafe symlink: SHA256SUMS")
+        return {
+            "schema_version": VERIFY_SCHEMA_VERSION,
+            "ok": False,
+            "quality_passed": False,
+            "checked_files": checked_files,
+            "missing_files": missing_files,
+            "mismatched_files": mismatched_files,
+            "untracked_files": untracked_files,
+            "errors": errors,
+        }
     if not sums_path.exists() or not sums_path.is_file():
         errors.append("missing SHA256SUMS")
         return {
@@ -651,9 +698,11 @@ def verify_closeout_bundle(bundle_dir: Path) -> Dict[str, Any]:
             "checked_files": checked_files,
             "missing_files": missing_files,
             "mismatched_files": mismatched_files,
+            "untracked_files": untracked_files,
             "errors": errors,
         }
 
+    seen_names: set = set()
     raw_lines = sums_path.read_text(encoding="utf-8").splitlines()
     for line_no, line in enumerate(raw_lines, start=1):
         if not line.strip():
@@ -667,8 +716,15 @@ def verify_closeout_bundle(bundle_dir: Path) -> Dict[str, Any]:
         if rel_path.is_absolute() or ".." in rel_path.parts or "/" in rel_name or "\\" in rel_name:
             errors.append(f"unsafe path in SHA256SUMS: {rel_name}")
             continue
+        if rel_name in seen_names:
+            errors.append(f"duplicate SHA256SUMS entry: {rel_name}")
+            continue
+        seen_names.add(rel_name)
         target = bdir / rel_name
         checked_files.append(rel_name)
+        if target.is_symlink():
+            errors.append(f"unsafe symlink artifact: {rel_name}")
+            continue
         if not target.exists() or not target.is_file():
             missing_files.append(rel_name)
             errors.append(f"missing artifact: {rel_name}")
@@ -678,12 +734,27 @@ def verify_closeout_bundle(bundle_dir: Path) -> Dict[str, Any]:
             mismatched_files.append(rel_name)
             errors.append(f"sha256 mismatch: {rel_name}")
 
+    for required_name in ("closeout-report.json", "closeout-summary.md"):
+        if required_name not in seen_names:
+            errors.append(f"required artifact not attested in SHA256SUMS: {required_name}")
+
+    for child in sorted(bdir.iterdir(), key=lambda p: p.name):
+        if child.name == "SHA256SUMS":
+            continue
+        if child.is_symlink():
+            errors.append(f"unsafe symlink in bundle directory: {child.name}")
+        elif child.is_file() and child.name not in seen_names:
+            untracked_files.append(child.name)
+            errors.append(f"untracked file in bundle directory: {child.name}")
+
     report_path = bdir / "closeout-report.json"
-    if not report_path.exists() or not report_path.is_file():
+    if report_path.is_symlink():
+        errors.append("unsafe symlink: closeout-report.json")
+    elif not report_path.exists() or not report_path.is_file():
         errors.append("missing closeout-report.json")
     else:
         try:
-            report_obj = json.loads(report_path.read_text(encoding="utf-8"))
+            report_obj = _loads_strict_json(report_path.read_text(encoding="utf-8"))
         except Exception as exc:
             errors.append(f"malformed closeout-report.json: {exc}")
         else:
@@ -696,6 +767,8 @@ def verify_closeout_bundle(bundle_dir: Path) -> Dict[str, Any]:
                     )
                 if report_obj.get("quality_passed") is not False:
                     errors.append("quality_passed invariant violated (must be False)")
+                if type(report_obj.get("ready_for_epoch_closeout")) is not bool:
+                    errors.append("ready_for_epoch_closeout must be a boolean")
 
     ok = len(errors) == 0
     return {
@@ -705,6 +778,7 @@ def verify_closeout_bundle(bundle_dir: Path) -> Dict[str, Any]:
         "checked_files": checked_files,
         "missing_files": missing_files,
         "mismatched_files": mismatched_files,
+        "untracked_files": untracked_files,
         "errors": errors,
     }
 

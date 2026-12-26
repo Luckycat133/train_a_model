@@ -8,9 +8,12 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List
 
+import pytest
+
 from scripts.classical_eval.epoch_closeout import (
     CLOSEOUT_SCHEMA_VERSION,
     VERIFY_SCHEMA_VERSION,
+    EpochCloseoutError,
     build_closeout_bundle,
     main,
     verify_closeout_bundle,
@@ -437,3 +440,100 @@ def test_quality_passed_invariant_across_outputs(tmp_path: Path) -> None:
     assert "`quality_passed`: `false`" in md
     html_text = (out_dir / "dashboard.html").read_text(encoding="utf-8")
     assert "quality_passed: false" in html_text
+
+
+def test_verify_rejects_untracked_extra_file(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    out_dir = tmp_path / "extra_bundle"
+    build_closeout_bundle(milestone_paths=[str(m1)], out_dir=out_dir, no_dashboard=True)
+    (out_dir / "planted.txt").write_text("rogue", encoding="utf-8")
+    v = verify_closeout_bundle(out_dir)
+    assert v["ok"] is False
+    assert "planted.txt" in v["untracked_files"]
+
+
+def test_verify_rejects_omitted_closeout_report_from_sha256sums(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    out_dir = tmp_path / "omitted_bundle"
+    build_closeout_bundle(milestone_paths=[str(m1)], out_dir=out_dir, no_dashboard=True)
+    sums = (out_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    kept = [line for line in sums if not line.endswith("  closeout-report.json")]
+    (out_dir / "SHA256SUMS").write_text("\n".join(kept) + "\n", encoding="utf-8")
+    v = verify_closeout_bundle(out_dir)
+    assert v["ok"] is False
+    assert any("closeout-report.json" in err for err in v["errors"])
+
+
+def test_verify_rejects_symlink_in_bundle(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    out_dir = tmp_path / "sym_bundle"
+    build_closeout_bundle(milestone_paths=[str(m1)], out_dir=out_dir, no_dashboard=True)
+    outside = tmp_path / "secret.txt"
+    outside.write_text("external", encoding="utf-8")
+    (out_dir / "link.txt").symlink_to(outside)
+    v = verify_closeout_bundle(out_dir)
+    assert v["ok"] is False
+    assert any("symlink" in err for err in v["errors"])
+
+
+def test_rejects_non_finite_json_and_bool_quota_counts(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    bad_ablation = tmp_path / "bad_ablation.json"
+    bad_ablation.write_text('{"delta": NaN}', encoding="utf-8")
+    with pytest.raises(EpochCloseoutError, match="invalid-json"):
+        build_closeout_bundle(
+            milestone_paths=[str(m1)],
+            ablation_path=str(bad_ablation),
+            out_dir=tmp_path / "nan_out",
+            no_dashboard=True,
+        )
+
+    quota_json = _write_json(
+        tmp_path / "quota_bool.json",
+        {
+            "schema_version": "colab-quota-summary-v1",
+            "event_count": True,
+            "counts": {"t4_granted": True, "disconnected": 2, "limit": False},
+            "errors": [],
+            "open_negative_observations": [],
+        },
+    )
+    out_dir = tmp_path / "bool_out"
+    build_closeout_bundle(
+        milestone_paths=[str(m1)],
+        quota_ledger_path=str(quota_json),
+        out_dir=out_dir,
+        no_dashboard=True,
+    )
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert report["quota_summary"]["t4_grants"] == 0
+    assert report["quota_summary"]["disconnects"] == 2
+    assert report["quota_summary"]["event_count"] == 2
+    assert report["quota_summary"]["source"] == "quota_bool.json"
+
+
+def test_checkpoint_pt_directory_step_regex_and_basename_privacy(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(500, "r1", 20.0, 24.0))
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "epoch2_step_00500.pt").write_bytes(b"stub")
+    (ckpt_dir / "epoch2_step_01200.pt").write_bytes(b"stub")
+    out_dir = tmp_path / "pt_out"
+    build_closeout_bundle(
+        milestone_paths=[str(m1)],
+        checkpoint_inventory_path=str(ckpt_dir),
+        out_dir=out_dir,
+        no_dashboard=True,
+    )
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert report["checkpoint_summary"]["latest_complete_step"] == 1200
+    assert report["checkpoint_summary"]["source"] == "ckpts"
+    assert str(tmp_path) not in (out_dir / "closeout-report.json").read_text(encoding="utf-8")
+
+
+def test_duplicate_milestone_steps_rejected(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    m2 = _write_json(tmp_path / "m2.json", _make_receipt(1000, "r2", 19.5, 23.5))
+    out_dir = tmp_path / "dup_out"
+    with pytest.raises(EpochCloseoutError, match="duplicate-step"):
+        build_closeout_bundle(milestone_paths=[str(m1), str(m2)], out_dir=out_dir, no_dashboard=True)
