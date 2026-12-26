@@ -1,0 +1,439 @@
+"""Tests for scripts.classical_eval.epoch_closeout."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+from typing import Any, Dict, List
+
+from scripts.classical_eval.epoch_closeout import (
+    CLOSEOUT_SCHEMA_VERSION,
+    VERIFY_SCHEMA_VERSION,
+    build_closeout_bundle,
+    main,
+    verify_closeout_bundle,
+)
+from scripts.colab_r4.checkpoint_inventory import audit_checkpoint_inventory
+
+
+def _make_receipt(
+    step: int,
+    run_id: str,
+    old_ppl: float,
+    new_ppl: float,
+    *,
+    runtime_policy: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
+    receipt: Dict[str, Any] = {
+        "step": step,
+        "run_id": run_id,
+        "checkpoint_sha256": "a" * 64,
+        "splits": {
+            "old": {"nll": 1.0, "ppl": old_ppl, "targets": 1000},
+            "new": {"nll": 1.2, "ppl": new_ppl, "targets": 800},
+        },
+    }
+    if runtime_policy is not None:
+        receipt["runtime_policy"] = runtime_policy
+    return receipt
+
+
+def _write_json(path: Path, payload: Any) -> Path:
+    path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_quota_jsonl(path: Path) -> Path:
+    events = [
+        {
+            "at": "2026-12-20T01:00:00+00:00",
+            "kind": "limit",
+            "source": "colab",
+            "evidence": "usage limit reached",
+            "explicit_limit": True,
+        },
+        {
+            "at": "2026-12-20T02:00:00+00:00",
+            "kind": "t4_granted",
+            "source": "colab",
+            "evidence": "Tesla T4 GPU granted",
+            "explicit_limit": False,
+        },
+    ]
+    lines = [json.dumps(e, sort_keys=True) for e in events]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _sample_ckpt_receipts() -> List[Dict[str, Any]]:
+    return [
+        {
+            "updates": 13200,
+            "attempts": 1,
+            "complete": True,
+            "sha256": "1" * 64,
+            "bytes": 1024,
+            "run_id": "epoch2-r1",
+            "fingerprint": "fp-epoch2",
+        },
+        {
+            "updates": 13356,
+            "attempts": 1,
+            "complete": True,
+            "sha256": "2" * 64,
+            "bytes": 1024,
+            "run_id": "epoch2-r1",
+            "fingerprint": "fp-epoch2",
+        },
+    ]
+
+
+def test_full_end_to_end_build_and_verify(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(13200, "r1", 20.0, 25.0))
+    m2 = _write_json(tmp_path / "m2.json", _make_receipt(13356, "r2", 18.0, 22.0))
+    parent = _write_json(tmp_path / "parent.json", _make_receipt(10000, "parent", 21.0, 24.0))
+    quota = _write_quota_jsonl(tmp_path / "quota.jsonl")
+    ckpt_file = _write_json(tmp_path / "ckpts.json", {"receipts": _sample_ckpt_receipts()})
+    ablation = _write_json(tmp_path / "ablation.json", {"verdict": "promising", "rep4_reduction_pct": 12.5})
+    out_dir = tmp_path / "bundle"
+
+    rc = main(
+        [
+            "build",
+            "--stage-name", "Epoch 2",
+            "--target-epoch-step", "18312",
+            "--milestones", str(m1), str(m2),
+            "--parent", str(parent),
+            "--quota-ledger", str(quota),
+            "--checkpoint-inventory", str(ckpt_file),
+            "--ablation", str(ablation),
+            "--title", "Epoch 2 Closeout",
+            "--out-dir", str(out_dir),
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "closeout-report.json").exists()
+    assert (out_dir / "closeout-summary.md").exists()
+    assert (out_dir / "dashboard.html").exists()
+    assert (out_dir / "SHA256SUMS").exists()
+
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert report["schema_version"] == CLOSEOUT_SCHEMA_VERSION
+    assert report["quality_passed"] is False
+    assert report["current_step"] == 13356
+    assert report["target_epoch_step"] == 18312
+    assert report["epoch_progress_pct"] == 72.94
+    assert report["epoch_completed"] is False
+    assert report["steps_remaining"] == 4956
+    assert report["ready_for_epoch_closeout"] is False
+    assert report["checkpoint_summary"]["complete_count"] == 2
+    assert report["quota_summary"]["t4_grants"] == 1
+    assert report["ablation_summary"]["verdict"] == "promising"
+
+    ver = verify_closeout_bundle(out_dir)
+    assert ver["schema_version"] == VERIFY_SCHEMA_VERSION
+    assert ver["ok"] is True
+    assert ver["quality_passed"] is False
+
+
+def test_epoch_completed_math(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(18000, "r1", 19.0, 23.0))
+    m2 = _write_json(tmp_path / "m2.json", _make_receipt(18312, "r2", 17.1, 20.7))
+    out_dir = tmp_path / "done"
+    res = build_closeout_bundle(
+        stage_name="Epoch 2",
+        target_epoch_step=18312,
+        milestone_paths=[str(m1), str(m2)],
+        out_dir=out_dir,
+        no_dashboard=True,
+    )
+    assert res["epoch_completed"] is True
+    assert res["alerts"] == []
+    assert res["ready_for_epoch_closeout"] is True
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert report["epoch_progress_pct"] == 100.0
+    assert report["steps_remaining"] == 0
+
+
+def test_epoch_progress_clamped_above_100(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(19000, "r1", 19.0, 23.0))
+    out_dir = tmp_path / "over"
+    build_closeout_bundle(
+        target_epoch_step=18312,
+        milestone_paths=[str(m1)],
+        out_dir=out_dir,
+        no_dashboard=True,
+    )
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert report["epoch_progress_pct"] == 100.0
+    assert report["steps_remaining"] == 0
+    assert report["epoch_completed"] is True
+
+
+def test_cross_runtime_reference_integer_cudnn(tmp_path: Path) -> None:
+    parent = _write_json(
+        tmp_path / "parent.json",
+        _make_receipt(10000, "parent", 22.0, 26.0, runtime_policy={"cudnn_version": 91800}),
+    )
+    m1 = _write_json(
+        tmp_path / "m1.json",
+        _make_receipt(12000, "m1", 19.0, 22.0, runtime_policy={"cudnn_version": 92400}),
+    )
+    out_dir = tmp_path / "xrt"
+    build_closeout_bundle(
+        milestone_paths=[str(m1)],
+        parent_path=str(parent),
+        out_dir=out_dir,
+        no_dashboard=True,
+    )
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    pc = report["milestones_summary"]["parent_comparison"]
+    assert pc is not None
+    assert pc["cross_runtime_reference"] is True
+    assert pc["parent_surpassed_dual_domain"] is True
+
+
+def test_verify_detects_one_byte_tamper(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    out_dir = tmp_path / "bundle"
+    build_closeout_bundle(milestone_paths=[str(m1)], out_dir=out_dir, no_dashboard=True)
+    summary_path = out_dir / "closeout-summary.md"
+    data = bytearray(summary_path.read_bytes())
+    data[-1] ^= 0xFF
+    summary_path.write_bytes(bytes(data))
+    ver = verify_closeout_bundle(out_dir)
+    assert ver["ok"] is False
+    assert "closeout-summary.md" in ver["mismatched_files"]
+
+
+def test_verify_detects_missing_artifact(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    out_dir = tmp_path / "bundle"
+    build_closeout_bundle(milestone_paths=[str(m1)], out_dir=out_dir, no_dashboard=True)
+    (out_dir / "closeout-summary.md").unlink()
+    ver = verify_closeout_bundle(out_dir)
+    assert ver["ok"] is False
+    assert "closeout-summary.md" in ver["missing_files"]
+
+
+def test_verify_rejects_path_traversal_in_sha256sums(tmp_path: Path) -> None:
+    out_dir = tmp_path / "bundle"
+    out_dir.mkdir()
+    (out_dir / "closeout-report.json").write_text(
+        json.dumps({"schema_version": CLOSEOUT_SCHEMA_VERSION, "quality_passed": False}),
+        encoding="utf-8",
+    )
+    evil_hash = "0" * 64
+    (out_dir / "SHA256SUMS").write_text(f"{evil_hash}  ../outside.txt\n", encoding="utf-8")
+    ver = verify_closeout_bundle(out_dir)
+    assert ver["ok"] is False
+    assert any("unsafe path" in err for err in ver["errors"])
+
+
+def test_verify_rejects_malformed_report_json(tmp_path: Path) -> None:
+    out_dir = tmp_path / "bundle"
+    out_dir.mkdir()
+    bad_bytes = b"{not valid json"
+    digest = hashlib.sha256(bad_bytes).hexdigest()
+    (out_dir / "closeout-report.json").write_bytes(bad_bytes)
+    (out_dir / "SHA256SUMS").write_text(f"{digest}  closeout-report.json\n", encoding="utf-8")
+    ver = verify_closeout_bundle(out_dir)
+    assert ver["ok"] is False
+    assert any("malformed closeout-report.json" in err for err in ver["errors"])
+
+
+def test_verify_rejects_tampered_quality_passed_true(tmp_path: Path) -> None:
+    out_dir = tmp_path / "bundle"
+    out_dir.mkdir()
+    payload = json.dumps({"schema_version": CLOSEOUT_SCHEMA_VERSION, "quality_passed": True}).encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()
+    (out_dir / "closeout-report.json").write_bytes(payload)
+    (out_dir / "SHA256SUMS").write_text(f"{digest}  closeout-report.json\n", encoding="utf-8")
+    ver = verify_closeout_bundle(out_dir)
+    assert ver["ok"] is False
+    assert any("quality_passed" in err for err in ver["errors"])
+
+
+def test_verify_missing_sha256sums(tmp_path: Path) -> None:
+    out_dir = tmp_path / "empty_bundle"
+    out_dir.mkdir()
+    ver = verify_closeout_bundle(out_dir)
+    assert ver["ok"] is False
+    assert "missing SHA256SUMS" in ver["errors"]
+
+
+def test_strict_exit_code_incomplete_and_complete(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(5000, "r1", 20.0, 24.0))
+    out_inc = tmp_path / "inc"
+    rc_inc = main(
+        [
+            "build",
+            "--milestones", str(m1),
+            "--target-epoch-step", "18312",
+            "--out-dir", str(out_inc),
+            "--no-dashboard",
+            "--strict",
+        ]
+    )
+    assert rc_inc == 2
+
+    m2 = _write_json(tmp_path / "m2.json", _make_receipt(18312, "r2", 18.0, 21.0))
+    out_ok = tmp_path / "ok"
+    rc_ok = main(
+        [
+            "build",
+            "--milestones", str(m2),
+            "--target-epoch-step", "18312",
+            "--out-dir", str(out_ok),
+            "--no-dashboard",
+            "--strict",
+        ]
+    )
+    assert rc_ok == 0
+
+
+def test_no_dashboard_skips_html_and_verifies(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    out_dir = tmp_path / "no_dash"
+    res = build_closeout_bundle(milestone_paths=[str(m1)], out_dir=out_dir, no_dashboard=True)
+    assert res["dashboard_generated"] is False
+    assert not (out_dir / "dashboard.html").exists()
+    sums_text = (out_dir / "SHA256SUMS").read_text(encoding="utf-8")
+    assert "dashboard.html" not in sums_text
+    assert verify_closeout_bundle(out_dir)["ok"] is True
+
+
+def test_minimal_build_milestones_only(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    out_dir = tmp_path / "min"
+    build_closeout_bundle(milestone_paths=[str(m1)], out_dir=out_dir, no_dashboard=True)
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert report["checkpoint_summary"] is None
+    assert report["quota_summary"] is None
+    assert report["ablation_summary"] is None
+    assert report["epoch_progress_pct"] is None
+    assert report["epoch_completed"] is None
+    assert report["steps_remaining"] is None
+    assert report["ready_for_epoch_closeout"] is True
+    assert report["quality_passed"] is False
+
+
+def test_directory_autodiscovery_for_milestones(tmp_path: Path) -> None:
+    mdir = tmp_path / "milestones"
+    mdir.mkdir()
+    _write_json(mdir / "01_m.json", _make_receipt(1000, "r1", 22.0, 25.0))
+    _write_json(mdir / "02_m.json", _make_receipt(2000, "r2", 20.0, 23.0))
+    out_dir = tmp_path / "dir_bundle"
+    build_closeout_bundle(milestone_paths=[str(mdir)], out_dir=out_dir, no_dashboard=True)
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert report["milestones_summary"]["count"] == 2
+    assert report["current_step"] == 2000
+
+
+def test_checkpoint_inventory_report_json_input(tmp_path: Path) -> None:
+    inv = audit_checkpoint_inventory(_sample_ckpt_receipts())
+    inv_path = tmp_path / "inv_report.json"
+    _write_json(inv_path, inv)
+    out_dir = tmp_path / "ckpt_bundle"
+    build_closeout_bundle(
+        checkpoint_inventory_path=str(inv_path),
+        out_dir=out_dir,
+        no_dashboard=True,
+    )
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert report["checkpoint_summary"]["total_count"] == 2
+    assert report["current_step"] == 13356
+    assert "missing-milestones" in report["alerts"]
+    assert report["ready_for_epoch_closeout"] is False
+
+
+def test_checkpoint_directory_pt_scan(tmp_path: Path) -> None:
+    cdir = tmp_path / "ckpts"
+    cdir.mkdir()
+    (cdir / "step_00100.pt").write_bytes(b"dummy")
+    (cdir / "step_00500.pt").write_bytes(b"dummy")
+    out_dir = tmp_path / "pt_bundle"
+    build_closeout_bundle(checkpoint_inventory_path=str(cdir), out_dir=out_dir, no_dashboard=True)
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert report["checkpoint_summary"]["latest_complete_step"] == 500
+    assert report["current_step"] == 500
+
+
+def test_quota_summary_json_input(tmp_path: Path) -> None:
+    qsummary = _write_json(
+        tmp_path / "quota-summary.json",
+        {
+            "schema_version": "t4-quota-summary-v1",
+            "event_count": 3,
+            "counts": {"t4_granted": 2, "disconnected": 1},
+            "open_negative_observations": ["2026-12-20T00:00:00+00:00"],
+            "errors": [],
+            "valid": True,
+        },
+    )
+    out_dir = tmp_path / "q_bundle"
+    build_closeout_bundle(quota_ledger_path=str(qsummary), out_dir=out_dir, no_dashboard=True)
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert report["quota_summary"]["t4_grants"] == 2
+    assert report["quota_summary"]["open_negative_observations_count"] == 1
+    assert "quota-open-negative-observations:1" in report["alerts"]
+
+
+def test_sha256sums_format_is_sorted_and_excludes_self(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    out_dir = tmp_path / "sums"
+    build_closeout_bundle(milestone_paths=[str(m1)], out_dir=out_dir)
+    lines = (out_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    names: List[str] = []
+    for line in lines:
+        m = re.match(r"^([0-9a-f]{64})  (.+)$", line)
+        assert m is not None
+        names.append(m.group(2))
+    assert names == sorted(names)
+    assert "SHA256SUMS" not in names
+    assert "closeout-report.json" in names
+    assert "closeout-summary.md" in names
+    assert "dashboard.html" in names
+
+
+def test_verify_cli_json_output(tmp_path: Path, capsys: Any) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    out_dir = tmp_path / "cli_bundle"
+    assert main(["build", "--milestones", str(m1), "--out-dir", str(out_dir), "--no-dashboard", "--json"]) == 0
+    capsys.readouterr()
+    rc = main(["verify", "--bundle-dir", str(out_dir), "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert out["quality_passed"] is False
+
+def test_trajectory_alerts_included_in_closeout(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    m2 = _write_json(tmp_path / "m2.json", _make_receipt(2000, "r2", 25.0, 30.0))
+    out_dir = tmp_path / "traj_alert"
+    build_closeout_bundle(milestone_paths=[str(m1), str(m2)], out_dir=out_dir, no_dashboard=True)
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert any(a.startswith("trajectory:") for a in report["alerts"])
+    assert report["ready_for_epoch_closeout"] is False
+
+def test_source_pure_stdlib_and_no_private_identifiers() -> None:
+    src = Path("scripts/classical_eval/epoch_closeout.py").read_text(encoding="utf-8")
+    assert "file_digest" not in src
+    assert "itertools.pairwise" not in src
+    assert "torch" not in src.lower()
+    assert "/Users/" not in src
+    assert "@gmail.com" not in src
+
+def test_quality_passed_invariant_across_outputs(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(18312, "r1", 16.0, 19.0))
+    out_dir = tmp_path / "inv_qp"
+    res = build_closeout_bundle(milestone_paths=[str(m1)], target_epoch_step=18312, out_dir=out_dir)
+    assert res["quality_passed"] is False
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert report["quality_passed"] is False
+    md = (out_dir / "closeout-summary.md").read_text(encoding="utf-8")
+    assert "`quality_passed`: `false`" in md
+    html_text = (out_dir / "dashboard.html").read_text(encoding="utf-8")
+    assert "quality_passed: false" in html_text
