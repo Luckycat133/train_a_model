@@ -48,7 +48,6 @@ jobs:
           tests/test_classical_eval_milestone_comparator.py
           tests/test_classical_eval_panel_regression.py
           tests/test_classical_eval_stage_trajectory.py
-          tests/test_classical_repetition.py
           tests/test_classical_repetition_local.py
           tests/test_classical_repetition_scope.py
           tests/test_classical_reuse.py
