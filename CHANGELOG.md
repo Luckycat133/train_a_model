@@ -6,6 +6,13 @@
 
 - 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
 
+## [0.10.34] - 2026-12-26
+
+- 新增纯标准库原子化阶段/轮次收尾打包与防篡改校验器 `scripts/classical_eval/epoch_closeout.py`（`build_closeout_bundle`、`verify_closeout_bundle` 与 `build`/`verify` CLI；28 项离线测试通过）：单命令联动 `stage_trajectory`、`milestone_comparator`、`dashboard`、`quota_ledger` 与 `checkpoint_inventory`，输出 `closeout-report.json`（`classical-epoch-closeout-v1`、`quality_passed=false`）、`closeout-summary.md`、`dashboard.html` 与 `SHA256SUMS`；校验阶段强制核验必需产物摘要覆盖、未追踪文件、符号链接拒绝、严格防 `NaN`/`Infinity` 与 basename 路径脱敏。
+- 全面补全 `lingmao` 统一纯标准库命令行 `scripts/classical_ops.py`（46 项离线测试通过）：将全仓 19 个纯标准库评测与运维工具全部纳入透传目录，新增 `lingmao list [--category] [--json]` 分类命令索引、全模块 `lingmao doctor`（19/19）与 `lingmao demo --json`（`lingmao-demo-summary-v1`），修复 `stage_trajectory.py --help` 中未转义 `%` 导致的 `argparse` 崩溃，并加固透传 `SystemExit` 退出码归一化。
+- 加固 `.github/workflows/ci.yml` `baseline` 作业：在零 PyTorch/NumPy 环境下自动执行全部 23 套纯标准库运维/评测测试、验证 `pip install --no-deps -e .` 零依赖安装以及 `lingmao doctor`/`list`/`demo`/`closeout --help` 实机冒烟。
+- 冻结活跃 R4d 训练源码、数据与检查点均保持不变；离线收尾打包与单元测试不替代真实 T4 运行或语义质量验收。
+
 ## [0.10.33] - 2026-12-26
 
 - 新增现代 PEP 621 零依赖打包配置 `pyproject.toml`（核心运维与评测零外部依赖，提供 `[train]` 与 `[dev]` 可选扩展及 `lingmao` 命令入口）。

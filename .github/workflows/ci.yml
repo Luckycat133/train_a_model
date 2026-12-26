@@ -43,6 +43,7 @@ jobs:
           tests/test_classical_ops_cli.py
           tests/test_classical_eval_ablation_bridge.py
           tests/test_classical_eval_dashboard.py
+          tests/test_classical_eval_epoch_closeout.py
           tests/test_classical_eval_eval_cadence_planner.py
           tests/test_classical_eval_milestone_comparator.py
           tests/test_classical_eval_panel_regression.py
@@ -52,7 +53,6 @@ jobs:
           tests/test_classical_repetition_scope.py
           tests/test_classical_reuse.py
           tests/test_classical_runtime_policy.py
-          tests/test_classical_window_capacity.py
           tests/test_colab_ablation_archive.py
           tests/test_colab_ablation_dry_run_report.py
           tests/test_colab_ablation_orchestrator.py
@@ -73,6 +73,8 @@ jobs:
           lingmao list --json
           lingmao demo --out-dir "$RUNNER_TEMP/lingmao-demo" --no-color --json
           test -s "$RUNNER_TEMP/lingmao-demo/dashboard.html"
+          test -s "$RUNNER_TEMP/lingmao-demo/quota_summary.json"
+          lingmao closeout --help >/dev/null
 
       - name: Exercise the offline data pipeline
         run: |

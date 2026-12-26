@@ -80,4 +80,8 @@ python -B -m scripts.classical_eval.panels "$ARCHIVE"/shared-*-samples-*.json \
 ## 零外部依赖交互式 HTML5 看板与统一 CLI（`dashboard.py` & `scripts/classical_ops.py`）
 
 - [dashboard.py](dashboard.py)（`classical-dashboard-v1`）：纯标准库将 `milestone_comparator` 报告及可选配额汇总/消融摘要渲染为单个零 CDN、零外链的 HTML5 页面，内置深浅双色 `color-scheme`、纯 SVG 双域 PPL 折线图（含防重叠刻度与父基线参考徽章）、轻量级悬浮提示、无障碍响应式表格与严格 HTML 转义（恒保 `quality_passed=false`）。
-- [../classical_ops.py](../classical_ops.py)（`lingmao` CLI）：通过 `pyproject.toml` 注册为 `lingmao`，提供 `doctor`、`demo`（~4 ms 跑通 5 阶段合成演练并生成 `dashboard.html`）以及全部核心纯标准库子命令透传。
+- [../classical_ops.py](../classical_ops.py)（`lingmao` CLI）：通过 `pyproject.toml` 注册为 `lingmao`，提供 `doctor`、`list`、`demo`（~4 ms 跑通 5 阶段合成演练并生成 `dashboard.html`）以及全部 19 个纯标准库子命令透传。
+
+## 原子化阶段/轮次收尾打包与防篡改校验器（`epoch_closeout.py`）
+
+- [epoch_closeout.py](epoch_closeout.py)（`classical-epoch-closeout-v1` / `classical-epoch-closeout-verify-v1`，亦可通过 `lingmao closeout` 调用）：单命令串联 `stage_trajectory`、`milestone_comparator`、`dashboard`、`quota_ledger` 与 `checkpoint_inventory`，在目标目录原子落盘 `closeout-report.json`（含 epoch 进度与剩步计算、basename 路径脱敏、恒保 `quality_passed=false`）、`closeout-summary.md`、`dashboard.html` 及 `SHA256SUMS`；`verify` 子命令核验必需产物摘要、阻断路径穿越/符号链接/未追踪文件及 `NaN`/`Infinity` 注入。

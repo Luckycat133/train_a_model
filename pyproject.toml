@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lingmao-moyun"
-version = "0.10.33"
+version = "0.10.34"
 description = "Classical Chinese 126M LLM pretraining & zero-dependency reproducible ops/eval toolkit"
 readme = "README.md"
 license = {text = "Apache-2.0"}

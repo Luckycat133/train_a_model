@@ -2,6 +2,10 @@
 
 ## 当前维护入口 — 2026-12-13
 
+### 0.10.34 阶段收尾原子打包、全量 `lingmao` CLI 目录与零依赖 CI 基线加固
+
+新增纯标准库[阶段/轮次原子收尾打包与防篡改校验器](scripts/classical_eval/epoch_closeout.py)（输出 `classical-epoch-closeout-v1`、`closeout-summary.md`、`dashboard.html` 与 `SHA256SUMS`，强制拒绝对外路径泄漏、未追踪文件、符号链接与 `NaN`/`Infinity`，[离线回归](tests/test_classical_eval_epoch_closeout.py) 28 项通过）；将全仓 19 个纯标准库运维/评测工具全部接入统一 `lingmao` CLI 并新增 `lingmao list` 与 `lingmao demo --json`（[离线回归](tests/test_classical_ops_cli.py) 46 项通过），修复 `stage_trajectory.py --help` 未转义 `%` 缺陷，并在 `.github/workflows/ci.yml` `baseline` 作业接入全部 23 套纯标准库测试与零依赖安装实机冒烟。冻结训练源/数据/检查点保持不变；离线测试与打包不替代真实 T4 运行或质量验收。
+
 ### 0.10.33 统一 `lingmao` CLI、零依赖交互看板与演示资产
 
 新增 PEP 621 零依赖打包 [pyproject.toml](pyproject.toml)、统一命令行 [scripts/classical_ops.py](scripts/classical_ops.py)（`lingmao doctor`、`lingmao demo` ~4 ms 5 阶段演练与子命令透传，[离线回归](tests/test_classical_ops_cli.py) 19 项通过）、零外部 CDN 交互式 HTML5 看板 [scripts/classical_eval/dashboard.py](scripts/classical_eval/dashboard.py)（[离线回归](tests/test_classical_eval_dashboard.py) 20 项通过）以及 1080p 演示视频/动图与中英文首页重构。冻结训练源/数据/检查点保持不变；离线测试与演练不替代真实 T4 运行或质量验收。
