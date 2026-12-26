@@ -259,3 +259,39 @@ def test_pure_stdlib_and_py39_compatibility() -> None:
                 assert all(a.name != "pairwise" for a in node.names)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "zip":
             assert not any(kw.arg == "strict" for kw in node.keywords)
+
+
+def test_merged_rep8_spans_preserve_rep8_classification() -> None:
+    text = "天地玄黃宇宙洪荒日月盈昃天地玄黃宇宙洪荒日月盈昃"
+    report = si.inspect_payload({"stats": {"rows": [{"prompt": "p", "continuation": text}]}}, "rep8.json")
+    row = report["rows"][0]
+    assert row["rep8"] > 0.0
+    html_out = si.render_inspect_html(report)
+    assert '<mark class="rep8">' in html_out
+    ansi_out = si.render_inspect_terminal(report, use_color=True)
+    assert "\x1b[41;97m" in ansi_out
+
+
+def test_empty_sample_list_and_bool_int_guards() -> None:
+    empty_report = si.inspect_payload({"updates": True, "stats": {"rows": []}}, "empty.json")
+    assert empty_report["updates"] is None
+    assert empty_report["summary"]["sample_count"] == 0
+    assert empty_report["quality_passed"] is False
+
+    bool_row_report = si.inspect_payload(
+        {"updates": False, "stats": {"rows": [{"prompt": "p", "continuation": "道可道", "generated_tokens": True}]}},
+        "bools.json",
+    )
+    assert bool_row_report["updates"] is None
+    assert bool_row_report["rows"][0]["char_count"] == 3
+
+
+def test_compare_duplicate_prompts_fifo_alignment() -> None:
+    base = {"stats": {"rows": [{"prompt": "同題", "continuation": "甲乙丙丁甲乙丙丁"}, {"prompt": "同題", "continuation": "子丑寅卯辰巳午未"}]}}
+    treat = {"stats": {"rows": [{"prompt": "同題", "continuation": "一二三四五六七八"}, {"prompt": "同題", "continuation": "天地玄黃宇宙洪荒"}]}}
+    cmp_rep = si.compare_payloads(base, "base.json", treat, "treat.json")
+    assert cmp_rep["summary"]["pair_count"] == 2
+    assert cmp_rep["summary"]["matched_count"] == 2
+    assert cmp_rep["warnings"] == []
+    assert cmp_rep["pairs"][0]["baseline"]["continuation"] == "甲乙丙丁甲乙丙丁"
+    assert cmp_rep["pairs"][0]["treatment"]["continuation"] == "一二三四五六七八"

@@ -6,6 +6,12 @@
 
 - 对齐开发 Skill 与路线图的当前维护入口，保留 2026-11-15 历史矩阵并明确其已被后续 CPU 工程证据部分替代，避免重复实现已存在的 Tokenizer、MLA 与 SFT 路径。
 
+## [0.10.35] - 2026-12-26
+
+- 新增纯标准库古文样本质量与复读高亮检视器 `scripts/classical_eval/sample_inspector.py`（`lingmao samples`，`inspect` / `compare` 子命令；25 项离线测试通过）：兼容 Stage R5 `stats.rows` 与历史 `samples`/`items` 格式，精确计算 `rep4`/`rep8`、`distinct_2`/`distinct_4`、汉字占比、短收束与合并重复区间，支持终端 ANSI/无色高亮与零 CDN 深浅双色 HTML5 单页/双臂并排对照报告（严格防 XSS、basename 隐私脱敏、拒绝符号链接与 `NaN`/`Infinity`、恒保 `quality_passed=false`）。
+- 彻底补齐全部 28 套纯标准库评测/运维测试的 Python 3.9 兼容性（替换 `protocol.py` 中 Python 3.11 专用 `hashlib.file_digest` 及 `test_classical_reuse.py`/`test_classical_eval_concordance.py` 中 3.10+ 语法），并在 `.github/workflows/ci.yml` 新增独立 `stdlib-py39` 作业永久守卫 Python 3.9+ 零依赖安装、28 套纯标准库测试与全量 `lingmao` CLI（20/20 工具）冒烟。
+- 冻结活跃 R4d 训练源码、数据与检查点均保持不变；离线样本检视与单元测试不替代真实 T4 运行或人工文学质量验收。
+
 ## [0.10.34] - 2026-12-26
 
 - 新增纯标准库原子化阶段/轮次收尾打包与防篡改校验器 `scripts/classical_eval/epoch_closeout.py`（`build_closeout_bundle`、`verify_closeout_bundle` 与 `build`/`verify` CLI；28 项离线测试通过）：单命令联动 `stage_trajectory`、`milestone_comparator`、`dashboard`、`quota_ledger` 与 `checkpoint_inventory`，输出 `closeout-report.json`（`classical-epoch-closeout-v1`、`quality_passed=false`）、`closeout-summary.md`、`dashboard.html` 与 `SHA256SUMS`；校验阶段强制核验必需产物摘要覆盖、未追踪文件、符号链接拒绝、严格防 `NaN`/`Infinity` 与 basename 路径脱敏。

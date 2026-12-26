@@ -339,7 +339,7 @@ def _render_terminal_spans(text: str, spans4: List[List[int]], spans8: List[List
     if not merged:
         return text
 
-    spans8_set = {(s, e) for s, e in spans8}
+    spans8_merged = _merge_spans(spans8)
     parts: List[str] = []
     cursor = 0
     for start, end in merged:
@@ -347,7 +347,7 @@ def _render_terminal_spans(text: str, spans4: List[List[int]], spans8: List[List
             parts.append(text[cursor:start])
         seg = text[start:end]
         if use_color:
-            is_rep8 = any(s <= start and end <= e for s, e in spans8_set)
+            is_rep8 = any(max(start, s) < min(end, e) for s, e in spans8_merged)
             code = "\x1b[41;97m" if is_rep8 else "\x1b[43;30m"
             parts.append(f"{code}{seg}\x1b[0m")
         else:
@@ -430,14 +430,14 @@ def _render_html_spans(text: str, spans4: List[List[int]], spans8: List[List[int
     if not merged:
         return html.escape(text)
 
-    spans8_set = {(s, e) for s, e in spans8}
+    spans8_merged = _merge_spans(spans8)
     chunks: List[str] = []
     cursor = 0
     for start, end in merged:
         if start > cursor:
             chunks.append(html.escape(text[cursor:start]))
         seg = html.escape(text[start:end])
-        is_rep8 = any(s <= start and end <= e for s, e in spans8_set)
+        is_rep8 = any(max(start, s) < min(end, e) for s, e in spans8_merged)
         cls = "rep8" if is_rep8 else "rep4"
         chunks.append(f'<mark class="{cls}">{seg}</mark>')
         cursor = end

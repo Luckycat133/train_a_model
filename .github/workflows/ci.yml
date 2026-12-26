@@ -47,6 +47,7 @@ jobs:
           tests/test_classical_eval_eval_cadence_planner.py
           tests/test_classical_eval_milestone_comparator.py
           tests/test_classical_eval_panel_regression.py
+          tests/test_classical_eval_sample_inspector.py
           tests/test_classical_eval_stage_trajectory.py
           tests/test_classical_repetition_local.py
           tests/test_classical_repetition_scope.py
@@ -74,6 +75,7 @@ jobs:
           test -s "$RUNNER_TEMP/lingmao-demo/dashboard.html"
           test -s "$RUNNER_TEMP/lingmao-demo/quota_summary.json"
           lingmao closeout --help >/dev/null
+          lingmao samples --help >/dev/null
 
       - name: Exercise the offline data pipeline
         run: |
@@ -117,7 +119,7 @@ jobs:
         run: python -m pip install 'pytest>=8.0,<9'
       - name: Compile pure-stdlib modules
         run: python -m compileall -q src scripts/classical_eval scripts/colab_r4 experiments/classical_mlx
-      - name: Run all 27 pure-stdlib test suites
+      - name: Run all 28 pure-stdlib test suites
         run: >-
           python -m pytest -q
           tests/test_classical_eval_panels.py
@@ -131,6 +133,7 @@ jobs:
           tests/test_classical_eval_eval_cadence_planner.py
           tests/test_classical_eval_milestone_comparator.py
           tests/test_classical_eval_panel_regression.py
+          tests/test_classical_eval_sample_inspector.py
           tests/test_classical_eval_stage_trajectory.py
           tests/test_classical_repetition_local.py
           tests/test_classical_repetition_scope.py
@@ -156,6 +159,8 @@ jobs:
           lingmao demo --out-dir "$RUNNER_TEMP/lingmao-demo" --no-color --json
           test -s "$RUNNER_TEMP/lingmao-demo/dashboard.html"
           test -s "$RUNNER_TEMP/lingmao-demo/quota_summary.json"
+          lingmao closeout --help >/dev/null
+          lingmao samples --help >/dev/null
 
   tokenizer-id:
     name: Tokenizer ID and dataset contracts
