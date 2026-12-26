@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 import json
 import sys
@@ -5,6 +6,9 @@ from types import ModuleType
 from unittest.mock import MagicMock
 
 import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("uvicorn")
 
 
 def _load_server_module(monkeypatch, tmp_path, *, tokenizer_exists=True, model_exists=True):
@@ -78,8 +82,7 @@ def test_iter_sse_events_frames_and_error_handling():
     assert "secret" not in payload["error"].lower()
 
 
-@pytest.mark.anyio
-async def test_generate_and_stream_endpoints_direct_async(monkeypatch):
+def test_generate_and_stream_endpoints_direct_async(monkeypatch):
     import api.server as server
 
     fake_tok = MagicMock()
@@ -92,23 +95,25 @@ async def test_generate_and_stream_endpoints_direct_async(monkeypatch):
     monkeypatch.setattr(server, "generate_text", lambda *a, **kw: "hello world")
     monkeypatch.setattr(server, "generate_stream", lambda *a, **kw: iter(["tok1", "tok2"]))
 
-    req = server.GenerateRequest(prompt="hi")
-    resp = await server.generate(req)
-    assert resp.text == "hello world"
+    async def _exercise():
+        req = server.GenerateRequest(prompt="hi")
+        resp = await server.generate(req)
+        assert resp.text == "hello world"
 
-    stream_resp = await server.generate_stream_endpoint(req)
-    chunks = []
-    async for chunk in stream_resp.body_iterator:
-        chunks.append(chunk)
-    joined = "".join(chunks)
+        stream_resp = await server.generate_stream_endpoint(req)
+        chunks = []
+        async for chunk in stream_resp.body_iterator:
+            chunks.append(chunk)
+        return "".join(chunks)
+
+    joined = asyncio.run(_exercise())
     assert '"prompt": "hi"' in joined
     assert '"text": "tok1"' in joined
     assert '"text": "tok2"' in joined
     assert joined.count('"done": true') == 1
 
 
-@pytest.mark.anyio
-async def test_startup_path_resolution_and_port_validation(monkeypatch, tmp_path):
+def test_startup_path_resolution_and_port_validation(monkeypatch, tmp_path):
     mod, fake_gen = _load_server_module(monkeypatch, tmp_path)
     custom_tok = tmp_path / "custom_tok.json"
     custom_tok.write_text("{}", encoding="utf-8")
@@ -118,10 +123,11 @@ async def test_startup_path_resolution_and_port_validation(monkeypatch, tmp_path
     monkeypatch.setenv("TOKENIZER_PATH", str(custom_tok))
     monkeypatch.setenv("MODEL_PATH", str(custom_model))
 
-    await mod.startup_event()
+    asyncio.run(mod.startup_event())
     fake_gen.load_tokenizer.assert_called_with(str(custom_tok))
     fake_gen.load_model.assert_called_with(str(custom_model), device="cpu")
 
-    monkeypatch.setenv("PORT", "not-a-port")
-    with pytest.raises(ValueError):
-        int(mod.os.getenv("PORT", 8000))
+    assert mod._parse_port("8080") == 8080
+    for invalid_port in ("not-a-port", "0", "70000"):
+        with pytest.raises(ValueError):
+            mod._parse_port(invalid_port)
