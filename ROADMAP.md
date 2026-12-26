@@ -2,6 +2,10 @@
 
 ## 当前维护入口 — 2026-12-13
 
+### 0.10.35 古文复读高亮检视器与全量 Python 3.9 CI 门禁
+
+新增纯标准库[古文样本质量与复读高亮检视器](scripts/classical_eval/sample_inspector.py)（`lingmao samples`，支持单份检视与双臂并排零 CDN HTML5 对照、4-gram/8-gram 重复区间高亮与 `distinct_2`/`distinct_4` 多样性指标，恒保 `quality_passed=false`，[离线回归](tests/test_classical_eval_sample_inspector.py) 25 项通过）；彻底补齐全部 28 套纯标准库测试的 Python 3.9 兼容并在 `.github/workflows/ci.yml` 新增独立 `stdlib-py39` 作业永久验证 20/20 `lingmao` 工具与零依赖安装。冻结训练源/数据/检查点保持不变；离线检视与单元测试不替代真实 T4 运行或人工文学质量验收。
+
 ### 0.10.34 阶段收尾原子打包、全量 `lingmao` CLI 目录与零依赖 CI 基线加固
 
 新增纯标准库[阶段/轮次原子收尾打包与防篡改校验器](scripts/classical_eval/epoch_closeout.py)（输出 `classical-epoch-closeout-v1`、`closeout-summary.md`、`dashboard.html` 与 `SHA256SUMS`，强制拒绝对外路径泄漏、未追踪文件、符号链接与 `NaN`/`Infinity`，[离线回归](tests/test_classical_eval_epoch_closeout.py) 28 项通过）；将全仓 19 个纯标准库运维/评测工具全部接入统一 `lingmao` CLI 并新增 `lingmao list` 与 `lingmao demo --json`（[离线回归](tests/test_classical_ops_cli.py) 46 项通过），修复 `stage_trajectory.py --help` 未转义 `%` 缺陷，并在 `.github/workflows/ci.yml` `baseline` 作业接入全部 23 套纯标准库测试与零依赖安装实机冒烟。冻结训练源/数据/检查点保持不变；离线测试与打包不替代真实 T4 运行或质量验收。

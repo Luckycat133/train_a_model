@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lingmao-moyun"
-version = "0.10.34"
-description = "Classical Chinese LLM training and evaluation repository (train_a_model)"
+version = "0.10.35"
+description = "Classical Chinese 126M LLM pretraining & zero-dependency reproducible ops/eval toolkit"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []

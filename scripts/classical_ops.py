@@ -23,13 +23,14 @@ if str(_REPO_ROOT) not in sys.path:
 from scripts.classical_eval import milestone_comparator, stage_trajectory  # noqa: E402
 from scripts.colab_r4 import checkpoint_inventory, quota_ledger  # noqa: E402
 
-CLI_VERSION = "0.10.34"
+CLI_VERSION = "0.10.35"
 
 PASSTHROUGH_TARGETS: Dict[str, str] = {
     "trajectory": "scripts.classical_eval.stage_trajectory:main",
     "compare": "scripts.classical_eval.milestone_comparator:main",
     "dashboard": "scripts.classical_eval.dashboard:main",
     "closeout": "scripts.classical_eval.epoch_closeout:main",
+    "samples": "scripts.classical_eval.sample_inspector:main",
     "cadence": "scripts.classical_eval.eval_cadence_planner:main",
     "panels": "scripts.classical_eval.panels:main",
     "panel-regression": "scripts.classical_eval.panel_regression:main",
@@ -55,6 +56,7 @@ COMMAND_CATALOG: Dict[str, Tuple[str, str]] = {
     "compare": ("eval", "Compare milestone receipts against parent baselines."),
     "dashboard": ("eval", "Generate interactive HTML evaluation dashboard."),
     "closeout": ("eval", "Build and verify atomic stage/epoch closeout bundles."),
+    "samples": ("eval", "Inspect and compare Classical Chinese sample quality and repetition."),
     "cadence": ("eval", "Plan evaluation cadence across training steps."),
     "panels": ("eval", "Inspect classical evaluation panels."),
     "panel-regression": ("eval", "Check panel regression gates."),

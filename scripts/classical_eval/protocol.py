@@ -36,8 +36,14 @@ NAME = re.compile("[a-zA-Z0-9_-]{1,96}")
 
 
 def digest(path):
+    h = hashlib.sha256()
     with Path(path).open("rb") as src:
-        return hashlib.file_digest(src, "sha256").hexdigest()
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def write_once(path, data):

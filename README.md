@@ -2,10 +2,10 @@
 
 [简体中文](./README.md) | [English](./README_en.md)
 
-[![Version](https://img.shields.io/badge/version-0.10.34-10b981.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.10.35-10b981.svg)](./CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-38bdf8.svg)](./pyproject.toml)
 [![Ops%2FEval%20Deps](https://img.shields.io/badge/ops%20%26%20eval%20deps-0%20external%20(pure%20stdlib)-f59e0b.svg)](./pyproject.toml)
-[![Offline%20Tests](https://img.shields.io/badge/offline%20tests-490%2B%20passing-10b981.svg)](./tests/)
+[![Offline%20Tests](https://img.shields.io/badge/offline%20tests-620%2B%20passing-10b981.svg)](./tests/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-64748b.svg)](./LICENSE)
 
 **面向古文 126M 从零预训练（From-Scratch Pretraining）的开源实验平台，以及零外部依赖、毫秒级响应的可复现训练运维、双域评测与交互可视化工具套件。**
@@ -45,8 +45,9 @@ lingmao demo --out-dir ./demo_out
 | --- | --- | --- |
 | `lingmao doctor` | 极速环境自检与纯标准库工具盘点 | `scripts/classical_ops.py` |
 | `lingmao demo` | 合成 5 阶段端到端演练 + 生成 `dashboard.html` | `scripts/classical_ops.py` |
-| `lingmao list` | 按分类列出全部 22 个内置及纯标准库子命令与就绪状态 | `scripts/classical_ops.py` |
+| `lingmao list` | 按分类列出全部 23 个内置及纯标准库子命令与就绪状态 | `scripts/classical_ops.py` |
 | `lingmao closeout` | 阶段/轮次原子收尾打包与 `SHA256SUMS` 防篡改校验 | `scripts/classical_eval/epoch_closeout.py` |
+| `lingmao samples` | 古文续写样本复读高亮检视与双臂并排零 CDN HTML 对照 | `scripts/classical_eval/sample_inspector.py` |
 | `lingmao trajectory` | 跨里程碑双域 PPL 与面板回归轨迹分析 | `scripts/classical_eval/stage_trajectory.py` |
 | `lingmao compare` | 跨阶段里程碑与父基线对照（含跨 cuDNN 溯源保护） | `scripts/classical_eval/milestone_comparator.py` |
 | `lingmao dashboard` | 生成零 CDN 交互式 SVG 双域折线图与无障碍数据表 | `scripts/classical_eval/dashboard.py` |
@@ -84,6 +85,10 @@ pip install -e ".[train]"
 数据下载器支持按分类和页数获取 Wiki 内容，按朝代和首数选择诗词。例如 `WikiDownloader(language="zh").download_by_category("唐朝", max_pages=5)` 或 `PoetryDownloader().download_song(max_poems=10)`。诗词上限为 `None` 时读取选定朝代的全部文件，为 `0` 时写入空结果并跳过抓取。
 
 `scripts/train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
+
+## 0.10.35 古文复读高亮检视器与全量 Python 3.9 CI 门禁（2026-12-26）
+
+新增纯标准库[古文样本质量与复读高亮检视器](scripts/classical_eval/sample_inspector.py)（`lingmao samples`，支持 `inspect`/`compare` 双模式、4-gram/8-gram 重复片段终端与零 CDN HTML5 高亮、`distinct_2`/`distinct_4` 与汉字占比统计、严格防 XSS 与 basename 隐私脱敏，恒保 `quality_passed=false`；[离线回归](tests/test_classical_eval_sample_inspector.py) 25 项通过）；同时修复 [protocol.py](scripts/classical_eval/protocol.py) 及历史测试中最后 3 处 Python 3.10+/3.11+ 兼容缺口，在 [.github/workflows/ci.yml](.github/workflows/ci.yml) 新增独立 `stdlib-py39` 作业永久验证全部 28 套纯标准库测试与 20/20 `lingmao` 工具在 Python 3.9+ 零依赖通过。冻结训练源、数据与检查点未动；离线检视与单元测试不替代真实 T4 运行或人工文学质量验收。
 
 ## 0.10.34 阶段收尾原子打包、全量 `lingmao` CLI 目录与零依赖 CI 基线加固（2026-12-26）
 
