@@ -545,13 +545,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-old-ppl-rel-pct",
         type=float,
         default=DEFAULT_MAX_OLD_PPL_REL_PCT,
-        help=f"Max allowed relative % increase for old PPL (default: {DEFAULT_MAX_OLD_PPL_REL_PCT}).",
+        help=f"Max allowed relative %% increase for old PPL (default: {DEFAULT_MAX_OLD_PPL_REL_PCT}).",
     )
     parser.add_argument(
         "--max-new-ppl-rel-pct",
         type=float,
         default=DEFAULT_MAX_NEW_PPL_REL_PCT,
-        help=f"Max allowed relative % increase for new PPL (default: {DEFAULT_MAX_NEW_PPL_REL_PCT}).",
+        help=f"Max allowed relative %% increase for new PPL (default: {DEFAULT_MAX_NEW_PPL_REL_PCT}).",
     )
     parser.add_argument(
         "--max-rep4-abs-increase",
