@@ -32,7 +32,17 @@ from typing import Any, Dict, Iterable, List, Set
 
 from datasketch import MinHash, MinHashLSH
 from opencc import OpenCC
-import xxhash
+try:
+    import xxhash as _xxhash  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    _xxhash = None
+
+
+def _xxh32_intdigest(data: bytes) -> int:
+    if _xxhash is not None:
+        return int(_xxhash.xxh32_intdigest(data))
+    digest = hashlib.blake2b(data, digest_size=4).digest()
+    return int.from_bytes(digest, "little") & 0xFFFFFFFF
 from functools import lru_cache
 import tempfile
 
@@ -104,7 +114,7 @@ def _gram_n(text: str) -> int:
 
 
 def _minhash(shingles, seed):
-    m = MinHash(num_perm=NUM_PERM, seed=seed, hashfunc=xxhash.xxh32_intdigest)
+    m = MinHash(num_perm=NUM_PERM, seed=seed, hashfunc=_xxh32_intdigest)
     batch=[]
     for sh in sorted(shingles):
         batch.append(sh.encode('utf-8'))

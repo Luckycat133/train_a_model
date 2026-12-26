@@ -5,6 +5,8 @@ import importlib.util
 from pathlib import Path
 import random
 import re
+import sys
+import types
 
 import numpy as np
 import pytest
@@ -118,7 +120,27 @@ def store(tmp_path):
     return value, fake
 
 
-def test_default_network_chunk_is_64mib_but_hash_reads_stay_small(tmp_path):
+def test_default_network_chunk_is_64mib_but_hash_reads_stay_small(tmp_path, monkeypatch):
+    class _FakeMediaFileUpload:
+        def __init__(self, filename, mimetype=None, chunksize=0, resumable=False):
+            self._filename = filename
+            self._mimetype = mimetype
+            self._chunksize = chunksize
+            self._resumable = resumable
+        def chunksize(self):
+            return self._chunksize
+        def resumable(self):
+            return self._resumable
+        def has_stream(self):
+            return False
+
+    fake_http = types.ModuleType('googleapiclient.http')
+    fake_http.MediaFileUpload = _FakeMediaFileUpload
+    fake_pkg = types.ModuleType('googleapiclient')
+    fake_pkg.http = fake_http
+    monkeypatch.setitem(sys.modules, 'googleapiclient', fake_pkg)
+    monkeypatch.setitem(sys.modules, 'googleapiclient.http', fake_http)
+
     publisher = DriveCheckpointStore(FakeDrive(), 'folder', 'run', tmp_path / 'journal')
     path = tmp_path / 'small.bin'; path.write_bytes(b'network chunk configuration')
     media = publisher._media(path)
@@ -128,7 +150,27 @@ def test_default_network_chunk_is_64mib_but_hash_reads_stay_small(tmp_path):
 
 
 @pytest.mark.parametrize('chunk_bytes', [256 * 1024, 1024 * 1024, 8 * 1024 * 1024, 64 * 1024 * 1024])
-def test_network_chunk_size_can_be_explicitly_selected(tmp_path, chunk_bytes):
+def test_network_chunk_size_can_be_explicitly_selected(tmp_path, chunk_bytes, monkeypatch):
+    class _FakeMediaFileUpload:
+        def __init__(self, filename, mimetype=None, chunksize=0, resumable=False):
+            self._filename = filename
+            self._mimetype = mimetype
+            self._chunksize = chunksize
+            self._resumable = resumable
+        def chunksize(self):
+            return self._chunksize
+        def resumable(self):
+            return self._resumable
+        def has_stream(self):
+            return False
+
+    fake_http = types.ModuleType('googleapiclient.http')
+    fake_http.MediaFileUpload = _FakeMediaFileUpload
+    fake_pkg = types.ModuleType('googleapiclient')
+    fake_pkg.http = fake_http
+    monkeypatch.setitem(sys.modules, 'googleapiclient', fake_pkg)
+    monkeypatch.setitem(sys.modules, 'googleapiclient.http', fake_http)
+
     publisher = DriveCheckpointStore(FakeDrive(), 'folder', 'run', tmp_path / 'journal', chunk_bytes=chunk_bytes)
     path = tmp_path / 'small.bin'; path.write_bytes(b'chunk configuration')
     assert publisher._media(path).chunksize() == chunk_bytes
@@ -153,7 +195,12 @@ def test_download_uses_configured_network_chunks_and_preserves_integrity(tmp_pat
     def downloader(output, request, *, chunksize):
         observed.append(chunksize)
         return fake.downloader(output, request)
-    monkeypatch.setattr('googleapiclient.http.MediaIoBaseDownload', downloader)
+    fake_http = types.ModuleType('googleapiclient.http')
+    fake_http.MediaIoBaseDownload = downloader
+    fake_pkg = types.ModuleType('googleapiclient')
+    fake_pkg.http = fake_http
+    monkeypatch.setitem(sys.modules, 'googleapiclient', fake_pkg)
+    monkeypatch.setitem(sys.modules, 'googleapiclient.http', fake_http)
     destination = tmp_path / 'restored.pt'
     publisher.download(receipt, destination)
     assert observed == [32 * 1024 * 1024] and destination.read_bytes() == path.read_bytes()
