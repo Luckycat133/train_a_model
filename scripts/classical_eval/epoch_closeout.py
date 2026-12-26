@@ -1,0 +1,857 @@
+"""Pure-stdlib atomic stage / epoch closeout bundler and verifier.
+
+Reuses existing pure-stdlib modules (`stage_trajectory`, `milestone_comparator`,
+`dashboard`, `quota_ledger`, and `checkpoint_inventory`) to produce deterministic,
+tamper-evident closeout bundles (`closeout-report.json`, `closeout-summary.md`,
+optional `dashboard.html`, and `SHA256SUMS`) and verify them.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts.classical_eval.dashboard import (  # noqa: E402
+    DashboardError,
+    build_dashboard_model,
+    render_dashboard_html,
+    write_dashboard,
+)
+from scripts.classical_eval.milestone_comparator import (  # noqa: E402
+    MilestoneComparatorError,
+    compare_milestones,
+    load_receipt_file,
+)
+from scripts.classical_eval.stage_trajectory import (  # noqa: E402
+    StageTrajectoryError,
+    compare_stage_trajectory,
+    normalize_milestone,
+)
+from scripts.colab_r4.checkpoint_inventory import (  # noqa: E402
+    INVENTORY_REPORT_FORMAT,
+    CheckpointInventoryError,
+    audit_checkpoint_inventory,
+    verify_inventory_report,
+)
+from scripts.colab_r4.quota_ledger import (  # noqa: E402
+    SUMMARY_SCHEMA_VERSION as QUOTA_SUMMARY_SCHEMA_VERSION,
+    load_ledger,
+    summarize_ledger,
+)
+
+CLOSEOUT_SCHEMA_VERSION = "classical-epoch-closeout-v1"
+VERIFY_SCHEMA_VERSION = "classical-epoch-closeout-verify-v1"
+_SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
+_CHUNK_SIZE = 65536
+
+
+class EpochCloseoutError(ValueError):
+    """Raised on invalid inputs, bundle errors, or I/O failures."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = message
+        super().__init__(f"{code}: {message}")
+
+
+def _is_strict_int(value: Any) -> bool:
+    return type(value) is int
+
+
+def _strict_int(value: Any, default: int = 0) -> int:
+    if type(value) is int:
+        return value
+    return default
+
+
+def _reject_non_finite(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+
+def _loads_strict_json(raw: str) -> Any:
+    return json.loads(raw, parse_constant=_reject_non_finite)
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(_CHUNK_SIZE)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+        dir=str(target_path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                written += fh.write(view[written:])
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(target_path))
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _load_json_object(path: Path, label: str) -> Dict[str, Any]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = _loads_strict_json(raw)
+    except Exception as exc:
+        raise EpochCloseoutError("invalid-json", f"failed to read {label} from {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise EpochCloseoutError("invalid-json", f"{label} at {path} must be a JSON object")
+    return data
+
+
+def _discover_milestone_paths(entries: Sequence[str]) -> List[Path]:
+    paths: List[Path] = []
+    for raw_entry in entries:
+        p = Path(raw_entry)
+        if p.is_symlink():
+            raise EpochCloseoutError("unsafe-symlink", f"symlink milestone path rejected: {p}")
+        if not p.exists():
+            raise EpochCloseoutError("missing-input", f"milestone path does not exist: {p}")
+        if p.is_dir():
+            found = sorted(
+                child
+                for child in p.iterdir()
+                if not child.is_symlink() and child.is_file() and child.suffix == ".json"
+            )
+            paths.extend(found)
+        elif p.is_file():
+            paths.append(p)
+        else:
+            raise EpochCloseoutError("invalid-input", f"unsupported milestone path: {p}")
+    return paths
+
+
+def _compute_epoch_metrics(
+    current_step: Optional[int],
+    target_epoch_step: Optional[int],
+) -> Tuple[Optional[float], Optional[bool], Optional[int]]:
+    if target_epoch_step is None:
+        return None, None, None
+    if target_epoch_step <= 0:
+        raise EpochCloseoutError("invalid-target", "target_epoch_step must be a positive integer")
+    effective_step = current_step if current_step is not None else 0
+    raw_pct = (effective_step / float(target_epoch_step)) * 100.0
+    clamped_pct = round(max(0.0, min(100.0, raw_pct)), 2)
+    completed = effective_step >= target_epoch_step
+    remaining = max(0, target_epoch_step - effective_step)
+    return clamped_pct, completed, remaining
+
+
+def _load_quota_summary(quota_path: Path, alerts: List[str]) -> Dict[str, Any]:
+    if not quota_path.exists():
+        raise EpochCloseoutError("missing-input", f"quota ledger does not exist: {quota_path}")
+    if quota_path.suffix == ".jsonl":
+        loaded = load_ledger(quota_path, require_device_evidence=True)
+        summary = summarize_ledger(loaded["records"], require_device_evidence=True)
+        all_errors = list(loaded.get("errors", [])) + list(summary.get("errors", []))
+        counts = dict(summary.get("counts", {}))
+        open_neg = list(summary.get("open_negative_observations", []))
+        if all_errors:
+            alerts.append(f"quota-audit-errors:{len(all_errors)}")
+        if open_neg:
+            alerts.append(f"quota-open-negative-observations:{len(open_neg)}")
+        return {
+            "schema_version": summary.get("schema_version", QUOTA_SUMMARY_SCHEMA_VERSION),
+            "source": quota_path.name,
+            "valid": len(all_errors) == 0,
+            "event_count": _strict_int(summary.get("event_count"), len(loaded.get("records", []))),
+            "counts": counts,
+            "t4_grants": _strict_int(counts.get("t4_granted"), 0),
+            "t4_observed": _strict_int(counts.get("t4_observed"), 0),
+            "disconnects": _strict_int(counts.get("disconnected"), 0),
+            "limits": _strict_int(counts.get("limit"), 0),
+            "error_count": len(all_errors),
+            "open_negative_observations_count": len(open_neg),
+            "open_negative_observations": open_neg,
+            "closed_observation_intervals": list(summary.get("closed_observation_intervals", [])),
+            "non_limit_disconnect_streak": _strict_int(summary.get("non_limit_disconnect_streak"), 0),
+            "fixed_reset_time_known": False,
+        }
+
+    data = _load_json_object(quota_path, "quota_summary")
+    counts = dict(data.get("counts", {})) if isinstance(data.get("counts"), dict) else {}
+    raw_errors = data.get("errors") if isinstance(data.get("errors"), list) else []
+    open_neg = (
+        [str(x) for x in data["open_negative_observations"]]
+        if isinstance(data.get("open_negative_observations"), list)
+        else []
+    )
+    error_count = _strict_int(data.get("error_count"), len(raw_errors))
+    if error_count > 0:
+        alerts.append(f"quota-audit-errors:{error_count}")
+    if open_neg:
+        alerts.append(f"quota-open-negative-observations:{len(open_neg)}")
+    return {
+        "schema_version": str(data.get("schema_version") or QUOTA_SUMMARY_SCHEMA_VERSION),
+        "source": quota_path.name,
+        "valid": bool(data.get("valid", error_count == 0)),
+        "event_count": _strict_int(data.get("event_count"), sum(v for v in counts.values() if _is_strict_int(v))),
+        "counts": counts,
+        "t4_grants": _strict_int(counts.get("t4_granted"), 0),
+        "t4_observed": _strict_int(counts.get("t4_observed"), 0),
+        "disconnects": _strict_int(counts.get("disconnected"), 0),
+        "limits": _strict_int(counts.get("limit"), 0),
+        "error_count": error_count,
+        "open_negative_observations_count": len(open_neg),
+        "open_negative_observations": open_neg,
+        "closed_observation_intervals": list(data.get("closed_observation_intervals", [])),
+        "non_limit_disconnect_streak": _strict_int(data.get("non_limit_disconnect_streak"), 0),
+        "fixed_reset_time_known": False,
+    }
+
+
+def _load_checkpoint_summary(ckpt_path: Path, alerts: List[str]) -> Dict[str, Any]:
+    if not ckpt_path.exists():
+        raise EpochCloseoutError("missing-input", f"checkpoint inventory does not exist: {ckpt_path}")
+
+    if ckpt_path.is_dir():
+        receipts: List[Dict[str, Any]] = []
+        pt_steps: List[int] = []
+        for child in sorted(ckpt_path.iterdir()):
+            if not child.is_file():
+                continue
+            if child.suffix == ".json":
+                obj = _load_json_object(child, "checkpoint_receipt")
+                if isinstance(obj.get("receipts"), list):
+                    for item in obj["receipts"]:
+                        if isinstance(item, dict):
+                            receipts.append(item)
+                else:
+                    receipts.append(obj)
+            elif child.suffix == ".pt":
+                match = (
+                    re.search(r"step[_-]?(\d+)", child.stem, flags=re.IGNORECASE)
+                    or re.search(r"(\d+)$", child.stem)
+                    or re.search(r"(\d+)", child.stem)
+                )
+                if match:
+                    pt_steps.append(int(match.group(1)))
+        if receipts:
+            report = audit_checkpoint_inventory(receipts)
+            complete_count = int(report.get("complete_count", 0))
+            total_count = int(report.get("receipt_count", len(receipts)))
+            incomplete_count = max(0, total_count - complete_count)
+            warnings = [str(w.get("code") or w) if isinstance(w, dict) else str(w) for w in report.get("warnings", [])]
+            errors = [str(e.get("code") or e) if isinstance(e, dict) else str(e) for e in report.get("errors", [])]
+            if incomplete_count > 0:
+                alerts.append(f"checkpoint-incomplete:{incomplete_count}")
+            if errors:
+                alerts.append(f"checkpoint-audit-errors:{len(errors)}")
+            return {
+                "format": report.get("format", INVENTORY_REPORT_FORMAT),
+                "source": ckpt_path.name,
+                "total_count": total_count,
+                "complete_count": complete_count,
+                "incomplete_count": incomplete_count,
+                "latest_complete_step": report.get("latest_complete_step"),
+                "warnings": warnings,
+                "errors": errors,
+                "ok": bool(report.get("ok", False)),
+            }
+        latest_pt = max(pt_steps) if pt_steps else None
+        return {
+            "format": "directory-pt-scan",
+            "source": ckpt_path.name,
+            "total_count": len(pt_steps),
+            "complete_count": len(pt_steps),
+            "incomplete_count": 0,
+            "latest_complete_step": latest_pt,
+            "warnings": [],
+            "errors": [],
+            "ok": True,
+        }
+
+    data = _load_json_object(ckpt_path, "checkpoint_inventory")
+    if isinstance(data.get("receipts"), list):
+        receipts = [item for item in data["receipts"] if isinstance(item, dict)]
+        report = audit_checkpoint_inventory(receipts)
+        complete_count = int(report.get("complete_count", 0))
+        total_count = int(report.get("receipt_count", len(receipts)))
+        incomplete_count = max(0, total_count - complete_count)
+        warnings = [str(w.get("code") or w) if isinstance(w, dict) else str(w) for w in report.get("warnings", [])]
+        errors = [str(e.get("code") or e) if isinstance(e, dict) else str(e) for e in report.get("errors", [])]
+        if incomplete_count > 0:
+            alerts.append(f"checkpoint-incomplete:{incomplete_count}")
+        if errors:
+            alerts.append(f"checkpoint-audit-errors:{len(errors)}")
+        return {
+            "format": report.get("format", INVENTORY_REPORT_FORMAT),
+            "source": ckpt_path.name,
+            "total_count": total_count,
+            "complete_count": complete_count,
+            "incomplete_count": incomplete_count,
+            "latest_complete_step": report.get("latest_complete_step"),
+            "warnings": warnings,
+            "errors": errors,
+            "ok": bool(report.get("ok", False)),
+        }
+
+    if data.get("format") == INVENTORY_REPORT_FORMAT:
+        verified = verify_inventory_report(data)
+        total_count = int(data.get("receipt_count", 0))
+        complete_count = int(data.get("complete_count", 0))
+        incomplete_count = max(0, total_count - complete_count)
+        warnings = [str(w.get("code") or w) if isinstance(w, dict) else str(w) for w in data.get("warnings", [])]
+        errors = [str(e.get("code") or e) if isinstance(e, dict) else str(e) for e in data.get("errors", [])]
+        if not verified.get("ok", False):
+            alerts.append("checkpoint-report-verification-failed")
+        if incomplete_count > 0:
+            alerts.append(f"checkpoint-incomplete:{incomplete_count}")
+        if errors:
+            alerts.append(f"checkpoint-audit-errors:{len(errors)}")
+        return {
+            "format": INVENTORY_REPORT_FORMAT,
+            "source": ckpt_path.name,
+            "total_count": total_count,
+            "complete_count": complete_count,
+            "incomplete_count": incomplete_count,
+            "latest_complete_step": data.get("latest_complete_step"),
+            "warnings": warnings,
+            "errors": errors,
+            "ok": bool(data.get("ok", False)) and bool(verified.get("ok", False)),
+        }
+
+    raise EpochCloseoutError("invalid-checkpoint-inventory", f"unrecognized checkpoint inventory format in {ckpt_path}")
+
+
+def _normalize_ablation_summary(ablation_path: Path) -> Dict[str, Any]:
+    data = _load_json_object(ablation_path, "ablation")
+    normalized: Dict[str, Any] = {"source": ablation_path.name}
+    for key in sorted(data.keys()):
+        normalized[key] = data[key]
+    return normalized
+
+
+def _render_summary_markdown(report: Dict[str, Any]) -> str:
+    lines: List[str] = [
+        f"# {report['title']}",
+        "",
+        f"- Schema: `{report['schema_version']}`",
+        f"- Stage: `{report['stage_name']}`",
+        f"- `quality_passed`: `false` (automated closeout bundling never certifies human literary quality)",
+        f"- `ready_for_epoch_closeout`: `{str(report['ready_for_epoch_closeout']).lower()}`",
+        f"- Current step: `{report['current_step']}`",
+    ]
+    if report["target_epoch_step"] is not None:
+        lines.extend(
+            [
+                f"- Target epoch step: `{report['target_epoch_step']}`",
+                f"- Epoch progress: `{report['epoch_progress_pct']}%`",
+                f"- Epoch completed: `{str(report['epoch_completed']).lower()}`",
+                f"- Steps remaining: `{report['steps_remaining']}`",
+            ]
+        )
+
+    ms = report["milestones_summary"]
+    lines.extend(
+        [
+            "",
+            "## Milestones Summary",
+            "",
+            "| Metric | Value |",
+            "| --- | --- |",
+            f"| Count | {ms['count']} |",
+            f"| Latest Step | {ms['latest_step']} |",
+        ]
+    )
+    best_old = ms.get("best_old_ppl")
+    best_new = ms.get("best_new_ppl")
+    if isinstance(best_old, dict):
+        lines.append(f"| Best Old PPL | {best_old['ppl']:.4f} (step {best_old['step']}) |")
+    if isinstance(best_new, dict):
+        lines.append(f"| Best New PPL | {best_new['ppl']:.4f} (step {best_new['step']}) |")
+    parent_cmp = ms.get("parent_comparison")
+    if isinstance(parent_cmp, dict):
+        lines.append(f"| Old PPL Delta vs Parent | {parent_cmp['old_ppl_delta']:+.4f} |")
+        lines.append(f"| New PPL Delta vs Parent | {parent_cmp['new_ppl_delta']:+.4f} |")
+        lines.append(f"| Surpassed Dual Domain | {parent_cmp['parent_surpassed_dual_domain']} |")
+        lines.append(f"| Cross-Runtime Reference | {parent_cmp['cross_runtime_reference']} |")
+
+    ckpt = report.get("checkpoint_summary")
+    lines.extend(["", "## Checkpoint Health", ""])
+    if isinstance(ckpt, dict):
+        lines.append(
+            f"- Total: `{ckpt['total_count']}`, Complete: `{ckpt['complete_count']}`, "
+            f"Incomplete: `{ckpt['incomplete_count']}`, Latest complete step: `{ckpt['latest_complete_step']}`"
+        )
+    else:
+        lines.append("- Not supplied.")
+
+    quota = report.get("quota_summary")
+    lines.extend(["", "## Quota Health", ""])
+    if isinstance(quota, dict):
+        lines.append(
+            f"- Events: `{quota['event_count']}`, Grants: `{quota['t4_grants']}`, "
+            f"Disconnects: `{quota['disconnects']}`, Limits: `{quota['limits']}`, "
+            f"Errors: `{quota['error_count']}`, Open negative obs: `{quota['open_negative_observations_count']}`"
+        )
+    else:
+        lines.append("- Not supplied.")
+
+    if report.get("ablation_summary") is not None:
+        lines.extend(["", "## Ablation Summary", "", "```json", json.dumps(report["ablation_summary"], sort_keys=True, indent=2), "```"])
+
+    alerts = report.get("alerts", [])
+    lines.extend(["", "## Alerts", ""])
+    if alerts:
+        for alert in alerts:
+            lines.append(f"- `{alert}`")
+    else:
+        lines.append("- None.")
+
+    return "\n".join(lines) + "\n"
+
+
+def _write_sha256sums(out_dir: Path) -> Path:
+    entries: List[str] = []
+    for child in sorted(out_dir.iterdir(), key=lambda p: p.name):
+        if child.is_symlink():
+            raise EpochCloseoutError("unsafe-symlink", f"symlink rejected in bundle output: {child.name}")
+        if not child.is_file() or child.name == "SHA256SUMS":
+            continue
+        digest = _sha256_file(child)
+        entries.append(f"{digest}  {child.name}\n")
+    sums_path = out_dir / "SHA256SUMS"
+    _atomic_write_bytes(sums_path, "".join(entries).encode("utf-8"))
+    return sums_path
+
+
+def build_closeout_bundle(
+    *,
+    stage_name: str = "Stage",
+    target_epoch_step: Optional[int] = None,
+    current_step: Optional[int] = None,
+    milestone_paths: Sequence[str] = (),
+    parent_path: Optional[str] = None,
+    checkpoint_inventory_path: Optional[str] = None,
+    quota_ledger_path: Optional[str] = None,
+    ablation_path: Optional[str] = None,
+    title: Optional[str] = None,
+    out_dir: Path,
+    no_dashboard: bool = False,
+) -> Dict[str, Any]:
+    """Build an atomic, tamper-evident stage/epoch closeout bundle in ``out_dir``."""
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    alerts: List[str] = []
+    discovered_milestones = _discover_milestone_paths(milestone_paths) if milestone_paths else []
+
+    normalized_milestones: List[Dict[str, Any]] = []
+    for idx, m_path in enumerate(discovered_milestones):
+        try:
+            receipt = load_receipt_file(m_path, label=f"milestones[{idx}]")
+        except MilestoneComparatorError as exc:
+            raise EpochCloseoutError("invalid-milestone", str(exc)) from exc
+        normalized_milestones.append(receipt)
+    normalized_milestones.sort(key=lambda m: (m["step"], m["run_id"]))
+    unique_steps = {m["step"] for m in normalized_milestones}
+    duplicate_step_count = len(normalized_milestones) - len(unique_steps)
+    if duplicate_step_count > 0:
+        alerts.append(f"duplicate-milestone-steps:{duplicate_step_count}")
+
+    parent_receipt: Optional[Dict[str, Any]] = None
+    if parent_path is not None:
+        p_file = Path(parent_path)
+        if not p_file.exists():
+            raise EpochCloseoutError("missing-input", f"parent receipt does not exist: {p_file}")
+        try:
+            parent_receipt = load_receipt_file(p_file, label="parent")
+        except MilestoneComparatorError as exc:
+            raise EpochCloseoutError("invalid-parent", str(exc)) from exc
+
+    checkpoint_summary: Optional[Dict[str, Any]] = None
+    if checkpoint_inventory_path is not None:
+        checkpoint_summary = _load_checkpoint_summary(Path(checkpoint_inventory_path), alerts)
+
+    quota_summary: Optional[Dict[str, Any]] = None
+    if quota_ledger_path is not None:
+        quota_summary = _load_quota_summary(Path(quota_ledger_path), alerts)
+
+    ablation_summary: Optional[Dict[str, Any]] = None
+    if ablation_path is not None:
+        ablation_summary = _normalize_ablation_summary(Path(ablation_path))
+
+    # Infer current_step if omitted
+    inferred_steps: List[int] = [m["step"] for m in normalized_milestones]
+    if checkpoint_summary is not None and _is_strict_int(checkpoint_summary.get("latest_complete_step")):
+        inferred_steps.append(int(checkpoint_summary["latest_complete_step"]))
+    if current_step is not None:
+        if not _is_strict_int(current_step) or current_step < 0:
+            raise EpochCloseoutError("invalid-current-step", "current_step must be a non-negative integer")
+        effective_step: Optional[int] = current_step
+    else:
+        effective_step = max(inferred_steps) if inferred_steps else None
+
+    epoch_progress_pct, epoch_completed, steps_remaining = _compute_epoch_metrics(
+        effective_step, target_epoch_step
+    )
+    if target_epoch_step is not None and epoch_completed is False:
+        alerts.append(f"epoch-incomplete:{effective_step}/{target_epoch_step}")
+
+    comparison_report: Optional[Dict[str, Any]] = None
+    trajectory_report: Optional[Dict[str, Any]] = None
+    parent_comparison: Optional[Dict[str, Any]] = None
+
+    if normalized_milestones:
+        try:
+            comparison_report = compare_milestones(normalized_milestones, parent=parent_receipt)
+        except MilestoneComparatorError as exc:
+            raise EpochCloseoutError("comparison-failed", str(exc)) from exc
+
+        for cmp_alert in comparison_report.get("alerts", []):
+            code = cmp_alert.get("code", "alert") if isinstance(cmp_alert, dict) else str(cmp_alert)
+            alerts.append(f"comparator:{code}")
+
+        if len(normalized_milestones) >= 2:
+            try:
+                traj_points = [normalize_milestone(m, i) for i, m in enumerate(normalized_milestones)]
+                trajectory_report = compare_stage_trajectory(traj_points)
+            except StageTrajectoryError as exc:
+                raise EpochCloseoutError("trajectory-failed", str(exc)) from exc
+            for tr_alert in trajectory_report.get("alerts", []):
+                code = tr_alert.get("code", "alert") if isinstance(tr_alert, dict) else str(tr_alert)
+                alerts.append(f"trajectory:{code}")
+
+        if parent_receipt is not None and comparison_report.get("deltas"):
+            latest_delta = comparison_report["deltas"][-1]
+            vp = latest_delta.get("vs_parent") if isinstance(latest_delta, dict) else None
+            if isinstance(vp, dict):
+                old_delta = float(vp["old_ppl_delta"])
+                new_delta = float(vp["new_ppl_delta"])
+                if not (math.isfinite(old_delta) and math.isfinite(new_delta)):
+                    raise EpochCloseoutError("non-finite-delta", "parent comparison deltas must be finite")
+                parent_comparison = {
+                    "parent_step": parent_receipt["step"],
+                    "parent_run_id": parent_receipt["run_id"],
+                    "old_ppl_delta": old_delta,
+                    "new_ppl_delta": new_delta,
+                    "parent_surpassed_dual_domain": bool(vp["beats_parent_both"]),
+                    "cross_runtime_reference": bool(comparison_report.get("cross_runtime_reference", False)),
+                }
+
+        best_old_ppl = comparison_report["best_old_ppl"]
+        best_new_ppl = comparison_report["best_new_ppl"]
+        latest_step = normalized_milestones[-1]["step"]
+    else:
+        alerts.append("missing-milestones")
+        best_old_ppl = None
+        best_new_ppl = None
+        latest_step = None
+
+    milestones_summary: Dict[str, Any] = {
+        "count": len(normalized_milestones),
+        "latest_step": latest_step,
+        "best_old_ppl": best_old_ppl,
+        "best_new_ppl": best_new_ppl,
+        "parent_comparison": parent_comparison,
+    }
+
+    critical_alerts = [a for a in alerts if not a.startswith("epoch-incomplete:")]
+    epoch_ok = True if target_epoch_step is None else (epoch_completed is True)
+    ready_for_epoch_closeout = bool(
+        len(normalized_milestones) > 0 and epoch_ok and len(critical_alerts) == 0
+    )
+
+    report_title = (title or "").strip() or f"{stage_name} Epoch Closeout Report"
+    alerts_sorted = sorted(set(alerts))
+
+    report: Dict[str, Any] = {
+        "schema_version": CLOSEOUT_SCHEMA_VERSION,
+        "title": report_title,
+        "stage_name": stage_name,
+        "quality_passed": False,
+        "current_step": effective_step,
+        "target_epoch_step": target_epoch_step,
+        "epoch_progress_pct": epoch_progress_pct,
+        "epoch_completed": epoch_completed,
+        "steps_remaining": steps_remaining,
+        "milestones_summary": milestones_summary,
+        "checkpoint_summary": checkpoint_summary,
+        "quota_summary": quota_summary,
+        "ablation_summary": ablation_summary,
+        "alerts": alerts_sorted,
+        "ready_for_epoch_closeout": ready_for_epoch_closeout,
+    }
+
+    report_json_bytes = (
+        json.dumps(report, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    ).encode("utf-8")
+    _atomic_write_bytes(out_path / "closeout-report.json", report_json_bytes)
+
+    summary_md = _render_summary_markdown(report)
+    _atomic_write_bytes(out_path / "closeout-summary.md", summary_md.encode("utf-8"))
+
+    dashboard_generated = False
+    if comparison_report is not None and not no_dashboard:
+        try:
+            dash_quota = None
+            if quota_summary is not None:
+                dash_quota = {
+                    "schema_version": quota_summary["schema_version"],
+                    "event_count": quota_summary["event_count"],
+                    "counts": quota_summary["counts"],
+                    "closed_observation_intervals": quota_summary["closed_observation_intervals"],
+                    "open_negative_observations": quota_summary["open_negative_observations"],
+                    "non_limit_disconnect_streak": quota_summary["non_limit_disconnect_streak"],
+                    "valid": quota_summary["valid"],
+                }
+            model = build_dashboard_model(
+                comparison_report,
+                quota_summary=dash_quota,
+                ablation_summary=ablation_summary,
+                title=report_title,
+            )
+            html_text = render_dashboard_html(model)
+            write_dashboard(html_text, out_path / "dashboard.html", overwrite=True)
+            dashboard_generated = True
+        except DashboardError as exc:
+            raise EpochCloseoutError("dashboard-failed", str(exc)) from exc
+
+    sums_path = _write_sha256sums(out_path)
+
+    return {
+        "schema_version": CLOSEOUT_SCHEMA_VERSION,
+        "out_dir": str(out_path),
+        "quality_passed": False,
+        "ready_for_epoch_closeout": ready_for_epoch_closeout,
+        "epoch_completed": epoch_completed,
+        "alerts": alerts_sorted,
+        "dashboard_generated": dashboard_generated,
+        "artifacts": {
+            "report": str(out_path / "closeout-report.json"),
+            "summary": str(out_path / "closeout-summary.md"),
+            "dashboard": str(out_path / "dashboard.html") if dashboard_generated else None,
+            "sha256sums": str(sums_path),
+        },
+    }
+
+
+def verify_closeout_bundle(bundle_dir: Path) -> Dict[str, Any]:
+    """Verify SHA256SUMS integrity and closeout-report.json invariants."""
+    bdir = Path(bundle_dir)
+    checked_files: List[str] = []
+    missing_files: List[str] = []
+    mismatched_files: List[str] = []
+    untracked_files: List[str] = []
+    errors: List[str] = []
+
+    sums_path = bdir / "SHA256SUMS"
+    if sums_path.is_symlink():
+        errors.append("unsafe symlink: SHA256SUMS")
+        return {
+            "schema_version": VERIFY_SCHEMA_VERSION,
+            "ok": False,
+            "quality_passed": False,
+            "checked_files": checked_files,
+            "missing_files": missing_files,
+            "mismatched_files": mismatched_files,
+            "untracked_files": untracked_files,
+            "errors": errors,
+        }
+    if not sums_path.exists() or not sums_path.is_file():
+        errors.append("missing SHA256SUMS")
+        return {
+            "schema_version": VERIFY_SCHEMA_VERSION,
+            "ok": False,
+            "quality_passed": False,
+            "checked_files": checked_files,
+            "missing_files": missing_files,
+            "mismatched_files": mismatched_files,
+            "untracked_files": untracked_files,
+            "errors": errors,
+        }
+
+    seen_names: set = set()
+    raw_lines = sums_path.read_text(encoding="utf-8").splitlines()
+    for line_no, line in enumerate(raw_lines, start=1):
+        if not line.strip():
+            continue
+        match = _SHA256_LINE_RE.match(line)
+        if not match:
+            errors.append(f"malformed SHA256SUMS line {line_no}")
+            continue
+        expected_digest, rel_name = match.group(1), match.group(2)
+        rel_path = Path(rel_name)
+        if rel_path.is_absolute() or ".." in rel_path.parts or "/" in rel_name or "\\" in rel_name:
+            errors.append(f"unsafe path in SHA256SUMS: {rel_name}")
+            continue
+        if rel_name in seen_names:
+            errors.append(f"duplicate SHA256SUMS entry: {rel_name}")
+            continue
+        seen_names.add(rel_name)
+        target = bdir / rel_name
+        checked_files.append(rel_name)
+        if target.is_symlink():
+            errors.append(f"unsafe symlink artifact: {rel_name}")
+            continue
+        if not target.exists() or not target.is_file():
+            missing_files.append(rel_name)
+            errors.append(f"missing artifact: {rel_name}")
+            continue
+        actual_digest = _sha256_file(target)
+        if actual_digest != expected_digest:
+            mismatched_files.append(rel_name)
+            errors.append(f"sha256 mismatch: {rel_name}")
+
+    for required_name in ("closeout-report.json", "closeout-summary.md"):
+        if required_name not in seen_names:
+            errors.append(f"required artifact not attested in SHA256SUMS: {required_name}")
+
+    for child in sorted(bdir.iterdir(), key=lambda p: p.name):
+        if child.name == "SHA256SUMS":
+            continue
+        if child.is_symlink():
+            errors.append(f"unsafe symlink in bundle directory: {child.name}")
+        elif child.is_file() and child.name not in seen_names:
+            untracked_files.append(child.name)
+            errors.append(f"untracked file in bundle directory: {child.name}")
+
+    report_path = bdir / "closeout-report.json"
+    if report_path.is_symlink():
+        errors.append("unsafe symlink: closeout-report.json")
+    elif not report_path.exists() or not report_path.is_file():
+        errors.append("missing closeout-report.json")
+    else:
+        try:
+            report_obj = _loads_strict_json(report_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"malformed closeout-report.json: {exc}")
+        else:
+            if not isinstance(report_obj, dict):
+                errors.append("closeout-report.json must be a JSON object")
+            else:
+                if report_obj.get("schema_version") != CLOSEOUT_SCHEMA_VERSION:
+                    errors.append(
+                        f"unexpected schema_version: {report_obj.get('schema_version')!r}"
+                    )
+                if report_obj.get("quality_passed") is not False:
+                    errors.append("quality_passed invariant violated (must be False)")
+                if type(report_obj.get("ready_for_epoch_closeout")) is not bool:
+                    errors.append("ready_for_epoch_closeout must be a boolean")
+
+    ok = len(errors) == 0
+    return {
+        "schema_version": VERIFY_SCHEMA_VERSION,
+        "ok": ok,
+        "quality_passed": False,
+        "checked_files": checked_files,
+        "missing_files": missing_files,
+        "mismatched_files": mismatched_files,
+        "untracked_files": untracked_files,
+        "errors": errors,
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="epoch_closeout.py",
+        description="Build and verify atomic stage/epoch closeout bundles.",
+        allow_abbrev=False,
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_build = sub.add_parser("build", help="Build an atomic closeout bundle.")
+    p_build.add_argument("--stage-name", default="Stage", help="Stage label.")
+    p_build.add_argument("--target-epoch-step", type=int, default=None, help="Target epoch step.")
+    p_build.add_argument("--current-step", type=int, default=None, help="Current step override.")
+    p_build.add_argument("--milestones", nargs="*", default=(), help="Milestone JSON files or directories.")
+    p_build.add_argument("--parent", default=None, help="Parent baseline validation JSON.")
+    p_build.add_argument("--checkpoint-inventory", default=None, help="Checkpoint inventory JSON or directory.")
+    p_build.add_argument("--quota-ledger", default=None, help="Quota JSONL or summary JSON.")
+    p_build.add_argument("--ablation", default=None, help="Ablation summary JSON.")
+    p_build.add_argument("--title", default=None, help="Custom report & dashboard title.")
+    p_build.add_argument("--out-dir", type=Path, required=True, help="Output bundle directory.")
+    p_build.add_argument("--no-dashboard", action="store_true", help="Skip dashboard.html generation.")
+    p_build.add_argument("--strict", action="store_true", help="Exit 2 if incomplete or alerts present.")
+    p_build.add_argument("--json", action="store_true", help="Emit compact JSON summary to stdout.")
+
+    p_verify = sub.add_parser("verify", help="Verify a closeout bundle directory.")
+    p_verify.add_argument("--bundle-dir", type=Path, required=True, help="Bundle directory.")
+    p_verify.add_argument("--json", action="store_true", help="Emit JSON verification report.")
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except SystemExit as exc:
+        return 2 if exc.code != 0 else 0
+
+    try:
+        if args.subcommand == "build":
+            result = build_closeout_bundle(
+                stage_name=args.stage_name,
+                target_epoch_step=args.target_epoch_step,
+                current_step=args.current_step,
+                milestone_paths=args.milestones,
+                parent_path=args.parent,
+                checkpoint_inventory_path=args.checkpoint_inventory,
+                quota_ledger_path=args.quota_ledger,
+                ablation_path=args.ablation,
+                title=args.title,
+                out_dir=args.out_dir,
+                no_dashboard=args.no_dashboard,
+            )
+            if args.json:
+                sys.stdout.write(json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n")
+            if args.strict and (result["alerts"] or result["epoch_completed"] is False):
+                return 2
+            return 0
+
+        if args.subcommand == "verify":
+            verification = verify_closeout_bundle(args.bundle_dir)
+            if args.json:
+                sys.stdout.write(json.dumps(verification, sort_keys=True, indent=2) + "\n")
+            return 0 if verification["ok"] else 2
+
+        raise EpochCloseoutError("usage-error", f"unknown subcommand: {args.subcommand}")
+    except (EpochCloseoutError, CheckpointInventoryError) as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
