@@ -28,10 +28,46 @@ CLI_VERSION = "0.10.33"
 PASSTHROUGH_TARGETS: Dict[str, str] = {
     "trajectory": "scripts.classical_eval.stage_trajectory:main",
     "compare": "scripts.classical_eval.milestone_comparator:main",
+    "dashboard": "scripts.classical_eval.dashboard:main",
+    "cadence": "scripts.classical_eval.eval_cadence_planner:main",
+    "panels": "scripts.classical_eval.panels:main",
+    "panel-regression": "scripts.classical_eval.panel_regression:main",
+    "ablation-bridge": "scripts.classical_eval.ablation_bridge:main",
+    "protocol": "scripts.classical_eval.protocol:main",
     "quota": "scripts.colab_r4.quota_ledger:main",
     "inventory": "scripts.colab_r4.checkpoint_inventory:main",
     "validate": "scripts.colab_r4.receipt_validator:main",
-    "dashboard": "scripts.classical_eval.dashboard:main",
+    "readiness": "scripts.colab_r4.readiness_check:main",
+    "migration": "scripts.colab_r4.migration_provenance:main",
+    "ablation-plan": "scripts.colab_r4.ablation_plan:main",
+    "ablation-run": "scripts.colab_r4.ablation_runner:main",
+    "ablation-orchestrate": "scripts.colab_r4.ablation_orchestrator:main",
+    "ablation-dry-run": "scripts.colab_r4.ablation_dry_run_report:main",
+    "ablation-archive": "scripts.colab_r4.ablation_archive:main",
+}
+
+COMMAND_CATALOG: Dict[str, Tuple[str, str]] = {
+    "doctor": ("builtin", "Check pure-stdlib environment and module availability."),
+    "demo": ("builtin", "Run offline synthetic end-to-end showcase."),
+    "list": ("builtin", "List available lingmao CLI commands by category."),
+    "trajectory": ("eval", "Compare and inspect stage evaluation trajectories."),
+    "compare": ("eval", "Compare milestone receipts against parent baselines."),
+    "dashboard": ("eval", "Generate interactive HTML evaluation dashboard."),
+    "cadence": ("eval", "Plan evaluation cadence across training steps."),
+    "panels": ("eval", "Inspect classical evaluation panels."),
+    "panel-regression": ("eval", "Check panel regression gates."),
+    "ablation-bridge": ("eval", "Bridge ablation summaries into evaluation reports."),
+    "protocol": ("eval", "Validate evaluation protocol specifications."),
+    "quota": ("ops", "Validate and summarize Colab GPU quota ledgers."),
+    "inventory": ("ops", "Audit checkpoint receipts and plan conservative retention."),
+    "validate": ("ops", "Validate receipts and scan for leaks."),
+    "readiness": ("ops", "Check environment and artifact readiness."),
+    "migration": ("ops", "Verify checkpoint migration provenance."),
+    "ablation-plan": ("ops", "Generate ablation experiment plans."),
+    "ablation-run": ("ops", "Run ablation experiments."),
+    "ablation-orchestrate": ("ops", "Orchestrate multi-stage ablation workflows."),
+    "ablation-dry-run": ("ops", "Produce ablation dry-run reports."),
+    "ablation-archive": ("ops", "Archive completed ablation artifacts."),
 }
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -90,23 +126,27 @@ def _module_available(module_name: str) -> bool:
         return False
 
 
-def run_doctor(*, as_json: bool = False) -> Tuple[int, str]:
-    """Run a fast (<50ms) pure-stdlib environment and module availability check."""
-    t0 = time.perf_counter()
-    ops_eval_modules = [
-        "scripts.colab_r4.quota_ledger",
-        "scripts.colab_r4.checkpoint_inventory",
-        "scripts.colab_r4.receipt_validator",
-        "scripts.classical_eval.stage_trajectory",
-        "scripts.classical_eval.milestone_comparator",
-    ]
+def _doctor_modules() -> Tuple[List[str], List[str]]:
+    ops_eval_modules: List[str] = []
+    seen = set()
+    for target in PASSTHROUGH_TARGETS.values():
+        mod_name = target.split(":", 1)[0]
+        if mod_name not in seen:
+            seen.add(mod_name)
+            ops_eval_modules.append(mod_name)
     optional_modules = [
-        "scripts.classical_eval.dashboard",
         "torch",
         "numpy",
         "yaml",
         "tqdm",
     ]
+    return ops_eval_modules, optional_modules
+
+
+def run_doctor(*, as_json: bool = False) -> Tuple[int, str]:
+    """Run a fast (<50ms) pure-stdlib environment and module availability check."""
+    t0 = time.perf_counter()
+    ops_eval_modules, optional_modules = _doctor_modules()
     availability = {mod: _module_available(mod) for mod in ops_eval_modules + optional_modules}
     available_ops_eval_count = sum(1 for mod in ops_eval_modules if availability[mod])
     torch_available = availability["torch"]
@@ -136,6 +176,34 @@ def run_doctor(*, as_json: bool = False) -> Tuple[int, str]:
         f"optional dashboard: {'available' if availability['scripts.classical_eval.dashboard'] else 'not merged'}",
     ]
     return 0, "\n".join(lines) + "\n"
+
+
+def run_list(*, category: Optional[str] = None, as_json: bool = False) -> Tuple[int, str]:
+    """List CLI commands filtered by optional category."""
+    if category is not None and category not in ("builtin", "eval", "ops"):
+        return 2, ""
+    entries = [
+        {
+            "name": name,
+            "category": cat,
+            "description": desc,
+            "target": PASSTHROUGH_TARGETS.get(name, "builtin"),
+        }
+        for name, (cat, desc) in COMMAND_CATALOG.items()
+        if category is None or cat == category
+    ]
+    payload: Dict[str, Any] = {
+        "schema_version": "lingmao-command-list-v1",
+        "cli_version": CLI_VERSION,
+        "quality_passed": False,
+        "category": category,
+        "total_commands": len(entries),
+        "commands": entries,
+    }
+    if as_json:
+        return 0, json.dumps(payload, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
+    lines = [f"[{entry['category']}] {entry['name']} - {entry['description']}" for entry in entries]
+    return 0, "\n".join(lines) + ("\n" if lines else "")
 
 
 def _build_synthetic_fixtures() -> Dict[str, Any]:
@@ -403,29 +471,34 @@ def run_demo(
             artifacts["dashboard_html"] = str(dash_path)
 
     total_ms = round((time.perf_counter() - total_t0) * 1000.0, 2)
+    all_ok = all(bool(s.get("ok")) for s in stages)
 
     payload: Dict[str, Any] = {
-        "schema_version": "lingmao-demo-v1",
+        "schema_version": "lingmao-demo-summary-v1",
         "cli_version": CLI_VERSION,
-        "ok": True,
+        "ok": all_ok,
         "quality_passed": False,
         "scientific_note": "Synthetic offline fixtures only; quality_passed is always false.",
         "stages": stages,
         "total_elapsed_ms": total_ms,
+        "elapsed_ms": total_ms,
+        "out_dir": str(out_dir) if out_dir is not None else None,
+        "dashboard_path": artifacts.get("dashboard_html"),
         "artifacts": artifacts,
         "cross_runtime_reference": cmp_report["cross_runtime_reference"],
         "beats_parent_both": beats_both,
         "retention_dry_run": retention_plan["dry_run"],
     }
 
+    exit_code = 0 if all_ok else 1
     if as_json:
-        return 0, json.dumps(payload, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
+        return exit_code, json.dumps(payload, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
 
     table = _render_demo_table(stages, total_ms, color=color)
     if artifacts:
         art_lines = ["Artifacts:"] + [f"  - {k}: {v}" for k, v in sorted(artifacts.items())]
         table += "\n".join(art_lines) + "\n"
-    return 0, table
+    return exit_code, table
 
 
 def _load_passthrough_main(target: str) -> Optional[Callable[[Optional[Sequence[str]]], int]]:
@@ -449,6 +522,10 @@ def _build_top_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser("doctor", help="Check pure-stdlib environment and module availability.")
     p_doc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_list = sub.add_parser("list", help="List available lingmao CLI commands.")
+    p_list.add_argument("--category", choices=("builtin", "eval", "ops"), default=None)
+    p_list.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
     p_demo = sub.add_parser("demo", help="Run offline synthetic end-to-end showcase.")
     p_demo.add_argument("--out-dir", type=Path, default=None, help="Directory to write JSON and HTML artifacts.")
@@ -495,6 +572,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sys.stdout.write(out)
         return code
 
+    if cmd == "list":
+        list_parser = argparse.ArgumentParser(prog="lingmao list", allow_abbrev=False)
+        list_parser.add_argument("--category", choices=("builtin", "eval", "ops"), default=None)
+        list_parser.add_argument("--json", action="store_true", dest="as_json")
+        try:
+            list_args = list_parser.parse_args(rest)
+        except SystemExit as exc:
+            return 2 if exc.code != 0 else 0
+        code, out = run_list(category=list_args.category, as_json=list_args.as_json)
+        sys.stdout.write(out)
+        return code
+
     if cmd == "demo":
         demo_parser = argparse.ArgumentParser(prog="lingmao demo", allow_abbrev=False)
         demo_parser.add_argument("--out-dir", type=Path, default=None)
@@ -537,8 +626,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         try:
             rc = fn(forwarded)
         except SystemExit as exc:
-            return int(exc.code) if isinstance(exc.code, int) else 2
-        return int(rc) if isinstance(rc, int) else 0
+            if exc.code is None:
+                return 0
+            if type(exc.code) is int:
+                return exc.code
+            return 1
+        return rc if type(rc) is int else 0
 
     sys.stderr.write(f"error: unknown command '{cmd}'\n")
     return 2

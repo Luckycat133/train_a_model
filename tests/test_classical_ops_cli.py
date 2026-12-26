@@ -72,7 +72,7 @@ def test_doctor_text_output(capsys: pytest.CaptureFixture[str]) -> None:
     captured = capsys.readouterr()
     assert rc == 0
     assert "lingmao doctor v0.10.33" in captured.out
-    assert "ops/eval stdlib tools: 5/5 available" in captured.out
+    assert "ops/eval stdlib tools: 18/18 available" in captured.out
 
 
 def test_doctor_json_output(capsys: pytest.CaptureFixture[str]) -> None:
@@ -83,7 +83,7 @@ def test_doctor_json_output(capsys: pytest.CaptureFixture[str]) -> None:
     assert payload["schema_version"] == "lingmao-doctor-v1"
     assert payload["ok"] is True
     assert payload["quality_passed"] is False
-    assert payload["ops_eval_tools_available"] == 5
+    assert payload["ops_eval_tools_available"] == 18
     assert isinstance(payload["torch_available"], bool)
     assert payload["elapsed_ms"] >= 0.0
 
@@ -257,3 +257,111 @@ def test_strip_ansi_helper() -> None:
     assert "\x1b[" in colored
     assert classical_ops.strip_ansi(colored) == "hello"
 
+
+
+def test_list_text_and_json_categories(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = classical_ops.main(["list"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "[builtin]" in captured.out
+    assert "[eval]" in captured.out
+    assert "[ops]" in captured.out
+
+    rc = classical_ops.main(["list", "--category", "eval", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    payload = json.loads(captured.out)
+    assert payload["schema_version"] == "lingmao-command-list-v1"
+    assert payload["quality_passed"] is False
+    assert payload["category"] == "eval"
+    assert payload["total_commands"] == 8
+    assert all(cmd["category"] == "eval" for cmd in payload["commands"])
+
+
+def test_doctor_checks_all_passthrough_modules_and_preserves_keys(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = classical_ops.main(["doctor", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    payload = json.loads(captured.out)
+    expected_keys = {
+        "schema_version",
+        "cli_version",
+        "ok",
+        "quality_passed",
+        "python_version",
+        "python_gte_39",
+        "ops_eval_tools_available",
+        "ops_eval_tools_total",
+        "torch_available",
+        "modules",
+        "elapsed_ms",
+    }
+    assert expected_keys.issubset(payload.keys())
+    assert payload["ops_eval_tools_total"] == 18
+    assert payload["ops_eval_tools_available"] == 18
+    assert payload["ok"] is True
+    for target in classical_ops.PASSTHROUGH_TARGETS.values():
+        mod_name = target.split(":", 1)[0]
+        assert mod_name in payload["modules"]
+
+
+def test_demo_json_summary_schema(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out_dir = tmp_path / "demo_summary"
+    rc = classical_ops.main(["demo", "--out-dir", str(out_dir), "--no-color", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    payload = json.loads(captured.out)
+    assert payload["schema_version"] == "lingmao-demo-summary-v1"
+    assert payload["out_dir"] == str(out_dir)
+    assert payload["dashboard_path"] == str(out_dir / "dashboard.html")
+    assert Path(payload["dashboard_path"]).is_file()
+    assert payload["elapsed_ms"] >= 0.0
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "trajectory",
+        "compare",
+        "dashboard",
+        "cadence",
+        "panels",
+        "panel-regression",
+        "ablation-bridge",
+        "protocol",
+        "quota",
+        "inventory",
+        "validate",
+        "readiness",
+        "migration",
+        "ablation-plan",
+        "ablation-run",
+        "ablation-orchestrate",
+        "ablation-dry-run",
+        "ablation-archive",
+    ],
+)
+def test_passthrough_help_exits_zero(cmd: str, capsys: pytest.CaptureFixture[str]) -> None:
+    rc = classical_ops.main([cmd, "--help"])
+    capsys.readouterr()
+    assert rc == 0
+
+
+@pytest.mark.parametrize(
+    ("exit_val", "expected_rc"),
+    [
+        (None, 0),
+        (0, 0),
+        (2, 2),
+        (True, 1),
+        ("fatal message", 1),
+    ],
+)
+def test_passthrough_system_exit_normalization(
+    monkeypatch: pytest.MonkeyPatch, exit_val: object, expected_rc: int
+) -> None:
+    def _raise_exit(_argv: object) -> int:
+        raise SystemExit(exit_val)
+
+    monkeypatch.setattr(classical_ops, "_load_passthrough_main", lambda _target: _raise_exit)
+    assert classical_ops.main(["quota"]) == expected_rc
