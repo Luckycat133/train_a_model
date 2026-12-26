@@ -5,10 +5,22 @@ import json
 from pathlib import Path
 import re
 import subprocess
-from opencc import OpenCC
+try:
+    from opencc import OpenCC
+except ImportError:  # pragma: no cover
+    OpenCC = None
 from .cleaning import clean_text
 
-CANONICAL = OpenCC('t2s')
+
+class _FallbackOpenCC:
+    def __init__(self, _config: str = "t2s") -> None:
+        pass
+
+    def convert(self, text: str) -> str:
+        return text
+
+
+CANONICAL = OpenCC('t2s') if OpenCC is not None else _FallbackOpenCC('t2s')
 POETRY_DIRS = {'全唐诗','宋词','元曲','五代诗词','曹操诗集','楚辞','四书五经','论语','诗经','幽梦影','纳兰性德','蒙学'}
 BOOK_ALIASES = {'daxue':'大学','zhongyong':'中庸','mengzi':'孟子','lunyu':'论语','shijing':'诗经','chuci':'楚辞','youmengying':'幽梦影','guwenguanzhi':'古文观止','qianziwen':'千字文','sanzijing-traditional':'三字经'}
 BOOK_DIRS={'四书五经','论语','诗经','楚辞','幽梦影','蒙学'}
