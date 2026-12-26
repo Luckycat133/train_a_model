@@ -2,11 +2,7 @@ name: CI
 
 on:
   push:
-<<<<<<< HEAD
-    branches: [main, 'chore/refactor-redundancy-*', 'refactor/*']
-=======
-    branches: [main, 'chore/refactor-redundancy-*', 'feat/classical-corpus-*', 'feat/classical-v3-*', 'fix/drive-resumable-*']
->>>>>>> refs/remotes/origin/main
+    branches: [main, 'chore/refactor-redundancy-*', 'refactor/*', 'feat/classical-corpus-*', 'feat/classical-v3-*', 'fix/drive-resumable-*']
   pull_request:
 
 concurrency:
@@ -35,13 +31,9 @@ jobs:
       - name: Install lightweight CI dependencies
         run: python -m pip install -r requirements-ci.txt 'ruff==0.9.10'
       - name: Compile sources
-<<<<<<< HEAD
-        run: python -m compileall -q src tests scripts
+        run: python -m compileall -q src tests scripts scripts/classical_eval scripts/colab_r4 experiments/classical_mlx
       - name: Lint with ruff
         run: python -m ruff check .
-=======
-        run: python -m compileall -q src scripts/classical_eval scripts/colab_r4 experiments/classical_mlx
->>>>>>> refs/remotes/origin/main
       - name: Test CLI and JSONL merge contracts
         run: pytest -q tests/test_cli_contract.py tests/test_data_merge.py
 
