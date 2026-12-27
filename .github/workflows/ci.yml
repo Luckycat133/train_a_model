@@ -85,6 +85,7 @@ jobs:
           lingmao demo --out-dir "$RUNNER_TEMP/lingmao-demo" --no-color --json
           test -s "$RUNNER_TEMP/lingmao-demo/dashboard.html"
           test -s "$RUNNER_TEMP/lingmao-demo/quota_summary.json"
+          test -s "$RUNNER_TEMP/lingmao-demo/sample_report.html"
           lingmao closeout --help >/dev/null
           lingmao samples --help >/dev/null
 
@@ -172,6 +173,7 @@ jobs:
           lingmao demo --out-dir "$RUNNER_TEMP/lingmao-demo" --no-color --json
           test -s "$RUNNER_TEMP/lingmao-demo/dashboard.html"
           test -s "$RUNNER_TEMP/lingmao-demo/quota_summary.json"
+          test -s "$RUNNER_TEMP/lingmao-demo/sample_report.html"
           lingmao closeout --help >/dev/null
           lingmao samples --help >/dev/null
 
