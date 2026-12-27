@@ -537,3 +537,228 @@ def test_duplicate_milestone_steps_rejected(tmp_path: Path) -> None:
     out_dir = tmp_path / "dup_out"
     with pytest.raises(EpochCloseoutError, match="duplicate-step"):
         build_closeout_bundle(milestone_paths=[str(m1), str(m2)], out_dir=out_dir, no_dashboard=True)
+
+
+def _sample_diagnose_payload(updates: int, text_a: str, text_b: str) -> Dict[str, Any]:
+    return {
+        "updates": updates,
+        "stats": {
+            "rows": [
+                {"prompt": "子曰：", "continuation": text_a, "ended_eos": False},
+                {"prompt": "孟子見梁惠王：", "continuation": text_b, "ended_eos": True},
+            ]
+        },
+    }
+
+
+def test_samples_inspect_mode_build_and_verify(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    sub = tmp_path / "nested_samples"
+    sub.mkdir()
+    samples_file = _write_json(
+        sub / "r5-treatment-diagnose-200.json",
+        _sample_diagnose_payload(
+            200,
+            "學而時習之，不亦說乎？學而時習之，不亦說乎？道可道，非常道。",
+            "王何必曰利？亦有仁義而已矣。仁義不遠，行之即至。",
+        ),
+    )
+    out_dir = tmp_path / "bundle_inspect"
+    rc = main(
+        [
+            "build",
+            "--milestones", str(m1),
+            "--samples", str(samples_file),
+            "--out-dir", str(out_dir),
+            "--no-dashboard",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "sample-report.html").exists()
+    assert "sample-report.html" in (out_dir / "SHA256SUMS").read_text(encoding="utf-8")
+
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    ss = report["sample_summary"]
+    assert ss["mode"] == "inspect"
+    assert ss["source"] == "r5-treatment-diagnose-200.json"
+    assert ss["updates"] == 200
+    assert ss["sample_count"] == 2
+    assert ss["quality_passed"] is False
+
+    html_text = (out_dir / "sample-report.html").read_text(encoding="utf-8")
+    assert "http://" not in html_text and "https://" not in html_text
+    assert str(tmp_path) not in (out_dir / "closeout-report.json").read_text(encoding="utf-8")
+    assert str(tmp_path) not in (out_dir / "closeout-summary.md").read_text(encoding="utf-8")
+    assert str(tmp_path) not in html_text
+    assert verify_closeout_bundle(out_dir)["ok"] is True
+
+
+def test_samples_compare_mode_build_and_verify(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    base_file = _write_json(
+        tmp_path / "base-samples.json",
+        _sample_diagnose_payload(
+            100,
+            "子曰學而時習之子曰學而時習之子曰學而時習之。",
+            "王曰何以利吾國王曰何以利吾國。",
+        ),
+    )
+    treat_file = _write_json(
+        tmp_path / "treat-samples.json",
+        _sample_diagnose_payload(
+            200,
+            "君子務本，本立而道生，孝弟也者，其為仁之本與。",
+            "仁義而已矣，何必曰利？上下交征利而國危矣。",
+        ),
+    )
+    out_dir = tmp_path / "bundle_compare"
+    res = build_closeout_bundle(
+        milestone_paths=[str(m1)],
+        samples_path=str(treat_file),
+        baseline_samples_path=str(base_file),
+        out_dir=out_dir,
+        no_dashboard=True,
+    )
+    assert res["artifacts"]["sample_report"] == str(out_dir / "sample-report.html")
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    ss = report["sample_summary"]
+    assert ss["mode"] == "compare"
+    assert ss["baseline_source"] == "base-samples.json"
+    assert ss["treatment_source"] == "treat-samples.json"
+    assert ss["pair_count"] == 2
+    assert ss["matched_count"] == 2
+    assert "mean_rep4_rel_pct" in ss
+    assert ss["quality_passed"] is False
+
+    html_text = (out_dir / "sample-report.html").read_text(encoding="utf-8")
+    assert "base-samples.json" not in html_text or "baseline" in html_text
+    assert "quality_passed: false" in html_text
+    summary_md = (out_dir / "closeout-summary.md").read_text(encoding="utf-8")
+    assert "## Sample Quality Inspection" in summary_md
+    assert "Mean rep4 delta" in summary_md
+    assert verify_closeout_bundle(out_dir)["ok"] is True
+
+
+def test_baseline_samples_without_samples_exits_2(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    base_file = _write_json(tmp_path / "base.json", _sample_diagnose_payload(100, "a", "b"))
+    out_dir = tmp_path / "bundle_invalid_pair"
+    rc = main(
+        [
+            "build",
+            "--milestones", str(m1),
+            "--baseline-samples", str(base_file),
+            "--out-dir", str(out_dir),
+            "--no-dashboard",
+        ]
+    )
+    assert rc == 2
+
+
+def test_no_sample_html_skips_html_and_keeps_summary(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    samples_file = _write_json(tmp_path / "samples.json", _sample_diagnose_payload(200, "道可道", "仁義"))
+    out_dir = tmp_path / "bundle_no_html"
+    res = build_closeout_bundle(
+        milestone_paths=[str(m1)],
+        samples_path=str(samples_file),
+        no_sample_html=True,
+        out_dir=out_dir,
+        no_dashboard=True,
+    )
+    assert res["artifacts"]["sample_report"] is None
+    assert not (out_dir / "sample-report.html").exists()
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert report["sample_summary"]["mode"] == "inspect"
+    assert verify_closeout_bundle(out_dir)["ok"] is True
+
+
+def test_samples_rejects_symlink_and_nan(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    real_file = _write_json(tmp_path / "real.json", _sample_diagnose_payload(10, "a", "b"))
+    sym_file = tmp_path / "sym.json"
+    sym_file.symlink_to(real_file)
+
+    with pytest.raises(EpochCloseoutError, match="samples-failed"):
+        build_closeout_bundle(
+            milestone_paths=[str(m1)],
+            samples_path=str(sym_file),
+            out_dir=tmp_path / "sym_out",
+            no_dashboard=True,
+        )
+
+    nan_file = tmp_path / "nan.json"
+    nan_file.write_text('{"updates": NaN, "samples": []}', encoding="utf-8")
+    with pytest.raises(EpochCloseoutError, match="samples-failed"):
+        build_closeout_bundle(
+            milestone_paths=[str(m1)],
+            samples_path=str(nan_file),
+            out_dir=tmp_path / "nan_out",
+            no_dashboard=True,
+        )
+
+
+def test_verify_detects_one_byte_tamper_in_sample_report_html(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    samples_file = _write_json(tmp_path / "samples.json", _sample_diagnose_payload(200, "道可道", "仁義"))
+    out_dir = tmp_path / "bundle_tamper_html"
+    build_closeout_bundle(
+        milestone_paths=[str(m1)],
+        samples_path=str(samples_file),
+        out_dir=out_dir,
+        no_dashboard=True,
+    )
+    html_path = out_dir / "sample-report.html"
+    buf = bytearray(html_path.read_bytes())
+    buf[-1] ^= 0xFF
+    html_path.write_bytes(bytes(buf))
+    ver = verify_closeout_bundle(out_dir)
+    assert ver["ok"] is False
+    assert "sample-report.html" in ver["mismatched_files"]
+
+
+def test_samples_omitted_summary_markdown_not_supplied(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    out_dir = tmp_path / "bundle_no_samples"
+    build_closeout_bundle(milestone_paths=[str(m1)], out_dir=out_dir, no_dashboard=True)
+    md = (out_dir / "closeout-summary.md").read_text(encoding="utf-8")
+    assert "## Sample Quality Inspection\n\n- Not supplied." in md
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert report["sample_summary"] is None
+
+
+def test_samples_non_finite_metric_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import scripts.classical_eval.epoch_closeout as ec
+
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    samples_file = _write_json(tmp_path / "samples.json", _sample_diagnose_payload(200, "道可道", "仁義"))
+
+    monkeypatch.setattr(
+        ec,
+        "inspect_payload",
+        lambda payload, source_name: {
+            "schema_version": "classical-sample-inspection-v1",
+            "quality_passed": False,
+            "updates": 200,
+            "source": "samples.json",
+            "summary": {
+                "sample_count": 1,
+                "mean_rep4": float("nan"),
+                "mean_rep8": 0.0,
+                "mean_distinct_2": 0.0,
+                "mean_distinct_4": 0.0,
+                "mean_han_ratio": 0.0,
+                "short_eos_count": 0,
+                "flagged_count": 0,
+            },
+            "rows": [],
+        },
+    )
+    with pytest.raises(EpochCloseoutError, match="samples-failed"):
+        build_closeout_bundle(
+            milestone_paths=[str(m1)],
+            samples_path=str(samples_file),
+            out_dir=tmp_path / "bundle_nan_metric",
+            no_dashboard=True,
+        )
