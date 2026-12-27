@@ -2,6 +2,10 @@
 
 ## 当前维护入口 — 2026-12-13
 
+### 0.10.36 收尾打包样本集成与 6 阶段 `lingmao demo`
+
+将[古文样本复读高亮检视器](scripts/classical_eval/sample_inspector.py)接入[原子化阶段收尾打包器](scripts/classical_eval/epoch_closeout.py)（支持 `--samples`/`--baseline-samples`/`--no-sample-html`、`sample-report.html` 纳入 `SHA256SUMS` 校验、基线 `rep4==0` 安全渲染与辅助路径符号链接拒绝，[离线回归](tests/test_classical_eval_epoch_closeout.py) 38 项全绿），并升级 `lingmao demo` 为 6 阶段全流程演练（同步生成 `dashboard.html` 与 `sample_report.html`，纳入 CI `baseline`/`stdlib-py39` 双轨校验，[离线回归](tests/test_classical_ops_cli.py) 47 项全绿）。冻结训练源/数据/检查点保持不变；离线检视与单元测试不替代真实 T4 运行或人工文学质量验收。
+
 ### 0.10.35 古文复读高亮检视器与全量 Python 3.9 CI 门禁
 
 新增纯标准库[古文样本质量与复读高亮检视器](scripts/classical_eval/sample_inspector.py)（`lingmao samples`，支持单份检视与双臂并排零 CDN HTML5 对照、4-gram/8-gram 重复区间高亮与 `distinct_2`/`distinct_4` 多样性指标，恒保 `quality_passed=false`，[离线回归](tests/test_classical_eval_sample_inspector.py) 25 项通过）；彻底补齐全部 28 套纯标准库测试的 Python 3.9 兼容并在 `.github/workflows/ci.yml` 新增独立 `stdlib-py39` 作业永久验证 20/20 `lingmao` 工具与零依赖安装。冻结训练源/数据/检查点保持不变；离线检视与单元测试不替代真实 T4 运行或人工文学质量验收。

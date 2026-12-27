@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) | [English](./README_en.md)
 
-[![Version](https://img.shields.io/badge/version-0.10.35-10b981.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.10.36-10b981.svg)](./CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-38bdf8.svg)](./pyproject.toml)
 [![Ops%2FEval%20Deps](https://img.shields.io/badge/ops%20%26%20eval%20deps-0%20external%20(pure%20stdlib)-f59e0b.svg)](./pyproject.toml)
 [![Offline%20Tests](https://img.shields.io/badge/offline%20tests-1%2C750%2B%20passing-10b981.svg)](./tests/)
@@ -10,7 +10,7 @@
 
 **面向古文 126M 从零预训练（From-Scratch Pretraining）的开源实验平台，以及零外部依赖、毫秒级响应的可复现训练运维、双域评测与交互可视化工具套件。**
 
-- **又快又好用**：核心运维、配额账本、跨运行时溯源、双域评测与交互式 HTML5 看板 **零第三方依赖**（纯 Python 3.9+ 标准库），`lingmao demo` 一行命令 **~4 ms** 跑完 5 阶段全流程并生成 28 KB 离线看板。
+- **又快又好用**：核心运维、配额账本、跨运行时溯源、双域评测与交互式 HTML5 看板 **零第三方依赖**（纯 Python 3.9+ 标准库），`lingmao demo` 一行命令 **~5 ms** 跑完 6 阶段全流程并生成零 CDN 离线看板 `dashboard.html` 与古文复读对比页 `sample_report.html`。
 - **免费单卡 T4 实战验证**：全套工具在免费 Colab Tesla T4（cuDNN 漂移、小时级断连、严格确定性恢复、受控消融）真实训练中打磨成型，而非纸面 Mock。
 - **科学保守口径**：绝不把烟雾测试或单点 PPL 包装成最终语言质量验收；所有自动化工具恒保 `quality_passed: false`，并在跨 cuDNN 运行时对照时强制标注 `cross_runtime_reference: true`。
 
@@ -35,7 +35,7 @@ pip install -e . --no-deps
 # 1. 环境自检（<100 ms）
 lingmao doctor
 
-# 2. 一键跑完 5 阶段离线演练 + 生成交互式 HTML5 看板（~4 ms，加 --open 自动用浏览器打开）
+# 2. 一键跑完 6 阶段离线演练 + 生成交互式 HTML5 看板与样本复读对比页（~5 ms，加 --open 自动用浏览器打开）
 lingmao demo --out-dir ./demo_out
 ```
 
@@ -44,7 +44,7 @@ lingmao demo --out-dir ./demo_out
 | 统一 CLI 子命令 | 功能说明 | 底层模块 |
 | --- | --- | --- |
 | `lingmao doctor` | 极速环境自检与纯标准库工具盘点 | `scripts/classical_ops.py` |
-| `lingmao demo` | 合成 5 阶段端到端演练 + 生成 `dashboard.html` | `scripts/classical_ops.py` |
+| `lingmao demo` | 合成 6 阶段端到端演练 + 生成 `dashboard.html` 与 `sample_report.html` | `scripts/classical_ops.py` |
 | `lingmao list` | 按分类列出全部 23 个内置及纯标准库子命令与就绪状态 | `scripts/classical_ops.py` |
 | `lingmao closeout` | 阶段/轮次原子收尾打包与 `SHA256SUMS` 防篡改校验 | `scripts/classical_eval/epoch_closeout.py` |
 | `lingmao samples` | 古文续写样本复读高亮检视与双臂并排零 CDN HTML 对照 | `scripts/classical_eval/sample_inspector.py` |
@@ -74,7 +74,8 @@ pip install -e ".[train]"
 | R5 step `200` | `46.9689` | `252.8597` | `+0.0739 / +2.0046` | `han_local` 消融胜出起点 |
 | R5 step `6,000` | `46.3106` | `250.8497` | `-0.5844 / -0.0054` | 首次双域全面超越冻结父点参考线 |
 | R5 step `7,000` | `46.2440` | **`249.3818`** | `-0.6510 / -1.4733` | 新域首次击穿 `250.0`（当前新域最低） |
-| R5 step `13,056` | **`45.9465`** | `249.8305` | **`-0.9485 / -1.0246`** | 旧域首次击穿 `46.0` + 第二遍重破新域 `250.0` |
+| R5 step `13,056` | `45.9465` | `249.8305` | `-0.9485 / -1.0246` | 旧域首次击穿 `46.0` + 第二遍重破新域 `250.0` |
+| R5 step `16,056` | **`45.8425`** | `250.2934` | **`-1.0525 / -0.5617`** | 同步数较冻结 R4d 父点低 `1.0525` PPL，再创全历史最低 |
 
 > 注：上述数字为真实验证集 PPL，跨 cuDNN 版本比较仅供趋势参考；`quality_passed=false`，人工盲评与完整开发集评测独立进行。
 
@@ -85,6 +86,10 @@ pip install -e ".[train]"
 数据下载器支持按分类和页数获取 Wiki 内容，按朝代和首数选择诗词。例如 `WikiDownloader(language="zh").download_by_category("唐朝", max_pages=5)` 或 `PoetryDownloader().download_song(max_poems=10)`。诗词上限为 `None` 时读取选定朝代的全部文件，为 `0` 时写入空结果并跳过抓取。
 
 `scripts/train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
+
+## 0.10.36 收尾打包样本集成与 6 阶段 `lingmao demo`（2026-12-27）
+
+将[古文样本复读高亮检视器](scripts/classical_eval/sample_inspector.py)无缝接入[原子化阶段收尾打包器](scripts/classical_eval/epoch_closeout.py)（新增 `--samples`、`--baseline-samples` 与 `--no-sample-html`，将 `sample-report.html` 自动纳入 `SHA256SUMS` 防篡改校验并补全全部辅助输入路径的符号链接拒绝保护，[离线回归](tests/test_classical_eval_epoch_closeout.py) 38 项全绿）；同时将 [lingmao demo](scripts/classical_ops.py) 升级为 6 阶段全流程演练（新增 Stage 6 古文复读对照并输出 `sample_report.html`，[离线回归](tests/test_classical_ops_cli.py) 47 项全绿），并在 `.github/workflows/ci.yml` 的 `baseline` 与 `stdlib-py39` 作业双轨验证。冻结训练源、数据与检查点未动；离线打包与单元测试不替代真实 T4 运行或人工文学质量验收。
 
 ## 0.10.35 古文复读高亮检视器与全量 Python 3.9 CI 门禁（2026-12-26）
 

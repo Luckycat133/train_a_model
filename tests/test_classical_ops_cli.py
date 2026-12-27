@@ -57,7 +57,7 @@ def test_pyproject_toml_metadata_and_entrypoints() -> None:
 
     project = data["project"]
     assert project["name"] == "lingmao-moyun"
-    assert project["version"] == "0.10.35"
+    assert project["version"] == "0.10.36"
     assert project["requires-python"] == ">=3.9"
     assert project["dependencies"] == []
     assert project["scripts"]["lingmao"] == "scripts.classical_ops:main"
@@ -71,7 +71,7 @@ def test_doctor_text_output(capsys: pytest.CaptureFixture[str]) -> None:
     rc = classical_ops.main(["doctor"])
     captured = capsys.readouterr()
     assert rc == 0
-    assert "lingmao doctor v0.10.35" in captured.out
+    assert "lingmao doctor v0.10.36" in captured.out
     assert "ops/eval stdlib tools: 20/20 available" in captured.out
 
 
@@ -117,18 +117,29 @@ def test_demo_json_and_artifact_generation(tmp_path: Path, capsys: pytest.Captur
     assert payload["beats_parent_both"] is True
     assert payload["retention_dry_run"] is True
     assert payload["total_elapsed_ms"] >= 0.0
-    assert len(payload["stages"]) == 5
+    assert len(payload["stages"]) == 6
+    assert payload["stages"][-1]["stage"] == "sample_inspector"
 
     for key in (
         "stage_trajectory",
         "milestone_comparison",
         "checkpoint_inventory",
         "retention_plan",
+        "sample_comparison",
     ):
         artifact_path = Path(payload["artifacts"][key])
         assert artifact_path.exists()
         data = json.loads(artifact_path.read_text(encoding="utf-8"))
         assert data["quality_passed"] is False
+
+    report_path = Path(payload["sample_report_path"])
+    assert report_path == Path(payload["artifacts"]["sample_report_html"])
+    assert report_path.is_file()
+    report_html = report_path.read_text(encoding="utf-8")
+    assert len(report_html) > 0
+    assert "http://" not in report_html and "https://" not in report_html
+    assert "<mark" in report_html
+    assert "quality_passed: false" in report_html
 
     quota_path = Path(payload["artifacts"]["quota_summary"])
     assert quota_path.exists()
@@ -146,7 +157,7 @@ def test_unknown_command_returns_exit_code_2(capsys: pytest.CaptureFixture[str])
 def test_empty_argv_and_version_flags(capsys: pytest.CaptureFixture[str]) -> None:
     assert classical_ops.main([]) == 2
     assert classical_ops.main(["--version"]) == 0
-    assert "0.10.35" in capsys.readouterr().out
+    assert "0.10.36" in capsys.readouterr().out
 
 
 def test_passthrough_trajectory(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

@@ -4,7 +4,7 @@
 
 [English Overview](./README_en.md) | [Canonical README](./README.md)
 
-[![Version](https://img.shields.io/badge/version-0.10.35-10b981.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.10.36-10b981.svg)](./CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-38bdf8.svg)](./pyproject.toml)
 [![Ops%2FEval%20Deps](https://img.shields.io/badge/ops%20%26%20eval%20deps-0%20external%20(pure%20stdlib)-f59e0b.svg)](./pyproject.toml)
 [![Offline%20Tests](https://img.shields.io/badge/offline%20tests-1%2C750%2B%20passing-10b981.svg)](./tests/)
@@ -12,7 +12,7 @@
 
 **From-scratch 126M Classical Chinese LLM pretraining platform paired with a zero-dependency, millisecond-fast reproducible ops, dual-domain evaluation, and interactive HTML5 dashboard toolkit.**
 
-- **Blazing Fast & Zero-Friction**: The entire ops, quota-audit, cross-runtime provenance, dual-domain evaluation, and interactive HTML5 dashboard stack uses **pure Python 3.9+ stdlib only** (`0` external dependencies). Run `lingmao demo` to execute all 5 stages and render a 28 KB offline dashboard in **~4 ms**.
+- **Blazing Fast & Zero-Friction**: The entire ops, quota-audit, cross-runtime provenance, dual-domain evaluation, and interactive HTML5 dashboard stack uses **pure Python 3.9+ stdlib only** (`0` external dependencies). Run `lingmao demo` to execute all 6 stages and render offline `dashboard.html` + `sample_report.html` in **~5 ms**.
 - **Battle-Tested on Free Colab T4**: Designed for real-world interruptible single-GPU pretraining — strict deterministic resume proofs, cuDNN runtime-drift isolation, non-limit disconnect vs. explicit usage-limit accounting, and controlled repetition-unlikelihood ablation (`-48.5% rep4`).
 - **Scientifically Honest Guardrails**: Never markets smoke tests or raw PPL as final generation quality. Every evaluation tool enforces `quality_passed: false` and marks cross-runtime comparisons as `cross_runtime_reference: true`.
 
@@ -38,7 +38,7 @@ pip install -e . --no-deps
 lingmao doctor
 lingmao list
 
-# 2. Full 5-stage offline pipeline + interactive HTML dashboard (~4 ms; pass --open to launch in browser)
+# 2. Full 6-stage offline pipeline + interactive HTML dashboard & sample diff (~5 ms; pass --open to launch in browser)
 lingmao demo --out-dir ./demo_out
 
 # 3. Inspect Classical Chinese continuations with repetition highlighting & side-by-side HTML diffs
@@ -63,7 +63,8 @@ For full PyTorch training dependencies: `pip install -e ".[train]"`.
 | R5 step `200` | `46.9689` | `252.8597` | `+0.0739 / +2.0046` | Winning `han_local` ablation start |
 | R5 step `6,000` | `46.3106` | `250.8497` | `-0.5844 / -0.0054` | First dual-domain surpass of parent reference |
 | R5 step `7,000` | `46.2440` | **`249.3818`** | `-0.6510 / -1.4733` | First break below `250.0` (best new-domain PPL) |
-| R5 step `13,056` | **`45.9465`** | `249.8305` | **`-0.9485 / -1.0246`** | First break below `46.0` + Epoch 2 return below `250.0` |
+| R5 step `13,056` | `45.9465` | `249.8305` | `-0.9485 / -1.0246` | First break below `46.0` + Epoch 2 return below `250.0` |
+| R5 step `16,056` | **`45.8425`** | `250.2934` | **`-1.0525 / -0.5617`** | All-time best old-domain PPL (`-1.0525` vs frozen parent at step 16,056) |
 
 ---
 

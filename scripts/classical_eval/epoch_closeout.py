@@ -31,12 +31,12 @@ from scripts.classical_eval.milestone_comparator import (  # noqa: E402
     compare_milestones,
     load_receipt_file,
 )
-from scripts.classical_eval.sample_inspector import (
-    compare_payloads as compare_payloads,
-    inspect_payload as inspect_payload,
-    load_sample_payload as load_sample_payload,
-    render_compare_html as render_compare_html,
-    render_inspect_html as render_inspect_html,
+from scripts.classical_eval.sample_inspector import (  # noqa: E402
+    compare_payloads,
+    inspect_payload,
+    load_sample_payload,
+    render_compare_html,
+    render_inspect_html,
 )
 from scripts.classical_eval.stage_trajectory import (  # noqa: E402
     StageTrajectoryError,
@@ -295,6 +295,82 @@ def _normalize_ablation_summary(ablation_path: Path) -> Dict[str, Any]:
     return normalized
 
 
+def _load_sample_summary_and_html(
+    samples_path: str,
+    baseline_samples_path: Optional[str],
+    title: str,
+    no_sample_html: bool,
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    try:
+        treatment_payload = load_sample_payload(samples_path)
+        treatment_source = os.path.basename(samples_path)
+        if baseline_samples_path is not None:
+            baseline_payload = load_sample_payload(baseline_samples_path)
+            baseline_source = os.path.basename(baseline_samples_path)
+            cmp_report = compare_payloads(
+                baseline_payload,
+                baseline_source,
+                treatment_payload,
+                treatment_source,
+            )
+            cmp_summary = cmp_report.get("summary", {})
+            warnings = [str(w) for w in cmp_report.get("warnings", [])]
+            raw_rel_pct = cmp_summary.get("mean_rep4_rel_pct")
+            if raw_rel_pct is None:
+                mean_rep4_rel_pct: Optional[float] = None
+            else:
+                if not _is_finite_number(raw_rel_pct):
+                    raise EpochCloseoutError("samples-failed", "non-finite sample comparison relative delta")
+                mean_rep4_rel_pct = float(raw_rel_pct)
+            mean_rep4_delta = float(cmp_summary.get("mean_rep4_delta", 0.0))
+            mean_rep8_delta = float(cmp_summary.get("mean_rep8_delta", 0.0))
+            mean_distinct_4_delta = float(cmp_summary.get("mean_distinct_4_delta", 0.0))
+            if not (math.isfinite(mean_rep4_delta) and math.isfinite(mean_rep8_delta) and math.isfinite(mean_distinct_4_delta)):
+                raise EpochCloseoutError("samples-failed", "non-finite sample comparison delta")
+            sample_summary: Dict[str, Any] = {
+                "mode": "compare",
+                "baseline_source": os.path.basename(cmp_report.get("baseline_source", baseline_source)),
+                "treatment_source": os.path.basename(cmp_report.get("treatment_source", treatment_source)),
+                "pair_count": _strict_int(cmp_summary.get("pair_count"), 0),
+                "matched_count": _strict_int(cmp_summary.get("matched_count"), 0),
+                "mean_rep4_delta": mean_rep4_delta,
+                "mean_rep4_rel_pct": mean_rep4_rel_pct,
+                "mean_rep8_delta": mean_rep8_delta,
+                "mean_distinct_4_delta": mean_distinct_4_delta,
+                "improved_rep4_prompts": _strict_int(cmp_summary.get("improved_rep4_prompts"), 0),
+                "regressed_rep4_prompts": _strict_int(cmp_summary.get("regressed_rep4_prompts"), 0),
+                "warnings": warnings,
+                "quality_passed": False,
+            }
+            html_text = None if no_sample_html else render_compare_html(cmp_report, title=f"{title} - Samples")
+            return sample_summary, html_text
+
+        insp_report = inspect_payload(treatment_payload, treatment_source)
+        insp_summary = insp_report.get("summary", {})
+        sample_summary = {
+            "mode": "inspect",
+            "source": os.path.basename(insp_report.get("source", treatment_source)),
+            "updates": insp_report.get("updates"),
+            "sample_count": _strict_int(insp_summary.get("sample_count"), 0),
+            "mean_rep4": float(insp_summary.get("mean_rep4", 0.0)),
+            "mean_rep8": float(insp_summary.get("mean_rep8", 0.0)),
+            "mean_distinct_2": float(insp_summary.get("mean_distinct_2", 0.0)),
+            "mean_distinct_4": float(insp_summary.get("mean_distinct_4", 0.0)),
+            "mean_han_ratio": float(insp_summary.get("mean_han_ratio", 0.0)),
+            "short_eos_count": _strict_int(insp_summary.get("short_eos_count"), 0),
+            "flagged_count": _strict_int(insp_summary.get("flagged_count"), 0),
+            "quality_passed": False,
+        }
+        if not all(math.isfinite(sample_summary[k]) for k in ("mean_rep4", "mean_rep8", "mean_distinct_2", "mean_distinct_4", "mean_han_ratio")):
+            raise EpochCloseoutError("samples-failed", "non-finite sample inspection metric")
+        html_text = None if no_sample_html else render_inspect_html(insp_report, title=f"{title} - Samples")
+        return sample_summary, html_text
+    except EpochCloseoutError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise EpochCloseoutError("samples-failed", str(exc)) from exc
+
+
 def _render_summary_markdown(report: Dict[str, Any]) -> str:
     lines: List[str] = [
         f"# {report['title']}",
@@ -364,6 +440,35 @@ def _render_summary_markdown(report: Dict[str, Any]) -> str:
     if report.get("ablation_summary") is not None:
         lines.extend(["", "## Ablation Summary", "", "```json", json.dumps(report["ablation_summary"], sort_keys=True, indent=2), "```"])
 
+    sample_summary = report.get("sample_summary")
+    lines.extend(["", "## Sample Quality Inspection", ""])
+    if isinstance(sample_summary, dict):
+        mode = sample_summary.get("mode")
+        if mode == "compare":
+            rel_pct = sample_summary.get("mean_rep4_rel_pct")
+            rel_str = "N/A" if rel_pct is None else f"{float(rel_pct):+.2f}%"
+            lines.extend(
+                [
+                    f"- Mode: `compare` (`{sample_summary['baseline_source']}` vs `{sample_summary['treatment_source']}`)",
+                    f"- Matched pairs: `{sample_summary['matched_count']}/{sample_summary['pair_count']}`",
+                    f"- Mean rep4 delta: `{sample_summary['mean_rep4_delta']:+.4f}` (`{rel_str}`)",
+                    f"- Mean rep8 delta: `{sample_summary['mean_rep8_delta']:+.4f}`, Distinct-4 delta: `{sample_summary['mean_distinct_4_delta']:+.4f}`",
+                    f"- Improved / Regressed prompts: `{sample_summary['improved_rep4_prompts']}` / `{sample_summary['regressed_rep4_prompts']}`",
+                    f"- Warnings: `{len(sample_summary.get('warnings', []))}`",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"- Mode: `inspect` (`{sample_summary['source']}`, updates: `{sample_summary['updates']}`)",
+                    f"- Samples: `{sample_summary['sample_count']}`, Flagged: `{sample_summary['flagged_count']}`, Short EOS: `{sample_summary['short_eos_count']}`",
+                    f"- Mean rep4: `{sample_summary['mean_rep4']:.4f}`, Mean rep8: `{sample_summary['mean_rep8']:.4f}`",
+                    f"- Distinct-2: `{sample_summary['mean_distinct_2']:.4f}`, Distinct-4: `{sample_summary['mean_distinct_4']:.4f}`, Han ratio: `{sample_summary['mean_han_ratio']:.4f}`",
+                ]
+            )
+    else:
+        lines.append("- Not supplied.")
+
     alerts = report.get("alerts", [])
     lines.extend(["", "## Alerts", ""])
     if alerts:
@@ -399,6 +504,9 @@ def build_closeout_bundle(
     checkpoint_inventory_path: Optional[str] = None,
     quota_ledger_path: Optional[str] = None,
     ablation_path: Optional[str] = None,
+    samples_path: Optional[str] = None,
+    baseline_samples_path: Optional[str] = None,
+    no_sample_html: bool = False,
     title: Optional[str] = None,
     out_dir: Path,
     no_dashboard: bool = False,
@@ -426,6 +534,8 @@ def build_closeout_bundle(
     parent_receipt: Optional[Dict[str, Any]] = None
     if parent_path is not None:
         p_file = Path(parent_path)
+        if p_file.is_symlink():
+            raise EpochCloseoutError("unsafe-symlink", f"symlink parent path rejected: {p_file.name}")
         if not p_file.exists():
             raise EpochCloseoutError("missing-input", f"parent receipt does not exist: {p_file}")
         try:
@@ -435,15 +545,42 @@ def build_closeout_bundle(
 
     checkpoint_summary: Optional[Dict[str, Any]] = None
     if checkpoint_inventory_path is not None:
-        checkpoint_summary = _load_checkpoint_summary(Path(checkpoint_inventory_path), alerts)
+        ckpt_file = Path(checkpoint_inventory_path)
+        if ckpt_file.is_symlink():
+            raise EpochCloseoutError("unsafe-symlink", f"symlink checkpoint_inventory path rejected: {ckpt_file.name}")
+        checkpoint_summary = _load_checkpoint_summary(ckpt_file, alerts)
 
     quota_summary: Optional[Dict[str, Any]] = None
     if quota_ledger_path is not None:
-        quota_summary = _load_quota_summary(Path(quota_ledger_path), alerts)
+        quota_file = Path(quota_ledger_path)
+        if quota_file.is_symlink():
+            raise EpochCloseoutError("unsafe-symlink", f"symlink quota_ledger path rejected: {quota_file.name}")
+        quota_summary = _load_quota_summary(quota_file, alerts)
 
     ablation_summary: Optional[Dict[str, Any]] = None
     if ablation_path is not None:
-        ablation_summary = _normalize_ablation_summary(Path(ablation_path))
+        ablation_file = Path(ablation_path)
+        if ablation_file.is_symlink():
+            raise EpochCloseoutError("unsafe-symlink", f"symlink ablation path rejected: {ablation_file.name}")
+        ablation_summary = _normalize_ablation_summary(ablation_file)
+
+    if baseline_samples_path is not None and samples_path is None:
+        raise EpochCloseoutError(
+            "invalid-samples",
+            "--baseline-samples requires --samples",
+        )
+
+    report_title = (title or "").strip() or f"{stage_name} Epoch Closeout Report"
+
+    sample_summary: Optional[Dict[str, Any]] = None
+    sample_html_text: Optional[str] = None
+    if samples_path is not None:
+        sample_summary, sample_html_text = _load_sample_summary_and_html(
+            samples_path=samples_path,
+            baseline_samples_path=baseline_samples_path,
+            title=report_title,
+            no_sample_html=no_sample_html,
+        )
 
     # Infer current_step if omitted
     inferred_steps: List[int] = [m["step"] for m in normalized_milestones]
@@ -543,6 +680,7 @@ def build_closeout_bundle(
         "checkpoint_summary": checkpoint_summary,
         "quota_summary": quota_summary,
         "ablation_summary": ablation_summary,
+        "sample_summary": sample_summary,
         "alerts": alerts_sorted,
         "ready_for_epoch_closeout": ready_for_epoch_closeout,
     }
@@ -554,6 +692,11 @@ def build_closeout_bundle(
 
     summary_md = _render_summary_markdown(report)
     _atomic_write_bytes(out_path / "closeout-summary.md", summary_md.encode("utf-8"))
+
+    sample_report_generated = False
+    if sample_html_text is not None:
+        _atomic_write_bytes(out_path / "sample-report.html", sample_html_text.encode("utf-8"))
+        sample_report_generated = True
 
     dashboard_generated = False
     if comparison_report is not None and not no_dashboard:
@@ -595,6 +738,7 @@ def build_closeout_bundle(
             "report": str(out_path / "closeout-report.json"),
             "summary": str(out_path / "closeout-summary.md"),
             "dashboard": str(out_path / "dashboard.html") if dashboard_generated else None,
+            "sample_report": str(out_path / "sample-report.html") if sample_report_generated else None,
             "sha256sums": str(sums_path),
         },
     }
@@ -733,6 +877,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--checkpoint-inventory", default=None, help="Checkpoint inventory JSON or directory.")
     p_build.add_argument("--quota-ledger", default=None, help="Quota JSONL or summary JSON.")
     p_build.add_argument("--ablation", default=None, help="Ablation summary JSON.")
+    p_build.add_argument("--samples", default=None, help="Treatment or latest sample diagnose JSON.")
+    p_build.add_argument("--baseline-samples", default=None, help="Baseline sample diagnose JSON.")
+    p_build.add_argument("--no-sample-html", action="store_true", help="Skip sample-report.html generation.")
     p_build.add_argument("--title", default=None, help="Custom report & dashboard title.")
     p_build.add_argument("--out-dir", type=Path, required=True, help="Output bundle directory.")
     p_build.add_argument("--no-dashboard", action="store_true", help="Skip dashboard.html generation.")
@@ -764,6 +911,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 checkpoint_inventory_path=args.checkpoint_inventory,
                 quota_ledger_path=args.quota_ledger,
                 ablation_path=args.ablation,
+                samples_path=args.samples,
+                baseline_samples_path=args.baseline_samples,
+                no_sample_html=args.no_sample_html,
                 title=args.title,
                 out_dir=args.out_dir,
                 no_dashboard=args.no_dashboard,
