@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -58,6 +59,7 @@ from scripts.colab_r4.quota_ledger import (  # noqa: E402
 from scripts.classical_eval.epoch_closeout_helpers import (  # noqa: E402
     CloseoutError as CloseoutError,
     EpochCloseoutError as EpochCloseoutError,
+    _is_finite_number,
     _is_strict_int,
     _strict_int,
     _loads_strict_json,
