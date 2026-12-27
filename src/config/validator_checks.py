@@ -1,17 +1,14 @@
 """Configuration validation checks and validator class."""
 
 import logging
-from src.config.schema import DatasetConfig, ExperimentConfig, ModelConfig, PretrainConfig, RLExperimentConfig, SFTConfig, TrainingConfig
-
 import os
-
 from pathlib import Path
-
 import sys
-
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
+
+from src.config.schema import DatasetConfig, ExperimentConfig, ModelConfig, PretrainConfig, RLExperimentConfig, SFTConfig, TrainingConfig
 
 try:
     from src.model_config import ModelArchitectureConfig
@@ -19,26 +16,9 @@ except ImportError:
     sys.path.insert(0, str(Path(__file__).parent.parent.parent))
     from src.model_config import ModelArchitectureConfig
 
-try:
-    from pydantic import ValidationError
-    HAS_PYDANTIC = True
-except ImportError:
-    HAS_PYDANTIC = False
-
-    class ValidationError(Exception):
-        """Fallback validation error when pydantic is not installed."""
-
-        def __init__(self, errors: Optional[List[Dict[str, Any]]] = None, message: str = "Validation failed"):
-            super().__init__(message)
-            self._errors = errors or [{"loc": (), "msg": message}]
-
-        def errors(self) -> List[Dict[str, Any]]:
-            return self._errors
+from src.config.validator import HAS_PYDANTIC, ValidationError
 
 logger = logging.getLogger("LingmaoMoyun.Validator")
-
-class ConfigValidationError(Exception):
-    """Configuration validation error."""
 
 def _validate_fallback_dict(config_dict: Dict[str, Any]) -> List[str]:
     """Perform schema-level type checks when pydantic is unavailable."""

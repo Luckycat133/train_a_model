@@ -44,11 +44,13 @@ def test_runtime_exception_identity_and_facade_reexports() -> None:
     from scripts.classical_eval import dashboard, dashboard_model, dashboard_render
     from scripts.classical_eval import epoch_closeout, epoch_closeout_helpers
     from scripts.colab_r4 import ablation_dry_run_report, ablation_dry_run_verify
+    from scripts.colab_r4 import checkpoint_inventory, checkpoint_inventory_io
 
     assert dashboard.DashboardError is dashboard_model.DashboardError is dashboard_render.DashboardError
     assert issubclass(dashboard_model.DashboardError, ValueError)
     assert epoch_closeout.EpochCloseoutError is epoch_closeout_helpers.EpochCloseoutError
     assert ablation_dry_run_report.DryRunReportError is ablation_dry_run_verify.DryRunReportError
+    assert checkpoint_inventory.CheckpointInventoryError is checkpoint_inventory_io.CheckpointInventoryError
     assert hasattr(dashboard, "SCHEMA_VERSION")
 
     # Real runtime smoke call on extracted helpers

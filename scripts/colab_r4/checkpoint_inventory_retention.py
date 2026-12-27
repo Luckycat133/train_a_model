@@ -1,5 +1,9 @@
 from __future__ import annotations
-from scripts.colab_r4.checkpoint_inventory_io import _analyze_receipts, _receipt_identity_key
+from scripts.colab_r4.checkpoint_inventory_io import (
+    CheckpointInventoryError,
+    _analyze_receipts,
+    _receipt_identity_key,
+)
 """Pure-stdlib cloud checkpoint inventory auditor, gap checker, and conservative retention planner.
 
 Provides deterministic audit reports (``t4-checkpoint-inventory-v1``), purely
@@ -28,15 +32,6 @@ RETENTION_PLAN_FORMAT = "t4-checkpoint-retention-plan-v1"
 
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _HEX32 = re.compile(r"[0-9a-f]{32}\Z")
-
-
-class CheckpointInventoryError(ValueError):
-    """Raised on usage, schema, or I/O errors during inventory operations."""
-
-    def __init__(self, code: str, message: str) -> None:
-        self.code = code
-        self.message = message
-        super().__init__(f"{code}: {message}")
 
 
 def _is_strict_int(value: Any) -> bool:

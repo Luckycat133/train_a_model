@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import json
 import re
 import sys
@@ -31,53 +30,16 @@ _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _HEX32 = re.compile(r"[0-9a-f]{32}\Z")
 
 
-class CheckpointInventoryError(ValueError):
-    """Raised on usage, schema, or I/O errors during inventory operations."""
-
-    def __init__(self, code: str, message: str) -> None:
-        self.code = code
-        self.message = message
-        super().__init__(f"{code}: {message}")
-
-
-def _is_strict_int(value: Any) -> bool:
-    return type(value) is int
-
-
-def _is_strict_bool(value: Any) -> bool:
-    return type(value) is bool
-
-
-def _is_hex64(value: Any) -> bool:
-    return isinstance(value, str) and bool(_HEX64.fullmatch(value))
-
-
-def _is_hex32(value: Any) -> bool:
-    return isinstance(value, str) and bool(_HEX32.fullmatch(value))
-
-
-def _is_non_empty_str(value: Any) -> bool:
-    return isinstance(value, str) and bool(value.strip())
-
-
-def _canonical_json_bytes(payload: Any) -> bytes:
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        ensure_ascii=False,
-        allow_nan=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-
-
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
 from scripts.colab_r4.checkpoint_inventory_io import (
+    CheckpointInventoryError,
     _analyze_receipts,
+    _canonical_json_bytes,
+    _is_hex64,
+    _is_strict_int,
     _load_receipts_json,
     _load_report_json,
     _make_finding,
+    _sha256_bytes,
     _validate_receipt_thresholds,
     _write_exclusive_atomic,
 )
@@ -277,7 +239,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def _emit_output(payload: Dict[str, Any], out_arg: Optional[str]) -> None:
     rendered = json.dumps(payload, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
     if out_arg:
-        _write_exclusive_atomic(Path(out_arg), rendered)
+        _write_exclusive_atomic(Path(out_arg), rendered.encode("utf-8"))
     else:
         sys.stdout.write(rendered)
 

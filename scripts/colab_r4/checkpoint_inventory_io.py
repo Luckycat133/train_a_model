@@ -447,21 +447,51 @@ def _analyze_receipts(
 
 
 def _write_exclusive_atomic(target_path: Path, data: bytes) -> None:
+    """Atomically write ``data`` to ``target_path``; fail if ``target_path`` exists."""
     import os
     import tempfile
 
+    if target_path.exists() or target_path.is_symlink():
+        raise CheckpointInventoryError(
+            "output-exists",
+            f"refusing to overwrite existing output file: {target_path}",
+        )
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f'.{target_path.name}.', suffix='.tmp', dir=str(target_path.parent))
-    tmp_path = Path(tmp_name)
+    tmp_path: Optional[Path] = None
     try:
-        with os.fdopen(fd, 'wb') as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(str(tmp_path), str(target_path))
-    except Exception:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".tmp_ckpt_inv_",
+            suffix=".json",
+            dir=str(target_path.parent),
+        )
+        tmp_path = Path(tmp_name)
         try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(tmp_path, target_path)
+        except FileExistsError as exc:
+            raise CheckpointInventoryError(
+                "output-exists",
+                f"refusing to overwrite existing output file: {target_path}",
+            ) from exc
+        os.unlink(tmp_path)
+        tmp_path = None
+    except CheckpointInventoryError:
         raise
+    except Exception as exc:
+        raise CheckpointInventoryError(
+            "io-error",
+            f"failed to write output atomically to {target_path}: {exc}",
+        ) from exc
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
