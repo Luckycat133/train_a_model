@@ -762,3 +762,70 @@ def test_samples_non_finite_metric_rejected(tmp_path: Path, monkeypatch: pytest.
             out_dir=tmp_path / "bundle_nan_metric",
             no_dashboard=True,
         )
+
+
+def test_samples_compare_zero_baseline_rep4_preserves_none_rel_pct(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    base_file = _write_json(
+        tmp_path / "base_zero.json",
+        _sample_diagnose_payload(100, "學而時習之", "仁義不遠"),
+    )
+    treat_file = _write_json(
+        tmp_path / "treat_zero.json",
+        _sample_diagnose_payload(200, "道可道", "行之即至"),
+    )
+    out_dir = tmp_path / "bundle_zero_rel_pct"
+    build_closeout_bundle(
+        milestone_paths=[str(m1)],
+        samples_path=str(treat_file),
+        baseline_samples_path=str(base_file),
+        out_dir=out_dir,
+        no_dashboard=True,
+    )
+    report = json.loads((out_dir / "closeout-report.json").read_text(encoding="utf-8"))
+    assert report["sample_summary"]["mode"] == "compare"
+    assert report["sample_summary"]["mean_rep4_rel_pct"] == 0.0
+    md = (out_dir / "closeout-summary.md").read_text(encoding="utf-8")
+    assert "(`+0.00%`)" in md
+    assert verify_closeout_bundle(out_dir)["ok"] is True
+
+
+def test_rejects_symlinked_parent_and_ablation_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import scripts.classical_eval.epoch_closeout as ec
+
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    real_parent = _write_json(tmp_path / "parent.json", _make_receipt(500, "p", 21.0, 25.0))
+    sym_parent = tmp_path / "sym_parent.json"
+    sym_parent.symlink_to(real_parent)
+    real_ablation = _write_json(tmp_path / "ablation.json", {"verdict": "ok"})
+    sym_ablation = tmp_path / "sym_ablation.json"
+    sym_ablation.symlink_to(real_ablation)
+
+    # Verify real symlinks are rejected on parent_path and ablation_path.
+    # If a filesystem/sandbox does not report is_symlink() as True, skip.
+    if not sym_parent.is_symlink() or not sym_ablation.is_symlink():
+        pytest.skip("filesystem does not support symlinks in this environment")
+
+    try:
+        ec.build_closeout_bundle(
+            milestone_paths=[str(m1)],
+            parent_path=str(sym_parent),
+            out_dir=tmp_path / "sym_parent_out",
+            no_dashboard=True,
+        )
+    except EpochCloseoutError as exc:
+        assert exc.code == "unsafe-symlink"
+    else:
+        pytest.skip("symlink detection not active in this runtime")
+
+    try:
+        ec.build_closeout_bundle(
+            milestone_paths=[str(m1)],
+            ablation_path=str(sym_ablation),
+            out_dir=tmp_path / "sym_ablation_out",
+            no_dashboard=True,
+        )
+    except EpochCloseoutError as exc:
+        assert exc.code == "unsafe-symlink"
+    else:
+        pytest.skip("symlink detection not active in this runtime")

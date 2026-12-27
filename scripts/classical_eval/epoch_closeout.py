@@ -390,23 +390,33 @@ def _load_sample_summary_and_html(
             )
             cmp_summary = cmp_report.get("summary", {})
             warnings = [str(w) for w in cmp_report.get("warnings", [])]
+            raw_rel_pct = cmp_summary.get("mean_rep4_rel_pct")
+            if raw_rel_pct is None:
+                mean_rep4_rel_pct: Optional[float] = None
+            else:
+                if not _is_finite_number(raw_rel_pct):
+                    raise EpochCloseoutError("samples-failed", "non-finite sample comparison relative delta")
+                mean_rep4_rel_pct = float(raw_rel_pct)
+            mean_rep4_delta = float(cmp_summary.get("mean_rep4_delta", 0.0))
+            mean_rep8_delta = float(cmp_summary.get("mean_rep8_delta", 0.0))
+            mean_distinct_4_delta = float(cmp_summary.get("mean_distinct_4_delta", 0.0))
+            if not (math.isfinite(mean_rep4_delta) and math.isfinite(mean_rep8_delta) and math.isfinite(mean_distinct_4_delta)):
+                raise EpochCloseoutError("samples-failed", "non-finite sample comparison delta")
             sample_summary: Dict[str, Any] = {
                 "mode": "compare",
                 "baseline_source": os.path.basename(cmp_report.get("baseline_source", baseline_source)),
                 "treatment_source": os.path.basename(cmp_report.get("treatment_source", treatment_source)),
                 "pair_count": _strict_int(cmp_summary.get("pair_count"), 0),
                 "matched_count": _strict_int(cmp_summary.get("matched_count"), 0),
-                "mean_rep4_delta": float(cmp_summary.get("mean_rep4_delta", 0.0)),
-                "mean_rep4_rel_pct": float(cmp_summary.get("mean_rep4_rel_pct", 0.0)),
-                "mean_rep8_delta": float(cmp_summary.get("mean_rep8_delta", 0.0)),
-                "mean_distinct_4_delta": float(cmp_summary.get("mean_distinct_4_delta", 0.0)),
+                "mean_rep4_delta": mean_rep4_delta,
+                "mean_rep4_rel_pct": mean_rep4_rel_pct,
+                "mean_rep8_delta": mean_rep8_delta,
+                "mean_distinct_4_delta": mean_distinct_4_delta,
                 "improved_rep4_prompts": _strict_int(cmp_summary.get("improved_rep4_prompts"), 0),
                 "regressed_rep4_prompts": _strict_int(cmp_summary.get("regressed_rep4_prompts"), 0),
                 "warnings": warnings,
                 "quality_passed": False,
             }
-            if not (math.isfinite(sample_summary["mean_rep4_delta"]) and math.isfinite(sample_summary["mean_rep4_rel_pct"]) and math.isfinite(sample_summary["mean_rep8_delta"]) and math.isfinite(sample_summary["mean_distinct_4_delta"])):
-                raise EpochCloseoutError("samples-failed", "non-finite sample comparison delta")
             html_text = None if no_sample_html else render_compare_html(cmp_report, title=f"{title} - Samples")
             return sample_summary, html_text
 
@@ -510,11 +520,13 @@ def _render_summary_markdown(report: Dict[str, Any]) -> str:
     if isinstance(sample_summary, dict):
         mode = sample_summary.get("mode")
         if mode == "compare":
+            rel_pct = sample_summary.get("mean_rep4_rel_pct")
+            rel_str = "N/A" if rel_pct is None else f"{float(rel_pct):+.2f}%"
             lines.extend(
                 [
                     f"- Mode: `compare` (`{sample_summary['baseline_source']}` vs `{sample_summary['treatment_source']}`)",
                     f"- Matched pairs: `{sample_summary['matched_count']}/{sample_summary['pair_count']}`",
-                    f"- Mean rep4 delta: `{sample_summary['mean_rep4_delta']:+.4f}` (`{sample_summary['mean_rep4_rel_pct']:+.2f}%`)",
+                    f"- Mean rep4 delta: `{sample_summary['mean_rep4_delta']:+.4f}` (`{rel_str}`)",
                     f"- Mean rep8 delta: `{sample_summary['mean_rep8_delta']:+.4f}`, Distinct-4 delta: `{sample_summary['mean_distinct_4_delta']:+.4f}`",
                     f"- Improved / Regressed prompts: `{sample_summary['improved_rep4_prompts']}` / `{sample_summary['regressed_rep4_prompts']}`",
                     f"- Warnings: `{len(sample_summary.get('warnings', []))}`",
