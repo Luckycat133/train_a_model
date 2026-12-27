@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import json
 import re
 import sys
@@ -65,38 +64,14 @@ _RESERVED_WORKSPACE_PATHS: Tuple[str, ...] = (
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 
 
-class DryRunReportError(ValueError):
-    """Structured error raised when dry-run report generation or verification fails."""
-
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        details: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        self.code = code
-        self.message = message
-        self.details = details or {}
-        super().__init__(f"{code}: {message}")
-
-
-def _canonical_json_bytes(payload: Any) -> bytes:
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        ensure_ascii=False,
-        allow_nan=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-
-
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def _is_hex64(value: Any) -> bool:
-    return isinstance(value, str) and bool(_HEX64.fullmatch(value))
+from scripts.colab_r4.ablation_dry_run_verify import (  # noqa: E402
+    DryRunReportError as DryRunReportError,
+    _canonical_json_bytes,
+    _sha256_bytes,
+    _is_hex64,
+    _strict_values_equal,
+    verify_dry_run_report,
+)
 
 
 def _load_json_object(path: Path, label: str) -> Dict[str, Any]:
@@ -140,20 +115,6 @@ def _write_exclusive_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as fh:
         fh.write(text)
-
-
-def _strict_values_equal(left: Any, right: Any) -> bool:
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, list):
-        return len(left) == len(right) and all(
-            _strict_values_equal(a, b) for a, b in zip(left, right)
-        )
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(
-            _strict_values_equal(left[k], right[k]) for k in left
-        )
-    return left == right
 
 
 def _extract_arm_plan_diff(
@@ -398,7 +359,6 @@ def build_ablation_dry_run_report(
 
 from scripts.colab_r4.ablation_dry_run_verify import (
     render_dry_run_markdown,
-    verify_dry_run_report,
 )
 
 def _build_parser() -> argparse.ArgumentParser:

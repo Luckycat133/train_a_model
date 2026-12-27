@@ -56,6 +56,8 @@ from scripts.colab_r4.quota_ledger import (  # noqa: E402
 )
 
 from scripts.classical_eval.epoch_closeout_helpers import (  # noqa: E402
+    CloseoutError as CloseoutError,
+    EpochCloseoutError as EpochCloseoutError,
     _is_strict_int,
     _strict_int,
     _loads_strict_json,
@@ -68,15 +70,6 @@ CLOSEOUT_SCHEMA_VERSION = "classical-epoch-closeout-v1"
 VERIFY_SCHEMA_VERSION = "classical-epoch-closeout-verify-v1"
 _SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 _CHUNK_SIZE = 65536
-
-
-class EpochCloseoutError(ValueError):
-    """Raised on invalid inputs, bundle errors, or I/O failures."""
-
-    def __init__(self, code: str, message: str) -> None:
-        self.code = code
-        self.message = message
-        super().__init__(f"{code}: {message}")
 
 
 def _discover_milestone_paths(entries: Sequence[str]) -> List[Path]:

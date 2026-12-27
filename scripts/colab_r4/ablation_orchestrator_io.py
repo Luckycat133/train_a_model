@@ -7,7 +7,7 @@ if str(_REPO_ROOT) not in sys.path: sys.path.insert(0, str(_REPO_ROOT))
 BUNDLE_FORMAT = "t4-ablation-bundle-v1"
 AUDIT_VERDICT_FORMAT = "t4-ablation-audit-v1"
 _RESERVED_WORKSPACE_PATHS = ("ablation-spec.json","control/stage-plan.json","treatment/stage-plan.json","commands.json","manifest.json","control/out","control/upload-journal","treatment/out","treatment/upload-journal")
-_SPEC_PARAM_KEYS = ("experiment_id","title","hypothesis","device","seed","max_steps","batch_size","lr","dataset_id","tokenizer_id","control_label","treatment_label","notes")
+_SPEC_PARAM_KEYS = frozenset({"file_id","sha256","fingerprint","updates","tokens","source_run_id","source_folder_id","control_run_id","control_folder_id","treatment_run_id","treatment_folder_id","budget_updates","han_local","unlikelihood_weight","epoch_window_shifts","allow_extra_window","data_identity","eval_seed","eval_batches","eval_every"})
 class AblationOrchestratorError(ValueError):
     """Structured error raised when ablation orchestration fails."""
 

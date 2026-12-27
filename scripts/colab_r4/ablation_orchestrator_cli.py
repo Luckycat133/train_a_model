@@ -121,7 +121,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def _collect_spec_kwargs(args: argparse.Namespace) -> Dict[str, Any]:
     if args.spec_params is not None:
         raw = _load_json_object(Path(args.spec_params), "spec_params")
-        unknown = sorted(set(raw.keys()) - _SPEC_PARAM_KEYS - set(ARMS))
+        unknown = sorted(set(raw.keys()) - set(_SPEC_PARAM_KEYS) - set(ARMS))
         if unknown:
             raise AblationOrchestratorError(
                 "invalid-spec-params",

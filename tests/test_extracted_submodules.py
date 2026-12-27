@@ -3,6 +3,8 @@
 import ast
 from pathlib import Path
 
+import pytest
+
 
 def test_extracted_config_modules_parse_and_export() -> None:
     for rel in ("src/config/templates.py", "src/config/validator_checks.py"):
@@ -32,6 +34,7 @@ def test_extracted_script_modules_parse() -> None:
 
 
 def test_config_templates_importable() -> None:
+    pytest.importorskip("pydantic")
     from src.config import templates
 
     assert hasattr(templates, "CONFIG_TEMPLATES") or hasattr(templates, "get_template") or len(dir(templates)) > 0
@@ -39,12 +42,18 @@ def test_config_templates_importable() -> None:
 
 def test_runtime_exception_identity_and_facade_reexports() -> None:
     from scripts.classical_eval import dashboard, dashboard_model, dashboard_render
-    from scripts.classical_eval import epoch_closeout
-    from scripts.colab_r4 import ablation_dry_run_report
+    from scripts.classical_eval import epoch_closeout, epoch_closeout_helpers
+    from scripts.colab_r4 import ablation_dry_run_report, ablation_dry_run_verify
 
     assert dashboard.DashboardError is dashboard_model.DashboardError is dashboard_render.DashboardError
     assert issubclass(dashboard_model.DashboardError, ValueError)
-    assert hasattr(epoch_closeout, "EpochCloseoutError")
-    assert hasattr(ablation_dry_run_report, "DryRunReportError")
+    assert epoch_closeout.EpochCloseoutError is epoch_closeout_helpers.EpochCloseoutError
+    assert ablation_dry_run_report.DryRunReportError is ablation_dry_run_verify.DryRunReportError
     assert hasattr(dashboard, "SCHEMA_VERSION")
+
+    # Real runtime smoke call on extracted helpers
+    assert epoch_closeout_helpers._is_strict_int(42)
+    assert not epoch_closeout_helpers._is_strict_int(True)
+    assert ablation_dry_run_verify._is_hex64("0" * 64)
+    assert not ablation_dry_run_verify._is_hex64("not-hex")
 
