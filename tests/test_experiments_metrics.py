@@ -38,24 +38,28 @@ from src.experiments.logger import (
     MetricsHistory,
 )
 
+@pytest.fixture
 def temp_experiment_dir():
     """创建临时实验目录。"""
     temp_dir = tempfile.mkdtemp(prefix="test_experiments_")
     yield temp_dir
     shutil.rmtree(temp_dir, ignore_errors=True)
 
+@pytest.fixture
 def temp_config_dir():
     """创建临时配置目录。"""
     temp_dir = tempfile.mkdtemp(prefix="test_configs_")
     yield temp_dir
     shutil.rmtree(temp_dir, ignore_errors=True)
 
+@pytest.fixture
 def temp_log_dir():
     """创建临时日志目录。"""
     temp_dir = tempfile.mkdtemp(prefix="test_logs_")
     yield temp_dir
     shutil.rmtree(temp_dir, ignore_errors=True)
 
+@pytest.fixture
 def sample_config():
     """示例配置。"""
     return {
@@ -256,6 +260,14 @@ def test_tracker_preserves_unindexed_run_directory(tmp_path, monkeypatch):
     assert orphan.joinpath("config.json").read_bytes() == b'{"epochs": 99}'
     assert json.loads((tmp_path / run.experiment_id / "config.json").read_bytes()) == {"epochs": 1}
 
+@pytest.mark.parametrize("original", [
+    b'{"experiments":[',                       # truncated JSON
+    b'{"experiments":{}}',                     # a mapping is not a row list
+    b'{"unrelated":[]}',                       # wrong top-level contract
+    b'{"experiments":[{"experiment_id":"old","name":"keep","config":{}},{"broken":1}]}',
+    b'{"experiments":[{"experiment_id":"x","name":"first","config":{}},'
+    b'{"experiment_id":"x","name":"second","config":{}}]}',
+])
 def test_tracker_rejects_unreadable_index_without_overwrite(tmp_path, original):
     index = tmp_path / "experiments_index.json"
     index.write_bytes(original)
@@ -293,6 +305,7 @@ else:
         check=True,
     )
 
+@pytest.mark.parametrize("has_index", [True, False])
 def test_tracker_index_partial_write_does_not_publish(tmp_path, monkeypatch, has_index):
     tracker = ExperimentTracker(str(tmp_path))
     index = tmp_path / "experiments_index.json"

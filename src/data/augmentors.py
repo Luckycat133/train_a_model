@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Dict, List, Optional, Union
 from collections import defaultdict
 
-from src.data.text_augmentors import BackTranslationAugmentor as BackTranslationAugmentor
 from src.logger import get_logger
 
 logger = get_logger("LingmaoMoyun.Augmentor")
@@ -464,8 +463,9 @@ class SwapAugmentor:
         return "".join(words)
 
 from src.data.text_augmentors import (
+    BackTranslationAugmentor as BackTranslationAugmentor,
     TextAugmentor,
-)
+)  # noqa: E402
 
 if __name__ == "__main__":
     import argparse

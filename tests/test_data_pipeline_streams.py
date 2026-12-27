@@ -473,6 +473,7 @@ class TestIntegration:
         for path in [jsonl_path, json_path, txt_path]:
             os.unlink(path)
 
+@pytest.mark.parametrize("mode", ["category", "random"])
 def test_wiki_download_selects_requested_source_and_limit(tmp_path, monkeypatch, mode):
     from src.data.downloaders import WikiDownloader
 
@@ -497,6 +498,7 @@ def test_wiki_download_selects_requested_source_and_limit(tmp_path, monkeypatch,
     rows = (tmp_path / f"wiki_en_{source}.jsonl").read_text().splitlines()
     assert [json.loads(row)["title"] for row in rows] == ["0", "1"]
 
+@pytest.mark.parametrize("mode", ["category", "random"])
 def test_wiki_zero_page_limit_makes_no_request(tmp_path, monkeypatch, mode):
     from src.data.downloaders import WikiDownloader
 
@@ -509,6 +511,16 @@ def test_wiki_zero_page_limit_makes_no_request(tmp_path, monkeypatch, mode):
     assert stats["total_downloaded"] == 0
     assert next(tmp_path.glob("*.jsonl")).read_bytes() == b""
 
+@pytest.mark.parametrize(
+    ("kind", "limit", "expected_files", "expected_dynasties"),
+    [
+        ("all", 3, ["tang.json", "song.json"], ["唐", "唐", "宋"]),
+        ("tang", 1, ["tang.json"], ["唐"]),
+        ("song", 1, ["song.json"], ["宋"]),
+        ("all", 0, [], []),
+        ("song", None, ["song.json"], ["宋", "宋"]),
+    ],
+)
 def test_poetry_download_limits_requests_and_output(
     tmp_path, monkeypatch, kind, limit, expected_files, expected_dynasties
 ):

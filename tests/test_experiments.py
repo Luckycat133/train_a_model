@@ -33,24 +33,28 @@ from src.experiments.config_manager import (
 )
 
 
+@pytest.fixture
 def temp_experiment_dir():
     """创建临时实验目录。"""
     temp_dir = tempfile.mkdtemp(prefix="test_experiments_")
     yield temp_dir
     shutil.rmtree(temp_dir, ignore_errors=True)
 
+@pytest.fixture
 def temp_config_dir():
     """创建临时配置目录。"""
     temp_dir = tempfile.mkdtemp(prefix="test_configs_")
     yield temp_dir
     shutil.rmtree(temp_dir, ignore_errors=True)
 
+@pytest.fixture
 def temp_log_dir():
     """创建临时日志目录。"""
     temp_dir = tempfile.mkdtemp(prefix="test_logs_")
     yield temp_dir
     shutil.rmtree(temp_dir, ignore_errors=True)
 
+@pytest.fixture
 def sample_config():
     """示例配置。"""
     return {
