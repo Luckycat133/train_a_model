@@ -462,10 +462,17 @@ class SwapAugmentor:
 
         return "".join(words)
 
-from src.data.text_augmentors import (
-    BackTranslationAugmentor as BackTranslationAugmentor,
-    TextAugmentor,
-)  # noqa: E402
+def __getattr__(name: str):
+    """Lazily import optional text augmentors to avoid circular imports."""
+    if name == "BackTranslationAugmentor":
+        from src.data.text_augmentors import BackTranslationAugmentor
+
+        return BackTranslationAugmentor
+    if name == "TextAugmentor":
+        from src.data.text_augmentors import TextAugmentor
+
+        return TextAugmentor
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 if __name__ == "__main__":
     import argparse
@@ -483,6 +490,8 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, help="随机种子")
 
     args = parser.parse_args()
+
+    from src.data.text_augmentors import TextAugmentor
 
     augmentor = TextAugmentor(
         enable_synonym=args.enable_synonym,

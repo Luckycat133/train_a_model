@@ -5,7 +5,7 @@
 [![Version](https://img.shields.io/badge/version-0.10.35-10b981.svg)](./CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-38bdf8.svg)](./pyproject.toml)
 [![Ops%2FEval%20Deps](https://img.shields.io/badge/ops%20%26%20eval%20deps-0%20external%20(pure%20stdlib)-f59e0b.svg)](./pyproject.toml)
-[![Offline%20Tests](https://img.shields.io/badge/offline%20tests-620%2B%20passing-10b981.svg)](./tests/)
+[![Offline%20Tests](https://img.shields.io/badge/offline%20tests-1%2C750%2B%20passing-10b981.svg)](./tests/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-64748b.svg)](./LICENSE)
 
 **面向古文 126M 从零预训练（From-Scratch Pretraining）的开源实验平台，以及零外部依赖、毫秒级响应的可复现训练运维、双域评测与交互可视化工具套件。**
