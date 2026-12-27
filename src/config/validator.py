@@ -5,11 +5,17 @@ supporting multiple training modes: pretraining, SFT, and RL.
 """
 
 import copy
+
 import logging
+
 import os
+
 from pathlib import Path
+
 import sys
+
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
 import yaml
 
 try:
@@ -33,7 +39,6 @@ except ImportError:
 
         def errors(self) -> List[Dict[str, Any]]:
             return self._errors
-
 
 def _make_fallback_schema_class(
     name: str,
@@ -117,7 +122,6 @@ def _make_fallback_schema_class(
     _FallbackConfig.__name__ = name
     _FallbackConfig.__qualname__ = name
     return _FallbackConfig
-
 
 try:
     from src.config._defaults import (
@@ -348,10 +352,8 @@ except ImportError:
 
 logger = logging.getLogger("LingmaoMoyun.Validator")
 
-
 class ConfigValidationError(Exception):
     """Configuration validation error."""
-
 
 def _validate_fallback_dict(config_dict: Dict[str, Any]) -> List[str]:
     """Perform schema-level type checks when pydantic is unavailable."""
@@ -381,7 +383,6 @@ def _validate_fallback_dict(config_dict: Dict[str, Any]) -> List[str]:
         elif type(nh) is int and (kv > nh or nh % kv != 0):
             errors.append(f"model.num_kv_heads: ({kv}) must divide nhead ({nh}) and not exceed it")
     return errors
-
 
 class ConfigValidator:
     """Validator for configuration files and parameters."""
@@ -685,7 +686,6 @@ class ConfigValidator:
 
         return not has_warnings, config, warnings
 
-
 def load_and_validate_config(
     config_path: str,
     experiment_type: Optional[str] = None,
@@ -701,161 +701,6 @@ def load_and_validate_config(
 
     return validator.validate_complete(config_dict, experiment_type)
 
-
-def create_config_template(
-    output_path: str,
-    experiment_type: str = "pretrain",
-) -> bool:
-    """Create a configuration template file."""
-    templates = {
-        "pretrain": {
-            "experiment_type": "pretrain",
-            "experiment_name": "pretrain_baseline",
-            "seed": 42,
-            "model": {
-                "d_model": 768,
-                "nhead": 12,
-                "num_layers": 12,
-                "dim_feedforward": 3072,
-                "dropout": 0.1,
-                "max_len": 1024,
-                "vocab_size": 50000,
-                "mode": "modern",
-            },
-            "training": {
-                "context_length": 512,
-                "batch_size": 8,
-                "learning_rate": 5e-5,
-                "epochs": 10,
-                "accumulation_steps": 4,
-                "max_grad_norm": 1.0,
-                "weight_decay": 0.01,
-                "warmup_steps": 1000,
-                "total_training_steps": 10000,
-            },
-            "dataset": {
-                "stride": 256,
-                "train_file": "dataset/train.txt",
-                "test_file": "dataset/test.txt",
-            },
-            "tokenizer": {
-                "path": "tokenizer.json",
-                "vocab_size": 16000,
-            },
-            "paths": {
-                "model_save_dir": "model_weights",
-                "log_dir": "logs",
-            },
-        },
-        "sft": {
-            "experiment_type": "sft",
-            "experiment_name": "sft_baseline",
-            "seed": 42,
-            "model": {
-                "d_model": 512,
-                "nhead": 8,
-                "num_layers": 6,
-                "dim_feedforward": 2048,
-                "dropout": 0.05,
-                "max_len": 512,
-                "vocab_size": 50000,
-                "mode": "modern",
-            },
-            "training": {
-                "context_length": 256,
-                "batch_size": 16,
-                "learning_rate": 2e-5,
-                "epochs": 3,
-                "accumulation_steps": 2,
-                "max_grad_norm": 1.0,
-                "weight_decay": 0.01,
-                "warmup_steps": 100,
-                "total_training_steps": 1000,
-                "label_smoothing": 0.05,
-            },
-            "dataset": {
-                "stride": 256,
-                "train_file": "dataset/sft_train.jsonl",
-                "val_file": "dataset/sft_val.jsonl",
-            },
-            "tokenizer": {
-                "path": "tokenizer.json",
-                "vocab_size": 16000,
-            },
-            "paths": {
-                "model_save_dir": "model_weights/sft",
-                "log_dir": "logs/sft",
-            },
-        },
-        "rl": {
-            "experiment_type": "rl",
-            "experiment_name": "rl_baseline",
-            "seed": 42,
-            "model": {
-                "d_model": 512,
-                "nhead": 8,
-                "num_layers": 6,
-                "dim_feedforward": 2048,
-                "dropout": 0.0,
-                "max_len": 512,
-                "vocab_size": 50000,
-                "mode": "modern",
-            },
-            "training": {
-                "context_length": 256,
-                "batch_size": 4,
-                "learning_rate": 1e-5,
-                "epochs": 10,
-                "accumulation_steps": 8,
-                "max_grad_norm": 1.0,
-                "weight_decay": 0.01,
-            },
-            "dataset": {
-                "train_file": "dataset/rl_train.jsonl",
-            },
-            "rl": {
-                "reward_scale": 1.0,
-                "kl_coef": 0.1,
-                "gamma": 0.99,
-                "lam": 0.95,
-                "clip_range": 0.2,
-                "entropy_coef": 0.01,
-                "ppo_epochs": 4,
-                "mini_batch_size": 4,
-            },
-            "tokenizer": {
-                "path": "tokenizer.json",
-                "vocab_size": 16000,
-            },
-            "paths": {
-                "model_save_dir": "model_weights/rl",
-                "log_dir": "logs/rl",
-            },
-        },
-    }
-
-    template = templates.get(experiment_type.lower())
-
-    if template is None:
-        logger.error(f"Unknown experiment type: {experiment_type}")
-        return False
-
-    try:
-        output_dir = os.path.dirname(output_path)
-        if output_dir and not os.path.exists(output_dir):
-            os.makedirs(output_dir, exist_ok=True)
-
-        with open(output_path, 'w', encoding='utf-8') as f:
-            yaml.dump(template, f, default_flow_style=False, allow_unicode=True)
-
-        logger.info(f"Template saved to {output_path}")
-        return True
-
-    except Exception as e:
-        logger.error(f"Failed to save template: {e}")
-        return False
-
-
 if __name__ == "__main__":
     import argparse
 
@@ -870,6 +715,7 @@ if __name__ == "__main__":
 
     cli_args = parser.parse_args()
 
+    from src.config.templates import create_config_template
     if cli_args.create_template:
         success = create_config_template(cli_args.output, cli_args.create_template)
         sys.exit(0 if success else 1)
@@ -897,3 +743,4 @@ if __name__ == "__main__":
         sys.exit(0 if valid else 1)
 
     parser.print_help()
+

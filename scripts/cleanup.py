@@ -1,6 +1,3 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
 """
 灵猫墨韵系统清理脚本
 用于定期清理大型临时文件、日志文件和不必要的数据文件，保持项目体积合理
@@ -254,56 +251,11 @@ def safe_rename(src: Path, dst: Path) -> None:
         raise FileExistsError(f"目标文件已存在，拒绝覆盖: {dst}")
     os.replace(validated_src, validated_dst)
 
-def cleanup_temp_files(min_size_mb=100, dry_run=False, force=False):
-    """清理临时文件"""
-    temp_patterns = [
-        "temp_corpus.txt",
-        "**/temp_*.*",
-        "**/*.tmp",
-        "**/*.bak",
-        "**/~*",
-        "**/*_backup_*"
-    ]
-    
-    cleaned_size = 0
-    count = 0
-    
-    for pattern in temp_patterns:
-        pattern_path = PROJECT_ROOT  # 从项目根目录开始
-        # 将glob模式拆分成路径和文件模式
-        if "/" in pattern:
-            path_parts = pattern.split("/")
-            pattern_str = path_parts[-1]
-            pattern_path = PROJECT_ROOT / "/".join(path_parts[:-1])
-        else:
-            pattern_str = pattern
-            
-        for file in pattern_path.glob(pattern_str):
-            if not file.is_file():
-                continue
-                
-            # 安全检查
-            if not is_safe_path(file):
-                logger.warning(f"跳过不安全路径的文件: {file}")
-                continue
-                
-            if not is_safe_to_delete(file) and not force:
-                logger.warning(f"跳过保护文件: {file}")
-                continue
-                
-            size = file.stat().st_size
-            if size > min_size_mb * 1024 * 1024:  # 转换为字节
-                logger.info(f"找到大型临时文件: {file} ({format_size(size)})")
-                if not dry_run:
-                    try:
-                        safe_unlink(file)
-                        logger.info(f"已删除: {file}")
-                        cleaned_size += size
-                        count += 1
-                    except Exception as e:
-                        logger.error(f"删除 {file} 时出错: {e}")
-    
-    return count, cleaned_size
+from scripts.cleanup_actions import (
+    cleanup_large_logs,
+    cleanup_merged_data,
+    cleanup_temp_files,
+)
 
 def organize_logs(dry_run=False):
     """整理日志文件 - 移动日志文件到对应的子目录"""
@@ -346,147 +298,6 @@ def organize_logs(dry_run=False):
                             logger.error(f"移动文件 {file_path} 时出错: {e}")
     
     return moved_count
-
-def cleanup_large_logs(max_log_size_mb=50, log_keep_count=5, dry_run=False):
-    """清理大型日志文件，只保留最近的几个"""
-    logs_dir = validate_path(PROJECT_ROOT / "logs")
-    if not logs_dir.exists():
-        logger.info("日志目录不存在")
-        return 0, 0
-    
-    cleaned_size = 0
-    count = 0
-    
-    # 先整理日志文件
-    organize_logs(dry_run)
-    
-    # 按子目录分组处理日志
-    for subdir in logs_dir.glob("**/"):
-        if not subdir.is_dir() or subdir.is_symlink():
-            continue
-
-        log_files = [p for p in subdir.glob("*.log") if not p.is_symlink() and p.is_file()]
-        # 先处理大型日志
-        for log_file in log_files:
-            if not is_safe_path(log_file):
-                continue
-            try:
-                st = log_file.lstat()
-                if not os.path.isfile(log_file) or st.st_nlink != 1:
-                    continue
-                size = st.st_size
-            except OSError:
-                continue
-            if size > max_log_size_mb * 1024 * 1024:
-                logger.info(f"找到大型日志文件: {log_file} ({format_size(size)})")
-                if not dry_run:
-                    try:
-                        safe_unlink(log_file)
-                        logger.info(f"已删除: {log_file}")
-                        cleaned_size += size
-                        count += 1
-                    except Exception as e:
-                        logger.error(f"删除 {log_file} 时出错: {e}")
-
-        # 然后只保留最近的几个日志文件
-        remaining = [p for p in subdir.glob("*.log") if not p.is_symlink() and p.is_file()]
-        if len(remaining) > log_keep_count:
-            def _safe_mtime(p: Path) -> float:
-                try:
-                    return p.lstat().st_mtime
-                except OSError:
-                    return 0.0
-            remaining.sort(key=_safe_mtime, reverse=True)
-            for log_file in remaining[log_keep_count:]:
-                if not is_safe_path(log_file):
-                    continue
-                try:
-                    st = log_file.lstat()
-                    size = st.st_size
-                except OSError:
-                    continue
-                logger.info(f"删除旧日志文件: {log_file} ({format_size(size)})")
-                if not dry_run:
-                    try:
-                        safe_unlink(log_file)
-                        logger.info(f"已删除: {log_file}")
-                        cleaned_size += size
-                        count += 1
-                    except Exception as e:
-                        logger.error(f"删除 {log_file} 时出错: {e}")
-    
-    return count, cleaned_size
-
-def cleanup_merged_data(dry_run=False, force=False):
-    """清理已合并的数据文件（这些文件可以从原始文件重新生成）
-    
-    主要作用：
-    - 保留必要的训练文件：train_data_train.jsonl, train_data_test.jsonl, train_data_gen.jsonl
-    - 删除可重新生成的合并文件：train_data.jsonl
-    - 保证模型训练、验证和评估所需的数据完整性
-    """
-    dataset_dir = validate_path(PROJECT_ROOT / "dataset")
-    if not dataset_dir.exists():
-        logger.info("数据集目录不存在")
-        return 0, 0
-    
-    # 需要保留的核心数据文件
-    core_files = [
-        "train_data_train.jsonl",  # 训练数据
-        "train_data_test.jsonl",   # 测试/验证数据
-        "train_data_gen.jsonl"     # 生成测试数据
-    ]
-    
-    # 可以删除的合并文件
-    merged_files = [
-        "train_data.jsonl"         # 合并文件，可以从上述三个文件重新生成
-    ]
-    
-    # 检查核心文件是否存在
-    missing_files = []
-    for core_file in core_files:
-        if not (dataset_dir / core_file).exists():
-            missing_files.append(core_file)
-    
-    if missing_files and not force:
-        logger.warning(f"警告：以下核心数据文件不存在: {', '.join(missing_files)}")
-        logger.warning("为确保数据完整性，不会删除合并文件。使用--force选项可强制删除。")
-        return 0, 0
-    
-    cleaned_size = 0
-    count = 0
-    
-    for file_name in merged_files:
-        file_path = dataset_dir / file_name
-        if file_path.exists():
-            if not is_safe_path(file_path):
-                continue
-                
-            size = file_path.stat().st_size
-            
-            if not missing_files or force:
-                logger.info(f"找到合并数据文件: {file_path} ({format_size(size)})")
-                if not dry_run:
-                    try:
-                        safe_unlink(file_path)
-                        logger.info(f"已删除: {file_path} - 此文件可从核心训练文件重新生成")
-                        cleaned_size += size
-                        count += 1
-                    except Exception as e:
-                        logger.error(f"删除 {file_path} 时出错: {e}")
-            else:
-                logger.warning(f"跳过删除合并文件 {file_path}，因为需要保留完整的训练数据")
-    
-    # 显示保留的核心文件信息
-    if count > 0 or not missing_files:
-        logger.info("已保留以下核心训练数据文件:")
-        for core_file in core_files:
-            core_path = dataset_dir / core_file
-            if core_path.exists():
-                size = core_path.stat().st_size
-                logger.info(f"  - {core_file} ({format_size(size)})")
-    
-    return count, cleaned_size
 
 def cleanup_pycache(dry_run=False):
     """清理所有__pycache__目录"""
