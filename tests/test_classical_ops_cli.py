@@ -117,18 +117,29 @@ def test_demo_json_and_artifact_generation(tmp_path: Path, capsys: pytest.Captur
     assert payload["beats_parent_both"] is True
     assert payload["retention_dry_run"] is True
     assert payload["total_elapsed_ms"] >= 0.0
-    assert len(payload["stages"]) == 5
+    assert len(payload["stages"]) == 6
+    assert payload["stages"][-1]["stage"] == "sample_inspector"
 
     for key in (
         "stage_trajectory",
         "milestone_comparison",
         "checkpoint_inventory",
         "retention_plan",
+        "sample_comparison",
     ):
         artifact_path = Path(payload["artifacts"][key])
         assert artifact_path.exists()
         data = json.loads(artifact_path.read_text(encoding="utf-8"))
         assert data["quality_passed"] is False
+
+    report_path = Path(payload["sample_report_path"])
+    assert report_path == Path(payload["artifacts"]["sample_report_html"])
+    assert report_path.is_file()
+    report_html = report_path.read_text(encoding="utf-8")
+    assert len(report_html) > 0
+    assert "http://" not in report_html and "https://" not in report_html
+    assert "<mark" in report_html
+    assert "quality_passed: false" in report_html
 
     quota_path = Path(payload["artifacts"]["quota_summary"])
     assert quota_path.exists()

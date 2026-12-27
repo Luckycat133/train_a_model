@@ -306,11 +306,45 @@ def _build_synthetic_fixtures() -> Dict[str, Any]:
             }
         )
 
+    sample_baseline: Dict[str, Any] = {
+        "updates": 13056,
+        "samples": [
+            {
+                "prompt": "春山晚望",
+                "continuation": "春山晚望，煙嵐四起，煙嵐四起，孤帆遠影沒青冥。",
+                "ended_eos": True,
+            },
+            {
+                "prompt": "秋江夜泊",
+                "continuation": "秋江夜泊，霜風吹竹，霜風吹竹，寒鐘遙度古渡頭。",
+                "ended_eos": True,
+            },
+        ],
+    }
+
+    sample_treatment: Dict[str, Any] = {
+        "updates": 13056,
+        "samples": [
+            {
+                "prompt": "春山晚望",
+                "continuation": "春山晚望，煙嵐四起，歸鳥穿林入暮雲，孤帆遠影沒青冥。",
+                "ended_eos": True,
+            },
+            {
+                "prompt": "秋江夜泊",
+                "continuation": "秋江夜泊，霜風吹竹，漁火明滅映沙洲，寒鐘遙度古渡頭。",
+                "ended_eos": True,
+            },
+        ],
+    }
+
     return {
         "quota_events": quota_events,
         "milestones": milestones,
         "parent_receipt": parent_receipt,
         "inventory_receipts": inventory_receipts,
+        "sample_baseline": sample_baseline,
+        "sample_treatment": sample_treatment,
     }
 
 
@@ -458,6 +492,47 @@ def run_demo(
         }
     )
 
+    # 6. Classical Chinese sample repetition comparison & HTML report (optional fallback)
+    t0 = time.perf_counter()
+    sample_cmp: Optional[Dict[str, Any]] = None
+    sample_html: Optional[str] = None
+    sample_inspector_mod: Optional[Any] = None
+    sample_ok = False
+    sample_detail = "status=not_available"
+    try:
+        sample_inspector_mod = importlib.import_module("scripts.classical_eval.sample_inspector")
+        if hasattr(sample_inspector_mod, "compare_payloads") and hasattr(
+            sample_inspector_mod, "render_compare_html"
+        ):
+            sample_cmp = sample_inspector_mod.compare_payloads(
+                fixtures["sample_baseline"],
+                "synth_baseline.json",
+                fixtures["sample_treatment"],
+                "synth_treatment.json",
+                baseline_label="synth-baseline",
+                treatment_label="synth-treatment",
+            )
+            sample_html = sample_inspector_mod.render_compare_html(
+                sample_cmp,
+                title="Lingmao Moyun · Synthetic Sample Comparison",
+            )
+            rep4_delta = sample_cmp["summary"]["mean_rep4_delta"]
+            html_bytes = len(sample_html.encode("utf-8"))
+            sample_ok = sample_cmp.get("quality_passed") is False and html_bytes > 0
+            sample_detail = f"rep4_delta={rep4_delta:+.4f} html_bytes={html_bytes}"
+    except Exception:
+        sample_ok = False
+        sample_detail = "status=not_available"
+    stages.append(
+        {
+            "stage": "sample_inspector",
+            "name": "6. sample_inspector",
+            "ok": sample_ok,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "detail": sample_detail,
+        }
+    )
+
     if out_dir is not None:
         out_path = Path(out_dir)
         artifacts["quota_summary"] = str(_atomic_write_json(out_path / "quota_summary.json", quota_summary))
@@ -473,6 +548,32 @@ def run_demo(
             dash_path = out_path / "dashboard.html"
             dash_mod.write_dashboard(dashboard_html, dash_path, overwrite=True)
             artifacts["dashboard_html"] = str(dash_path)
+        if sample_cmp is not None:
+            artifacts["sample_comparison"] = str(
+                _atomic_write_json(out_path / "sample_comparison.json", sample_cmp)
+            )
+        if sample_html is not None:
+            report_path = out_path / "sample_report.html"
+            if sample_inspector_mod is not None and hasattr(sample_inspector_mod, "_atomic_write_text"):
+                sample_inspector_mod._atomic_write_text(str(report_path), sample_html)
+            else:
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=".sample_report.", suffix=".tmp", dir=str(out_path)
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(sample_html)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp_path, report_path)
+                except Exception:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+            artifacts["sample_report_html"] = str(report_path)
 
     total_ms = round((time.perf_counter() - total_t0) * 1000.0, 2)
     all_ok = all(bool(s.get("ok")) for s in stages)
@@ -488,6 +589,7 @@ def run_demo(
         "elapsed_ms": total_ms,
         "out_dir": str(out_dir) if out_dir is not None else None,
         "dashboard_path": artifacts.get("dashboard_html"),
+        "sample_report_path": artifacts.get("sample_report_html"),
         "artifacts": artifacts,
         "cross_runtime_reference": cmp_report["cross_runtime_reference"],
         "beats_parent_both": beats_both,
