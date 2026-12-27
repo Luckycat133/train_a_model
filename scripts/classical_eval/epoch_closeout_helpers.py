@@ -12,11 +12,21 @@ from pathlib import Path
 from typing import Any, Dict
 
 
-class _CloseoutHelperError(ValueError):
+class CloseoutError(ValueError):
+    """Raised when epoch closeout bundling or verification fails."""
+
     def __init__(self, code: str, message: str) -> None:
         self.code = code
         self.message = message
         super().__init__(f"{code}: {message}")
+
+
+EpochCloseoutError = CloseoutError
+
+
+def _is_strict_int(value: Any) -> bool:
+    return type(value) is int
+
 
 def _is_strict_int(value: Any) -> bool:
     return type(value) is int
@@ -121,8 +131,8 @@ def _load_json_object(path: Path, label: str) -> Dict[str, Any]:
         raw = path.read_text(encoding="utf-8")
         data = _loads_strict_json(raw)
     except Exception as exc:
-        raise _CloseoutHelperError("invalid-json", f"failed to read {label} from {path}: {exc}") from exc
+        raise EpochCloseoutError("invalid-json", f"failed to read {label} from {path}: {exc}") from exc
     if not isinstance(data, dict):
-        raise _CloseoutHelperError("invalid-json", f"{label} at {path} must be a JSON object")
+        raise EpochCloseoutError("invalid-json", f"{label} at {path} must be a JSON object")
     return data
 

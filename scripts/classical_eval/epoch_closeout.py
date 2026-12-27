@@ -31,6 +31,13 @@ from scripts.classical_eval.milestone_comparator import (  # noqa: E402
     compare_milestones,
     load_receipt_file,
 )
+from scripts.classical_eval.sample_inspector import (
+    compare_payloads as compare_payloads,
+    inspect_payload as inspect_payload,
+    load_sample_payload as load_sample_payload,
+    render_compare_html as render_compare_html,
+    render_inspect_html as render_inspect_html,
+)
 from scripts.classical_eval.stage_trajectory import (  # noqa: E402
     StageTrajectoryError,
     compare_stage_trajectory,
@@ -49,6 +56,7 @@ from scripts.colab_r4.quota_ledger import (  # noqa: E402
 )
 
 from scripts.classical_eval.epoch_closeout_helpers import (  # noqa: E402
+    _is_strict_int,
     _strict_int,
     _loads_strict_json,
     _sha256_file,
@@ -69,24 +77,6 @@ class EpochCloseoutError(ValueError):
         self.code = code
         self.message = message
         super().__init__(f"{code}: {message}")
-
-
-def _is_strict_int(value: Any) -> bool:
-    return type(value) is int
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def _discover_milestone_paths(entries: Sequence[str]) -> List[Path]:

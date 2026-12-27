@@ -42,10 +42,8 @@ _LIGHT_PALETTE = {
 }
 
 
-class DashboardError(ValueError):
-    """Raised when dashboard model construction, rendering, or I/O fails."""
-
 from scripts.classical_eval.dashboard_model import (
+    DashboardError,
     _escape_json_for_script,
     _is_finite_number,
 )

@@ -1,6 +1,6 @@
 from __future__ import annotations
 from .ablation_orchestrator_io import _SPEC_PARAM_KEYS
-from .ablation_runner import VALID_DEVICES
+from .ablation_runner import ARMS, VALID_DEVICES
 from scripts.colab_r4.ablation_orchestrator_io import _load_json_object
 import argparse, json, sys
 from pathlib import Path
@@ -121,7 +121,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def _collect_spec_kwargs(args: argparse.Namespace) -> Dict[str, Any]:
     if args.spec_params is not None:
         raw = _load_json_object(Path(args.spec_params), "spec_params")
-        unknown = sorted(set(raw.keys()) - _SPEC_PARAM_KEYS)
+        unknown = sorted(set(raw.keys()) - _SPEC_PARAM_KEYS - set(ARMS))
         if unknown:
             raise AblationOrchestratorError(
                 "invalid-spec-params",

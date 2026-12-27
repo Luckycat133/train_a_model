@@ -16,49 +16,18 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
 
-from scripts.classical_eval.milestone_comparator import (
-    MilestoneComparatorError,
-    compare_milestones,
-    load_receipt_file,
-)
-
-SCHEMA_VERSION = "classical-dashboard-v1"
-
-_DARK_PALETTE = {
-    "bg": "#0b1018",
-    "surface": "#121a26",
-    "surface_alt": "#182232",
-    "text": "#e6edf7",
-    "muted": "#9fb0c7",
-    "border": "#263449",
-    "jade": "#10b981",
-    "gold": "#f59e0b",
-    "rose": "#f43f5e",
-    "cyan": "#38bdf8",
-}
-
-_LIGHT_PALETTE = {
-    "bg": "#f4f7fb",
-    "surface": "#ffffff",
-    "surface_alt": "#eef3f9",
-    "text": "#0f172a",
-    "muted": "#475569",
-    "border": "#cbd5e1",
-    "jade": "#059669",
-    "gold": "#d97706",
-    "rose": "#e11d48",
-    "cyan": "#0284c7",
-}
-
-
-class DashboardError(ValueError):
-    """Raised when dashboard model construction, rendering, or I/O fails."""
-
 from scripts.classical_eval.dashboard_model import (
+    DashboardError,
+    SCHEMA_VERSION as SCHEMA_VERSION,
     build_dashboard_model,
 )
 from scripts.classical_eval.dashboard_render import (
     render_dashboard_html,
+)
+from scripts.classical_eval.milestone_comparator import (
+    MilestoneComparatorError,
+    compare_milestones,
+    load_receipt_file,
 )
 
 def write_dashboard(html_text: str, out_path: Path | str, *, overwrite: bool = False) -> Path:

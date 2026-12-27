@@ -25,6 +25,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 INVENTORY_REPORT_FORMAT = "t4-checkpoint-inventory-v1"
 RETENTION_PLAN_FORMAT = "t4-checkpoint-retention-plan-v1"
+from scripts.colab_r4.receipt_validator import scan_text_for_leaks as scan_text_for_leaks
 
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _HEX32 = re.compile(r"[0-9a-f]{32}\Z")

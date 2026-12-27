@@ -35,3 +35,16 @@ def test_config_templates_importable() -> None:
     from src.config import templates
 
     assert hasattr(templates, "CONFIG_TEMPLATES") or hasattr(templates, "get_template") or len(dir(templates)) > 0
+
+
+def test_runtime_exception_identity_and_facade_reexports() -> None:
+    from scripts.classical_eval import dashboard, dashboard_model, dashboard_render
+    from scripts.classical_eval import epoch_closeout
+    from scripts.colab_r4 import ablation_dry_run_report
+
+    assert dashboard.DashboardError is dashboard_model.DashboardError is dashboard_render.DashboardError
+    assert issubclass(dashboard_model.DashboardError, ValueError)
+    assert hasattr(epoch_closeout, "EpochCloseoutError")
+    assert hasattr(ablation_dry_run_report, "DryRunReportError")
+    assert hasattr(dashboard, "SCHEMA_VERSION")
+

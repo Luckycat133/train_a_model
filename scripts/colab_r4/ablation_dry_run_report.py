@@ -33,6 +33,7 @@ from scripts.colab_r4.ablation_runner import (  # noqa: E402
     verify_ablation_workspace,
 )
 from scripts.colab_r4.readiness_check import (  # noqa: E402
+    READINESS_REPORT_FORMAT as READINESS_REPORT_FORMAT,
     check_ablation_preflight,
     check_epoch_boundary_readiness,
 )
