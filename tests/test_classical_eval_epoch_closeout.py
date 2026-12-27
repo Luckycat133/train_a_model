@@ -801,31 +801,18 @@ def test_rejects_symlinked_parent_and_ablation_inputs(tmp_path: Path, monkeypatc
     sym_ablation = tmp_path / "sym_ablation.json"
     sym_ablation.symlink_to(real_ablation)
 
-    # Verify real symlinks are rejected on parent_path and ablation_path.
-    # If a filesystem/sandbox does not report is_symlink() as True, skip.
-    if not sym_parent.is_symlink() or not sym_ablation.is_symlink():
-        pytest.skip("filesystem does not support symlinks in this environment")
-
-    try:
+    with pytest.raises(EpochCloseoutError, match="unsafe-symlink"):
         ec.build_closeout_bundle(
             milestone_paths=[str(m1)],
             parent_path=str(sym_parent),
             out_dir=tmp_path / "sym_parent_out",
             no_dashboard=True,
         )
-    except EpochCloseoutError as exc:
-        assert exc.code == "unsafe-symlink"
-    else:
-        pytest.skip("symlink detection not active in this runtime")
 
-    try:
+    with pytest.raises(EpochCloseoutError, match="unsafe-symlink"):
         ec.build_closeout_bundle(
             milestone_paths=[str(m1)],
             ablation_path=str(sym_ablation),
             out_dir=tmp_path / "sym_ablation_out",
             no_dashboard=True,
         )
-    except EpochCloseoutError as exc:
-        assert exc.code == "unsafe-symlink"
-    else:
-        pytest.skip("symlink detection not active in this runtime")

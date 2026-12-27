@@ -35,7 +35,6 @@ from scripts.classical_eval.milestone_comparator import (  # noqa: E402
     load_receipt_file,
 )
 from scripts.classical_eval.sample_inspector import (  # noqa: E402
-    QUALITY_PASSED_INVARIANT as SAMPLE_QUALITY_PASSED_INVARIANT,
     compare_payloads,
     inspect_payload,
     load_sample_payload,
@@ -609,6 +608,8 @@ def build_closeout_bundle(
     parent_receipt: Optional[Dict[str, Any]] = None
     if parent_path is not None:
         p_file = Path(parent_path)
+        if p_file.is_symlink():
+            raise EpochCloseoutError("unsafe-symlink", f"symlink parent path rejected: {p_file.name}")
         if not p_file.exists():
             raise EpochCloseoutError("missing-input", f"parent receipt does not exist: {p_file}")
         try:
@@ -618,15 +619,24 @@ def build_closeout_bundle(
 
     checkpoint_summary: Optional[Dict[str, Any]] = None
     if checkpoint_inventory_path is not None:
-        checkpoint_summary = _load_checkpoint_summary(Path(checkpoint_inventory_path), alerts)
+        ckpt_file = Path(checkpoint_inventory_path)
+        if ckpt_file.is_symlink():
+            raise EpochCloseoutError("unsafe-symlink", f"symlink checkpoint_inventory path rejected: {ckpt_file.name}")
+        checkpoint_summary = _load_checkpoint_summary(ckpt_file, alerts)
 
     quota_summary: Optional[Dict[str, Any]] = None
     if quota_ledger_path is not None:
-        quota_summary = _load_quota_summary(Path(quota_ledger_path), alerts)
+        quota_file = Path(quota_ledger_path)
+        if quota_file.is_symlink():
+            raise EpochCloseoutError("unsafe-symlink", f"symlink quota_ledger path rejected: {quota_file.name}")
+        quota_summary = _load_quota_summary(quota_file, alerts)
 
     ablation_summary: Optional[Dict[str, Any]] = None
     if ablation_path is not None:
-        ablation_summary = _normalize_ablation_summary(Path(ablation_path))
+        ablation_file = Path(ablation_path)
+        if ablation_file.is_symlink():
+            raise EpochCloseoutError("unsafe-symlink", f"symlink ablation path rejected: {ablation_file.name}")
+        ablation_summary = _normalize_ablation_summary(ablation_file)
 
     if baseline_samples_path is not None and samples_path is None:
         raise EpochCloseoutError(

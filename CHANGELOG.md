@@ -14,6 +14,12 @@
 - Convert `scripts/prepare_data.py` Unicode regex to a raw string literal, update `tokenizer.py` archive-status docstring, add `__all__` in `processor.py`, and clear Ruff lint checks across owned scripts/tests.
 - Add `ruff.toml` (`ruff==0.9.10` in CI baseline) with `refactor/*` push trigger and concurrency cancellation; fix `tests/tokenizer.py` undefined/shadowed names, remove unused variables across legacy test scripts, and sync relative documentation links.
 
+## [0.10.36] - 2026-12-27
+
+- 将古文样本质量检视器 `sample_inspector.py` 集成入原子化阶段收尾打包器 `scripts/classical_eval/epoch_closeout.py`（38 项离线测试全绿）：`build` 子命令新增 `--samples`、`--baseline-samples` 与 `--no-sample-html`，支持单份检视与双臂并排对照，自动在 `closeout-report.json` 与 `closeout-summary.md` 写入 `sample_summary`（妥善处理基线 `rep4==0` 的 `None`/`N/A` 相对变化率）、原子写出零 CDN `sample-report.html` 并纳入 `SHA256SUMS` 防篡改校验，同时补全 `parent`/`checkpoint_inventory`/`quota_ledger`/`ablation` 等辅助输入路径的符号链接拒绝保护（恒保 `quality_passed=false`）。
+- 升级统一命令 `lingmao demo`（`scripts/classical_ops.py`；47 项离线测试全绿）为 6 阶段端到端合成演练：新增 Stage 6 `sample_inspector` 古文复读对比并同步输出 `sample_comparison.json` 与 `sample_report.html`；`.github/workflows/ci.yml` `baseline` 与 `stdlib-py39` 双作业同步校验 `sample_report.html` 非空生成。
+- 同步最新 Stage R5 真实双域验证里程碑 `step 16,056`（旧域 `45.8425` / 新域 `250.2934`，同步数较冻结 R4d 父点 `-1.0525 / -0.5617`）；冻结活跃 R4d 训练源码、数据与检查点均保持不变，离线演示与单元测试不替代真实 T4 运行或人工文学质量验收。
+
 ## [0.10.35] - 2026-12-26
 
 - 新增纯标准库古文样本质量与复读高亮检视器 `scripts/classical_eval/sample_inspector.py`（`lingmao samples`，`inspect` / `compare` 子命令；25 项离线测试通过）：兼容 Stage R5 `stats.rows` 与历史 `samples`/`items` 格式，精确计算 `rep4`/`rep8`、`distinct_2`/`distinct_4`、汉字占比、短收束与合并重复区间，支持终端 ANSI/无色高亮与零 CDN 深浅双色 HTML5 单页/双臂并排对照报告（严格防 XSS、basename 隐私脱敏、拒绝符号链接与 `NaN`/`Infinity`、恒保 `quality_passed=false`）。
