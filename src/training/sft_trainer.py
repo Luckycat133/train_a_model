@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from functools import partial
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
+import tempfile
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 try:
     import torch
@@ -14,6 +16,8 @@ try:
 except Exception:  # pragma: no cover
     torch = None
     nn = None
+    DataLoader = object  # type: ignore[assignment,misc]
+    Dataset = object  # type: ignore[assignment,misc]
 
 from src.data.records import read_training_samples
 from src.logger import get_logger
@@ -43,9 +47,121 @@ def _special_id(tokenizer: Any, modern: str, legacy: str) -> int:
     raise ValueError(f"SFT tokenizer missing {modern} or {legacy}")
 
 
+CLASSICAL_SFT_TASKS: Tuple[str, ...] = ("chat", "compose_poem", "revise_poem", "classical_writing")
+
+_TASK_LABELS: Dict[str, str] = {
+    "chat": "古典對話",
+    "compose_poem": "作詩",
+    "revise_poem": "改詩",
+    "classical_writing": "文言寫作",
+}
+
+
+def format_classical_sft_prompt(
+    messages: List[Dict[str, str]],
+    task: Optional[str] = None,
+    max_prompt_chars: Optional[int] = None,
+) -> str:
+    """Pure-Python prompt formatter for Classical Chinese SFT.
+
+    Preserves the system message and the latest user turn (including draft poem
+    lines for ``revise_poem``) by trimming middle conversation turns first.
+    """
+    if task is not None and task not in CLASSICAL_SFT_TASKS:
+        raise ValueError(f"Unsupported Classical SFT task: {task!r}")
+
+    system_parts: List[str] = []
+    turns: List[Tuple[str, str]] = []
+    for msg in messages:
+        role = msg.get("role", "user")
+        content = str(msg.get("content", ""))
+        if role == "system":
+            if content:
+                system_parts.append(content)
+        else:
+            turns.append((role, content))
+
+    header = ""
+    if task is not None:
+        header += f"### 任務：{_TASK_LABELS[task]}\n\n"
+    if system_parts:
+        header += "### 系統：\n" + "\n".join(system_parts) + "\n\n"
+
+    footer = "### 助手：\n"
+
+    if not turns:
+        formatted_turns = ""
+    else:
+        last_role, last_content = turns[-1]
+        last_block = f"### {last_role}：{last_content}\n\n"
+        middle_turns = turns[:-1]
+
+        if max_prompt_chars is None:
+            middle_text = "".join(f"### {r}：{c}\n\n" for r, c in middle_turns)
+            formatted_turns = middle_text + last_block
+        else:
+            budget = max_prompt_chars - len(header) - len(footer)
+            if budget <= 0:
+                formatted_turns = last_block
+            elif len(last_block) >= budget:
+                # Keep the tail of the latest user turn (draft poem lines) if over budget.
+                formatted_turns = last_block[-budget:]
+            else:
+                remaining = budget - len(last_block)
+                kept_middle: List[str] = []
+                for r, c in reversed(middle_turns):
+                    block = f"### {r}：{c}\n\n"
+                    if len(block) <= remaining:
+                        kept_middle.append(block)
+                        remaining -= len(block)
+                    else:
+                        break
+                kept_middle.reverse()
+                formatted_turns = "".join(kept_middle) + last_block
+
+    prompt = header + formatted_turns + footer
+    if max_prompt_chars is not None and len(prompt) > max_prompt_chars and len(header) + len(footer) < max_prompt_chars:
+        # Trim from the start of formatted_turns (middle turns) while preserving footer.
+        overflow = len(prompt) - max_prompt_chars
+        trimmed_turns = formatted_turns[overflow:]
+        prompt = header + trimmed_turns + footer
+    return prompt
+
+
+def resolve_sft_device(device: Optional[Union[str, Any]] = None) -> Any:
+    """Resolve SFT device specification ("cpu", "cuda", "cuda:N", "auto", or torch.device)."""
+    if torch is None:
+        if device is None or device == "cpu":
+            return "cpu"
+        if device == "auto":
+            return "cpu"
+        if isinstance(device, str) and (device == "cuda" or device.startswith("cuda:")):
+            return device
+        raise ValueError(f"Unsupported SFT device: {device!r}")
+
+    if device is None:
+        return torch.device("cpu")
+    if isinstance(device, torch.device):
+        dev = device
+    elif isinstance(device, str):
+        normalized = device.strip().lower()
+        if normalized == "auto":
+            dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        elif normalized == "cpu" or normalized == "cuda" or normalized.startswith("cuda:"):
+            dev = torch.device(normalized)
+        else:
+            raise ValueError(f"Unsupported SFT device: {device!r}")
+    else:
+        raise ValueError(f"Unsupported SFT device: {device!r}")
+
+    if dev.type not in {"cpu", "cuda"}:
+        raise ValueError(f"Unsupported SFT device: {device!r}")
+    return dev
+
+
 @dataclass
 class SFTConfig(TrainingConfig):
-    """Configuration for experimental single-process CPU supervised fine-tuning."""
+    """Configuration for Classical Chinese and instruction supervised fine-tuning."""
 
     accumulation_steps: int = 1
     response_loss_only: bool = True
@@ -60,6 +176,9 @@ class SFTConfig(TrainingConfig):
     sample_weights: Optional[Dict[str, float]] = None
     response_template: str = "\n\n### Response:\n"
     prompt_template: str = "### Instruction:\n{instruction}\n\n### Input:\n{input}\n\n"
+    use_amp: bool = False
+    amp_dtype: str = "float16"
+    use_gradient_checkpointing: bool = False
 
 
 class InstructionResponseDataset(Dataset):
@@ -167,26 +286,42 @@ class SFTTrainer(BaseTrainer):
         self, config: Optional[SFTConfig] = None, model: Optional[nn.Module] = None,
         train_loader: Optional[DataLoader] = None, eval_loader: Optional[DataLoader] = None,
         accelerator: Optional[Any] = None, tokenizer: Optional[Any] = None,
-        device: Optional[torch.device] = None
+        device: Optional[Union[str, Any]] = None
     ):
         if config is None:
             config = SFTConfig()
-        if accelerator is not None or device not in (None, torch.device("cpu")):
-            raise NotImplementedError("Experimental SFT supports only single-process CPU")
-        if config.accumulation_steps != 1:
-            raise ValueError("Experimental SFT currently requires one batch per optimizer update")
+        if accelerator is not None:
+            raise NotImplementedError("Experimental SFT supports only single-process execution without Accelerate")
+        if config.accumulation_steps < 1:
+            raise ValueError("accumulation_steps must be >= 1")
         if not (config.response_loss_only and config.mask_prompt_tokens):
             raise ValueError("Experimental SFT supervises response tokens only")
-        if config.mode != "modern" or config.use_sliding_window or config.use_gradient_checkpointing or config.compile_model:
-            raise ValueError("Experimental SFT requires eager modern attention without sliding window or checkpointing")
+        if config.mode != "modern" or config.use_sliding_window or config.compile_model:
+            raise ValueError("Experimental SFT requires eager modern attention without sliding window or compile")
+        resolved_device = resolve_sft_device(device)
         if model is not None:
             self._prepare_model(model)
+            if config.use_gradient_checkpointing and hasattr(model, "enable_gradient_checkpointing"):
+                model.enable_gradient_checkpointing()
         super().__init__(
-            config=config, model=model, train_loader=train_loader, eval_loader=eval_loader, device=torch.device("cpu"),
+            config=config, model=model, train_loader=train_loader, eval_loader=eval_loader, device=resolved_device,
             use_accelerate=False
         )
         self.tokenizer = tokenizer
         self.ignore_token_id = config.ignore_token_id
+        amp_dtype_name = str(getattr(config, "amp_dtype", "float16")).lower()
+        if amp_dtype_name == "bfloat16":
+            self._amp_dtype = torch.bfloat16 if torch is not None else None
+        elif amp_dtype_name == "float16":
+            self._amp_dtype = torch.float16 if torch is not None else None
+        else:
+            raise ValueError(f"Unsupported amp_dtype: {config.amp_dtype!r}")
+        is_cuda = torch is not None and getattr(self.device, "type", str(self.device)).startswith("cuda")
+        self._amp_enabled = bool(getattr(config, "use_amp", False) and is_cuda)
+        if self._amp_enabled and amp_dtype_name == "float16":
+            self.scaler = torch.amp.GradScaler("cuda", enabled=True)
+        else:
+            self.scaler = None
 
     @staticmethod
     def _prepare_model(model: nn.Module) -> nn.Module:
@@ -257,6 +392,142 @@ class SFTTrainer(BaseTrainer):
         return attach_mla_metadata(
             {"trainer_type": "sft", "ignore_token_id": self.ignore_token_id}, self.model
         )
+
+    def train_epoch(self, dataloader: Any, epoch: int = 0) -> Dict[str, float]:
+        if self.model is None:
+            raise RuntimeError("Model not initialized")
+        if self.optimizer is None:
+            raise RuntimeError("Optimizer not initialized")
+
+        self.model.train()
+        accum_steps = max(1, int(getattr(self.config, "accumulation_steps", 1)))
+        total_loss = 0.0
+        total_acc = 0.0
+        total_tokens = 0.0
+        step_count = 0
+        micro_in_window = 0
+
+        self.optimizer.zero_grad(set_to_none=True)
+
+        batches = list(dataloader) if not hasattr(dataloader, "__len__") else dataloader
+        num_batches = len(batches) if hasattr(batches, "__len__") else None
+
+        for idx, batch in enumerate(batches):
+            prepared_batch = {
+                k: v.to(self.device) if hasattr(v, "to") else v
+                for k, v in batch.items()
+            }
+            with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._amp_enabled):
+                loss, metrics = self.compute_loss(prepared_batch)
+
+            scaled_loss = loss / accum_steps
+            if self.scaler is not None:
+                self.scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
+
+            micro_in_window += 1
+            is_last = (num_batches is not None and idx + 1 == num_batches)
+            if micro_in_window >= accum_steps or is_last:
+                if getattr(self.config, "max_grad_norm", 0) and self.config.max_grad_norm > 0:
+                    if self.scaler is not None:
+                        self.scaler.unscale_(self.optimizer)
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+
+                if self.scaler is not None:
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                else:
+                    self.optimizer.step()
+
+                if self.scheduler is not None:
+                    self.scheduler.step()
+
+                self.optimizer.zero_grad(set_to_none=True)
+                micro_in_window = 0
+
+            total_loss += float(metrics.get("loss", loss.item()))
+            total_acc += float(metrics.get("accuracy", 0.0))
+            total_tokens += float(metrics.get("num_tokens", 0.0))
+            step_count += 1
+
+        if micro_in_window > 0:
+            if getattr(self.config, "max_grad_norm", 0) and self.config.max_grad_norm > 0:
+                if self.scaler is not None:
+                    self.scaler.unscale_(self.optimizer)
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+            if self.scaler is not None:
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                self.optimizer.step()
+            if self.scheduler is not None:
+                self.scheduler.step()
+            self.optimizer.zero_grad(set_to_none=True)
+
+        denom = max(1, step_count)
+        return {
+            "epoch": float(epoch),
+            "loss": total_loss / denom,
+            "accuracy": total_acc / denom,
+            "num_tokens": total_tokens,
+        }
+
+    def save_sft_checkpoint(
+        self, path: Union[str, Path], step: int, epoch: int, metadata: Optional[Dict[str, Any]] = None,
+    ) -> Path:
+        if torch is None:
+            raise RuntimeError("PyTorch is required to save SFT checkpoints")
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        payload: Dict[str, Any] = {
+            "step": int(step),
+            "epoch": int(epoch),
+            "metadata": metadata or {},
+            "model_state_dict": self.model.state_dict() if self.model is not None else {},
+            "optimizer_state_dict": self.optimizer.state_dict() if self.optimizer is not None else None,
+            "scheduler_state_dict": self.scheduler.state_dict() if self.scheduler is not None else None,
+            "scaler_state_dict": self.scaler.state_dict() if self.scaler is not None else None,
+            "extra": self._get_extra_checkpoint_state(),
+        }
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".sft_ckpt_", suffix=".tmp", dir=str(target.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            torch.save(payload, str(tmp_path))
+            os.replace(str(tmp_path), str(target))
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
+        return target
+
+    def load_sft_checkpoint(self, path: Union[str, Path], map_location: Optional[Any] = None) -> Dict[str, Any]:
+        if torch is None:
+            raise RuntimeError("PyTorch is required to load SFT checkpoints")
+        target = Path(path)
+        loc = map_location if map_location is not None else self.device
+        payload = torch.load(str(target), map_location=loc)
+
+        if self.model is not None and payload.get("model_state_dict") is not None:
+            self.model.load_state_dict(payload["model_state_dict"])
+        if self.optimizer is not None and payload.get("optimizer_state_dict") is not None:
+            self.optimizer.load_state_dict(payload["optimizer_state_dict"])
+        if self.scheduler is not None and payload.get("scheduler_state_dict") is not None:
+            self.scheduler.load_state_dict(payload["scheduler_state_dict"])
+        if self.scaler is not None and payload.get("scaler_state_dict") is not None:
+            self.scaler.load_state_dict(payload["scaler_state_dict"])
+
+        return {
+            "step": payload.get("step", 0),
+            "epoch": payload.get("epoch", 0),
+            "metadata": payload.get("metadata", {}),
+        }
 
     def _make_loader(self, data_path: str, *, batch_size: int, num_workers: int, shuffle: bool) -> Tuple[InstructionResponseDataset, DataLoader]:
         ds = InstructionResponseDataset(
