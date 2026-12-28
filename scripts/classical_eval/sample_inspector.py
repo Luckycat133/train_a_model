@@ -32,6 +32,162 @@ _PUNCTUATION_CHARS = frozenset(
     "。，、；：？！…—·「」『』【】《》〈〉（）.,;:!?\"'()[]{}—-"
 )
 
+TRAD_SIMP_PAIRS: Tuple[Tuple[str, str], ...] = (
+    ("萬", "万"),
+    ("為", "为"),
+    ("學", "学"),
+    ("書", "书"),
+    ("國", "国"),
+    ("來", "来"),
+    ("無", "无"),
+    ("時", "时"),
+    ("與", "与"),
+    ("說", "说"),
+    ("東", "东"),
+    ("長", "长"),
+    ("風", "风"),
+    ("雲", "云"),
+    ("門", "门"),
+    ("問", "问"),
+    ("開", "开"),
+    ("關", "关"),
+    ("見", "见"),
+    ("觀", "观"),
+    ("聽", "听"),
+    ("馬", "马"),
+    ("鳥", "鸟"),
+    ("魚", "鱼"),
+    ("龍", "龙"),
+    ("齊", "齐"),
+    ("氣", "气"),
+    ("義", "义"),
+    ("禮", "礼"),
+    ("樂", "乐"),
+    ("實", "实"),
+    ("當", "当"),
+    ("對", "对"),
+    ("將", "将"),
+    ("從", "从"),
+    ("後", "后"),
+    ("復", "复"),
+    ("發", "发"),
+    ("會", "会"),
+    ("體", "体"),
+    ("華", "华"),
+    ("漢", "汉"),
+    ("語", "语"),
+    ("詩", "诗"),
+    ("詞", "词"),
+    ("經", "经"),
+    ("傳", "传"),
+    ("論", "论"),
+    ("聖", "圣"),
+    ("賢", "贤"),
+    ("師", "师"),
+    ("遠", "远"),
+    ("還", "还"),
+    ("過", "过"),
+    ("進", "进"),
+    ("運", "运"),
+    ("達", "达"),
+    ("邊", "边"),
+    ("陰", "阴"),
+    ("陽", "阳"),
+    ("黃", "黄"),
+    ("夢", "梦"),
+    ("歸", "归"),
+    ("歲", "岁"),
+    ("頭", "头"),
+    ("飛", "飞"),
+    ("餘", "余"),
+    ("處", "处"),
+    ("斷", "断"),
+    ("難", "难"),
+)
+
+TRAD_DISTINCTIVE_CHARS: frozenset = frozenset(t for t, _ in TRAD_SIMP_PAIRS)
+SIMP_DISTINCTIVE_CHARS: frozenset = frozenset(s for _, s in TRAD_SIMP_PAIRS)
+
+
+def _classify_script_label(trad_hits: int, simp_hits: int, trad_ratio: Optional[float]) -> str:
+    if (trad_hits + simp_hits) == 0 or trad_ratio is None:
+        return "neutral"
+    if trad_ratio >= 0.8:
+        return "traditional"
+    if trad_ratio <= 0.2:
+        return "simplified"
+    return "mixed"
+
+
+def analyze_script_profile(text: str) -> Dict[str, Any]:
+    """Analyze Traditional vs Simplified distinctive character hits and Han ratio."""
+    trad_hits = 0
+    simp_hits = 0
+    han_chars = 0
+    non_ws_chars = 0
+
+    for ch in text:
+        if not ch.isspace():
+            non_ws_chars += 1
+        if _is_han_char(ch):
+            han_chars += 1
+        if ch in TRAD_DISTINCTIVE_CHARS:
+            trad_hits += 1
+        elif ch in SIMP_DISTINCTIVE_CHARS:
+            simp_hits += 1
+
+    total_hits = trad_hits + simp_hits
+    trad_ratio: Optional[float] = (
+        round(trad_hits / float(total_hits), 4) if total_hits > 0 else None
+    )
+    script_label = _classify_script_label(trad_hits, simp_hits, trad_ratio)
+    han_ratio = round(han_chars / float(non_ws_chars), 4) if non_ws_chars > 0 else 0.0
+
+    return {
+        "trad_hits": trad_hits,
+        "simp_hits": simp_hits,
+        "trad_ratio": trad_ratio,
+        "script_label": script_label,
+        "han_chars": han_chars,
+        "non_ws_chars": non_ws_chars,
+        "han_ratio": han_ratio,
+    }
+
+
+def _aggregate_script_profile(
+    continuations: Sequence[str],
+    fallback_han_ratio: float = 0.0,
+) -> Dict[str, Any]:
+    trad_hits = 0
+    simp_hits = 0
+    han_chars = 0
+    non_ws_chars = 0
+
+    for text in continuations:
+        prof = analyze_script_profile(text)
+        trad_hits += int(prof["trad_hits"])
+        simp_hits += int(prof["simp_hits"])
+        han_chars += int(prof["han_chars"])
+        non_ws_chars += int(prof["non_ws_chars"])
+
+    total_hits = trad_hits + simp_hits
+    trad_ratio: Optional[float] = (
+        round(trad_hits / float(total_hits), 4) if total_hits > 0 else None
+    )
+    script_label = _classify_script_label(trad_hits, simp_hits, trad_ratio)
+    if non_ws_chars > 0:
+        han_ratio = round(han_chars / float(non_ws_chars), 4)
+    else:
+        han_ratio = round(fallback_han_ratio, 4)
+
+    return {
+        "trad_hits": trad_hits,
+        "simp_hits": simp_hits,
+        "trad_ratio": trad_ratio,
+        "script_label": script_label,
+        "han_ratio": han_ratio,
+    }
+
 
 def _is_han_char(ch: str) -> bool:
     code = ord(ch)
@@ -158,6 +314,15 @@ def analyze_continuation(
     short_eos = bool(eos_flag and han_chars < 24)
     flagged = bool(rep4 >= 0.20 or rep8 >= 0.10 or short_eos)
 
+    full_profile = analyze_script_profile(continuation)
+    script_profile = {
+        "trad_hits": full_profile["trad_hits"],
+        "simp_hits": full_profile["simp_hits"],
+        "trad_ratio": full_profile["trad_ratio"],
+        "script_label": full_profile["script_label"],
+        "han_ratio": full_profile["han_ratio"],
+    }
+
     row: Dict[str, Any] = {
         "prompt": prompt,
         "continuation": continuation,
@@ -175,6 +340,7 @@ def analyze_continuation(
         "punctuation_count": punctuation_count,
         "sentence_count": sentence_count,
         "flagged": flagged,
+        "script_profile": script_profile,
     }
     if generated_tokens is not None:
         row["generated_tokens"] = int(generated_tokens)
@@ -193,13 +359,22 @@ def inspect_payload(payload: Dict[str, Any], source_name: str) -> Dict[str, Any]
     updates, raw_rows = _extract_rows(payload)
 
     rows: List[Dict[str, Any]] = []
+    eos_bool_present = False
+    ended_eos_count = 0
     for item in raw_rows:
         prompt = str(item.get("prompt", ""))
         cont_val = item.get("continuation")
         if cont_val is None:
             cont_val = item.get("text", "")
         continuation = str(cont_val or "")
-        ended_eos = bool(item.get("ended_eos", False))
+        raw_eos = item.get("ended_eos")
+        if isinstance(raw_eos, bool):
+            eos_bool_present = True
+            if raw_eos:
+                ended_eos_count += 1
+            ended_eos = raw_eos
+        else:
+            ended_eos = bool(raw_eos) if raw_eos is not None else False
         gen_tokens = item.get("generated_tokens")
         gen_int = (
             int(gen_tokens)
@@ -209,15 +384,27 @@ def inspect_payload(payload: Dict[str, Any], source_name: str) -> Dict[str, Any]
         rows.append(analyze_continuation(prompt, continuation, ended_eos, gen_int))
 
     sample_count = len(rows)
+    mean_han_ratio = round(_mean([r["han_ratio"] for r in rows]), 6)
+    agg_profile = _aggregate_script_profile(
+        [r["continuation"] for r in rows],
+        fallback_han_ratio=mean_han_ratio,
+    )
+    eos_rate: Optional[float] = (
+        round(ended_eos_count / float(sample_count), 4)
+        if (eos_bool_present and sample_count > 0)
+        else None
+    )
     summary = {
         "sample_count": sample_count,
         "mean_rep4": round(_mean([r["rep4"] for r in rows]), 6),
         "mean_rep8": round(_mean([r["rep8"] for r in rows]), 6),
         "mean_distinct_2": round(_mean([r["distinct_2"] for r in rows]), 6),
         "mean_distinct_4": round(_mean([r["distinct_4"] for r in rows]), 6),
-        "mean_han_ratio": round(_mean([r["han_ratio"] for r in rows]), 6),
+        "mean_han_ratio": mean_han_ratio,
         "short_eos_count": sum(1 for r in rows if r["short_eos"]),
         "flagged_count": sum(1 for r in rows if r["flagged"]),
+        "script_profile": agg_profile,
+        "eos_rate": eos_rate,
     }
 
     return {
@@ -317,6 +504,10 @@ def compare_payloads(
         "mean_distinct_4_delta": round(treat_mean_d4 - base_mean_d4, 6),
         "improved_rep4_prompts": improved,
         "regressed_rep4_prompts": regressed,
+        "baseline_script_profile": base_report["summary"]["script_profile"],
+        "treatment_script_profile": treat_report["summary"]["script_profile"],
+        "baseline_eos_rate": base_report["summary"]["eos_rate"],
+        "treatment_eos_rate": treat_report["summary"]["eos_rate"],
     }
 
     return {
@@ -361,6 +552,17 @@ def _render_terminal_spans(text: str, spans4: List[List[int]], spans8: List[List
 def render_inspect_terminal(report: Dict[str, Any], title: Optional[str] = None, use_color: bool = False) -> str:
     heading = title or f"Sample Inspection: {report['source']}"
     summary = report["summary"]
+    profile = summary.get("script_profile") or {}
+    trad_ratio_str = (
+        f"{profile['trad_ratio']:.4f}"
+        if isinstance(profile.get("trad_ratio"), (int, float))
+        else "n/a"
+    )
+    eos_rate_str = (
+        f"{summary['eos_rate']:.4f}"
+        if isinstance(summary.get("eos_rate"), (int, float))
+        else "n/a"
+    )
     lines = [
         f"=== {heading} ===",
         (
@@ -369,7 +571,9 @@ def render_inspect_terminal(report: Dict[str, Any], title: Optional[str] = None,
             f"mean_rep4={summary['mean_rep4']:.4f} mean_rep8={summary['mean_rep8']:.4f} "
             f"distinct_2={summary['mean_distinct_2']:.4f} distinct_4={summary['mean_distinct_4']:.4f} "
             f"han_ratio={summary['mean_han_ratio']:.4f} short_eos={summary['short_eos_count']} "
-            f"flagged={summary['flagged_count']}"
+            f"flagged={summary['flagged_count']} "
+            f"script={profile.get('script_label', 'neutral')} trad_ratio={trad_ratio_str} "
+            f"eos_rate={eos_rate_str}"
         ),
     ]
     for idx, row in enumerate(report["rows"], start=1):
@@ -379,9 +583,11 @@ def render_inspect_terminal(report: Dict[str, Any], title: Optional[str] = None,
             row["repeated_8gram_spans"],
             use_color=use_color,
         )
+        row_prof = row.get("script_profile") or {}
         lines.append(
             f"[{idx}] rep4={row['rep4']:.4f} rep8={row['rep8']:.4f} "
             f"d4={row['distinct_4']:.4f} han={row['han_ratio']:.2f} "
+            f"script={row_prof.get('script_label', 'neutral')} "
             f"prompt={row['prompt']}"
         )
         lines.append(f"    {marked}")
@@ -391,6 +597,18 @@ def render_inspect_terminal(report: Dict[str, Any], title: Optional[str] = None,
 def render_compare_terminal(report: Dict[str, Any], title: Optional[str] = None, use_color: bool = False) -> str:
     heading = title or f"Sample Comparison: {report['baseline_label']} vs {report['treatment_label']}"
     summary = report["summary"]
+    base_prof = summary.get("baseline_script_profile") or {}
+    treat_prof = summary.get("treatment_script_profile") or {}
+    base_eos = (
+        f"{summary['baseline_eos_rate']:.4f}"
+        if isinstance(summary.get("baseline_eos_rate"), (int, float))
+        else "n/a"
+    )
+    treat_eos = (
+        f"{summary['treatment_eos_rate']:.4f}"
+        if isinstance(summary.get("treatment_eos_rate"), (int, float))
+        else "n/a"
+    )
     lines = [
         f"=== {heading} ===",
         (
@@ -398,7 +616,10 @@ def render_compare_terminal(report: Dict[str, Any], title: Optional[str] = None,
             f"pairs={summary['matched_count']}/{summary['pair_count']} "
             f"rep4_delta={summary['mean_rep4_delta']:+.4f} ({summary['mean_rep4_rel_pct']:+.2f}%) "
             f"rep8_delta={summary['mean_rep8_delta']:+.4f} d4_delta={summary['mean_distinct_4_delta']:+.4f} "
-            f"improved={summary['improved_rep4_prompts']} regressed={summary['regressed_rep4_prompts']}"
+            f"improved={summary['improved_rep4_prompts']} regressed={summary['regressed_rep4_prompts']} "
+            f"base_script={base_prof.get('script_label', 'neutral')} "
+            f"treat_script={treat_prof.get('script_label', 'neutral')} "
+            f"base_eos={base_eos} treat_eos={treat_eos}"
         ),
     ]
     for warn in report["warnings"]:
@@ -499,6 +720,17 @@ mark.rep8 { background: #fca5a5; color: #111827; padding: 0 2px; border-radius: 
 def render_inspect_html(report: Dict[str, Any], title: Optional[str] = None) -> str:
     heading = html.escape(title or f"Sample Inspection: {report['source']}")
     summary = report["summary"]
+    profile = summary.get("script_profile") or {}
+    trad_ratio_str = (
+        f"{profile['trad_ratio']:.4f}"
+        if isinstance(profile.get("trad_ratio"), (int, float))
+        else "n/a"
+    )
+    eos_rate_str = (
+        f"{summary['eos_rate']:.4f}"
+        if isinstance(summary.get("eos_rate"), (int, float))
+        else "n/a"
+    )
     kpi_items = [
         ("Samples", str(summary["sample_count"])),
         ("Mean rep4", f"{summary['mean_rep4']:.4f}"),
@@ -506,6 +738,9 @@ def render_inspect_html(report: Dict[str, Any], title: Optional[str] = None) -> 
         ("Distinct-2", f"{summary['mean_distinct_2']:.4f}"),
         ("Distinct-4", f"{summary['mean_distinct_4']:.4f}"),
         ("Han ratio", f"{summary['mean_han_ratio']:.4f}"),
+        ("Script", str(profile.get("script_label", "neutral"))),
+        ("Trad ratio", trad_ratio_str),
+        ("EOS rate", eos_rate_str),
         ("Short EOS", str(summary["short_eos_count"])),
         ("Flagged", str(summary["flagged_count"])),
     ]
@@ -518,9 +753,12 @@ def render_inspect_html(report: Dict[str, Any], title: Optional[str] = None) -> 
         marked = _render_html_spans(
             row["continuation"], row["repeated_4gram_spans"], row["repeated_8gram_spans"]
         )
+        row_prof = row.get("script_profile") or {}
+        row_script = html.escape(str(row_prof.get("script_label", "neutral")))
+        row_han = html.escape(f"{row_prof.get('han_ratio', row['han_ratio']):.4f}")
         cards.append(
             f'<article class="card">'
-            f'<div><strong>#{idx}</strong> · rep4={row["rep4"]:.4f} · rep8={row["rep8"]:.4f} · d4={row["distinct_4"]:.4f}</div>'
+            f'<div><strong>#{idx}</strong> · rep4={row["rep4"]:.4f} · rep8={row["rep8"]:.4f} · d4={row["distinct_4"]:.4f} · script={row_script} · han={row_han}</div>'
             f'<div><em>Prompt:</em> {html.escape(row["prompt"])}</div>'
             f'<div class="text-block">{marked}</div>'
             f'</article>'
@@ -579,6 +817,19 @@ def render_compare_html(report: Dict[str, Any], title: Optional[str] = None) -> 
             f'</div></article>'
         )
 
+    base_prof = summary.get("baseline_script_profile") or {}
+    treat_prof = summary.get("treatment_script_profile") or {}
+    base_eos_str = (
+        f"{summary['baseline_eos_rate']:.4f}"
+        if isinstance(summary.get("baseline_eos_rate"), (int, float))
+        else "n/a"
+    )
+    treat_eos_str = (
+        f"{summary['treatment_eos_rate']:.4f}"
+        if isinstance(summary.get("treatment_eos_rate"), (int, float))
+        else "n/a"
+    )
+
     return (
         "<!doctype html>\n"
         '<html lang="zh-Hant">\n<head>\n<meta charset="utf-8">\n'
@@ -590,6 +841,9 @@ def render_compare_html(report: Dict[str, Any], title: Optional[str] = None) -> 
         f'<div class="kpi"><strong>rep4 delta</strong><div><span class="badge {badge_cls}">{delta_val:+.4f} ({summary["mean_rep4_rel_pct"]:+.2f}%)</span></div></div>'
         f'<div class="kpi"><strong>Improved</strong><div>{summary["improved_rep4_prompts"]}</div></div>'
         f'<div class="kpi"><strong>Regressed</strong><div>{summary["regressed_rep4_prompts"]}</div></div>'
+        f'<div class="kpi"><strong>Baseline script</strong><div>{html.escape(str(base_prof.get("script_label", "neutral")))}</div></div>'
+        f'<div class="kpi"><strong>Treatment script</strong><div>{html.escape(str(treat_prof.get("script_label", "neutral")))}</div></div>'
+        f'<div class="kpi"><strong>EOS rate</strong><div>{html.escape(base_eos_str)} → {html.escape(treat_eos_str)}</div></div>'
         f'</section>\n'
         f"{warnings_html}\n"
         f'{ "".join(cards) }\n'

@@ -295,3 +295,80 @@ def test_compare_duplicate_prompts_fifo_alignment() -> None:
     assert cmp_rep["warnings"] == []
     assert cmp_rep["pairs"][0]["baseline"]["continuation"] == "甲乙丙丁甲乙丙丁"
     assert cmp_rep["pairs"][0]["treatment"]["continuation"] == "一二三四五六七八"
+
+
+def test_trad_simp_pairs_disjoint_and_size() -> None:
+    assert len(si.TRAD_SIMP_PAIRS) >= 60
+    assert len(si.TRAD_DISTINCTIVE_CHARS) == len(si.TRAD_SIMP_PAIRS)
+    assert len(si.SIMP_DISTINCTIVE_CHARS) == len(si.TRAD_SIMP_PAIRS)
+    assert si.TRAD_DISTINCTIVE_CHARS.isdisjoint(si.SIMP_DISTINCTIVE_CHARS)
+
+
+def test_analyze_script_profile_cases() -> None:
+    trad = si.analyze_script_profile("學而時習之，書說萬國來朝。")
+    assert trad["trad_hits"] > 0
+    assert trad["simp_hits"] == 0
+    assert trad["trad_ratio"] == 1.0
+    assert trad["script_label"] == "traditional"
+    assert trad["han_ratio"] > 0.5
+
+    simp = si.analyze_script_profile("学而时习之，书说万国来朝。")
+    assert simp["simp_hits"] > 0
+    assert simp["trad_hits"] == 0
+    assert simp["trad_ratio"] == 0.0
+    assert simp["script_label"] == "simplified"
+
+    mixed = si.analyze_script_profile("學而时习之，書说万國")
+    assert mixed["script_label"] == "mixed"
+    assert mixed["trad_ratio"] is not None
+    assert 0.2 < mixed["trad_ratio"] < 0.8
+
+    neutral = si.analyze_script_profile("abc 123 !!")
+    assert neutral["trad_hits"] == 0
+    assert neutral["simp_hits"] == 0
+    assert neutral["trad_ratio"] is None
+    assert neutral["script_label"] == "neutral"
+    assert neutral["han_chars"] == 0
+    assert neutral["han_ratio"] == 0.0
+
+    empty = si.analyze_script_profile("   ")
+    assert empty["non_ws_chars"] == 0
+    assert empty["han_ratio"] == 0.0
+    assert empty["script_label"] == "neutral"
+
+
+def test_inspect_and_compare_orthography_and_eos_rate(tmp_path: Path) -> None:
+    base = {"stats": {"rows": [{"prompt": "p1", "continuation": "學而時習之，書說萬國。", "ended_eos": True}]}}
+    treat = {"stats": {"rows": [{"prompt": "p1", "continuation": "学而时习之，书说万国。", "ended_eos": False}]}}
+    base_rep = si.inspect_payload(base, "b.json")
+    assert base_rep["quality_passed"] is False
+    assert base_rep["rows"][0]["script_profile"]["script_label"] == "traditional"
+    assert base_rep["summary"]["script_profile"]["script_label"] == "traditional"
+    assert base_rep["summary"]["eos_rate"] == 1.0
+
+    no_eos_rep = si.inspect_payload({"stats": {"rows": [{"prompt": "p1", "continuation": "道可道"}]}}, "n.json")
+    assert no_eos_rep["summary"]["eos_rate"] is None
+
+    cmp_rep = si.compare_payloads(base, "b.json", treat, "t.json")
+    assert cmp_rep["quality_passed"] is False
+    assert cmp_rep["summary"]["baseline_script_profile"]["script_label"] == "traditional"
+    assert cmp_rep["summary"]["treatment_script_profile"]["script_label"] == "simplified"
+    assert cmp_rep["summary"]["baseline_eos_rate"] == 1.0
+    assert cmp_rep["summary"]["treatment_eos_rate"] == 0.0
+
+    term_inspect = si.render_inspect_terminal(base_rep, use_color=False)
+    assert "script=traditional" in term_inspect
+    assert "eos_rate=1.0000" in term_inspect
+
+    html_inspect = si.render_inspect_html(base_rep)
+    assert "traditional" in html_inspect
+    assert "1.0000" in html_inspect
+
+    term_cmp = si.render_compare_terminal(cmp_rep, use_color=False)
+    assert "base_script=traditional" in term_cmp
+    assert "treat_script=simplified" in term_cmp
+
+    html_cmp = si.render_compare_html(cmp_rep)
+    assert "traditional" in html_cmp
+    assert "simplified" in html_cmp
+
