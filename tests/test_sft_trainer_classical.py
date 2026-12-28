@@ -1,5 +1,6 @@
 """Tests for Classical Chinese SFT templates, device resolution, AMP/grad-accum, and checkpoints."""
 
+import math
 from pathlib import Path
 import pytest
 
@@ -83,17 +84,8 @@ def test_sft_trainer_rejects_bool_accumulation_steps_and_invalid_amp_dtype():
 
 def test_torch_sft_config_grad_accum_and_atomic_checkpoint(tmp_path):
     torch = pytest.importorskip("torch")
-    nn = torch.nn
 
-    class TinyLM(nn.Module):
-        def __init__(self, vocab_size: int = 64, d_model: int = 16):
-            super().__init__()
-            self.max_len = 32
-            self.emb = nn.Embedding(vocab_size, d_model)
-            self.proj = nn.Linear(d_model, vocab_size)
-
-        def forward(self, input_ids, attention_mask=None):
-            return self.proj(self.emb(input_ids))
+    from src.model import SimpleTransformer
 
     cfg = SFTConfig(
         model_save_dir=str(tmp_path),
@@ -103,7 +95,15 @@ def test_torch_sft_config_grad_accum_and_atomic_checkpoint(tmp_path):
         amp_dtype="float16",
         learning_rate=1e-3,
     )
-    model = TinyLM(vocab_size=64, d_model=16)
+    model = SimpleTransformer(
+        vocab_size=64,
+        d_model=32,
+        nhead=2,
+        num_layers=1,
+        dim_feedforward=64,
+        max_len=32,
+        mode="modern",
+    )
     trainer = SFTTrainer(config=cfg, model=model, device="cpu")
     assert str(trainer.device) == "cpu"
 
@@ -117,27 +117,30 @@ def test_torch_sft_config_grad_accum_and_atomic_checkpoint(tmp_path):
     trainer.optimizer.zero_grad(set_to_none=True)
 
     # Gradient accumulation across 2 microbatches
-    m1 = trainer.train_epoch([batch], epoch=0) if False else None
-    assert m1 is None
     loss1, metrics1 = trainer.compute_loss(batch)
     (loss1 / 2).backward()
-    assert trainer.model.proj.weight.grad is not None
-    grad_after_1 = trainer.model.proj.weight.grad.clone()
+    assert trainer.model.output_layer.weight.grad is not None
+    grad_after_1 = trainer.model.output_layer.weight.grad.clone()
     loss2, metrics2 = trainer.compute_loss(batch)
     (loss2 / 2).backward()
-    assert not torch.equal(trainer.model.proj.weight.grad, grad_after_1)
+    assert not torch.equal(trainer.model.output_layer.weight.grad, grad_after_1)
     assert metrics1["num_tokens"] == 2
     assert metrics2["num_tokens"] == 2
     trainer.optimizer.step()
     trainer.optimizer.zero_grad(set_to_none=True)
 
-    # Atomic checkpoint save & load round-trip
+    # One epoch over 3 batches with accumulation_steps=2 -> exactly 2 optimizer steps
+    summary = trainer.train_epoch([batch, batch, batch], epoch=0)
+    assert trainer.global_step == 2
+    assert math.isfinite(summary["loss"])
+    assert math.isfinite(summary["train_loss"])
+
+    # Atomic checkpoint save & load round-trip after mutating weights
     ckpt_path = Path(tmp_path) / "sft_ckpt.pt"
     saved = trainer.save_sft_checkpoint(ckpt_path, step=7, epoch=1, metadata={"task": "compose_poem"})
     assert saved == ckpt_path
     assert ckpt_path.exists()
 
-    # Mutate weights before restore
     with torch.no_grad():
         for p in trainer.model.parameters():
             p.add_(1.0)

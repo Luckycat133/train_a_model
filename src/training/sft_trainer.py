@@ -311,6 +311,7 @@ class SFTTrainer(BaseTrainer):
             config=config, model=model, train_loader=train_loader, eval_loader=eval_loader, device=resolved_device,
             use_accelerate=False
         )
+        self.global_step = 0
         self.tokenizer = tokenizer
         self.ignore_token_id = config.ignore_token_id
         amp_dtype_name = str(getattr(config, "amp_dtype", "float16")).lower()
