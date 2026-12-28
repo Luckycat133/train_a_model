@@ -98,6 +98,19 @@ _MODERN_EDITORIAL_MARKERS: Sequence[str] = (
 )
 
 
+_CHRONICLE_TITLE_MARKERS: Tuple[str, ...] = (
+    "实录",
+    "實錄",
+    "通志",
+    "府志",
+    "县志",
+    "縣志",
+    "方志",
+    "年谱",
+    "年譜",
+)
+
+
 def _normalize_rel_path(rel_path: str) -> str:
     return rel_path.replace("\\", "/").strip().strip("/").lower()
 
@@ -105,13 +118,21 @@ def _normalize_rel_path(rel_path: str) -> str:
 def classify_source_path(rel_path: str, title: str = "") -> Dict[str, Any]:
     """Classify a source path/title using a conservative literary allowlist."""
     norm_path = _normalize_rel_path(rel_path)
+    path_segments = [seg for seg in norm_path.split("/") if seg]
     norm_title = title.strip().lower()
     haystack = f"{norm_path}/{norm_title}" if norm_title else norm_path
 
     for reason, markers in _REJECT_PREFIX_RULES:
         for marker in markers:
             m = marker.lower()
-            if m in norm_path or (m and m in norm_title):
+            if any(m in seg for seg in path_segments):
+                return {
+                    "accepted": False,
+                    "category": None,
+                    "reason": reason,
+                    "matched_marker": marker,
+                }
+            if reason == "chronicle_or_gazetteer" and marker in _CHRONICLE_TITLE_MARKERS and m in norm_title:
                 return {
                     "accepted": False,
                     "category": None,
@@ -258,6 +279,15 @@ def _iter_markdown_files(input_dir: Path) -> List[Path]:
             files.append(candidate)
     return files
 
+def _validate_oov_threshold(oov_threshold: Any) -> float:
+    if isinstance(oov_threshold, bool) or not isinstance(oov_threshold, (int, float)):
+        raise ValueError("oov_threshold must be a finite number in [0.0, 1.0]")
+    val = float(oov_threshold)
+    if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+        raise ValueError("oov_threshold must be a finite number in [0.0, 1.0]")
+    return val
+
+
 def curate_markdown_sources(
     input_dir: Path,
     out_dir: Path,
@@ -268,6 +298,7 @@ def curate_markdown_sources(
     oov_threshold: float = 0.01,
 ) -> Dict[str, Any]:
     """Curate Markdown classical literary sources and audit exact character OOV."""
+    validated_threshold = _validate_oov_threshold(oov_threshold)
     input_path = Path(input_dir)
     out_path = Path(out_dir)
     if not input_path.is_dir():
@@ -336,7 +367,7 @@ def curate_markdown_sources(
             }
         )
 
-    jsonl_lines = [json.dumps(rec, ensure_ascii=False, sort_keys=True) for rec in records]
+    jsonl_lines = [json.dumps(rec, ensure_ascii=False, sort_keys=True, allow_nan=False) for rec in records]
     jsonl_bytes = ("\n".join(jsonl_lines) + ("\n" if jsonl_lines else "")).encode("utf-8")
     jsonl_path = out_path / "curated_literary.jsonl"
     _atomic_write_bytes(jsonl_path, jsonl_bytes)
@@ -345,7 +376,7 @@ def curate_markdown_sources(
     oov_rate = (oov_chars / total_chars) if total_chars > 0 else 0.0
     if not math.isfinite(oov_rate):
         oov_rate = 1.0
-    oov_gate_passed = bool(vocab is not None and oov_rate < oov_threshold)
+    oov_gate_passed = bool(vocab is not None and oov_rate < validated_threshold)
 
     manifest: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION_CURATION,
@@ -361,23 +392,25 @@ def curate_markdown_sources(
         "total_chars": total_chars,
         "oov_chars": oov_chars,
         "oov_rate": round(oov_rate, 8),
-        "oov_threshold": oov_threshold,
+        "oov_threshold": validated_threshold,
         "oov_gate_passed": oov_gate_passed,
         "output_sha256": output_sha256,
     }
-    manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    manifest_bytes = (
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    ).encode("utf-8")
     _atomic_write_bytes(out_path / "curation-manifest.json", manifest_bytes)
     return manifest
 
-def _polish_single_line(line: str) -> Tuple[str, str]:
+def _degrade_single_line(line: str) -> Tuple[str, str]:
     if len(line) < 2:
         return line, "氣韻清暢，句意自足。"
     idx = len(line) // 2
     orig_ch = line[idx]
-    replacement = "玉" if orig_ch != "玉" else "雲"
-    revised = line[:idx] + replacement + line[idx + 1 :]
-    critique = f"易「{orig_ch}」為「{replacement}」，意象更見清雅。"
-    return revised, critique
+    flat_ch = "了" if orig_ch != "了" else "的"
+    draft = line[:idx] + flat_ch + line[idx + 1 :]
+    critique = f"以原句「{orig_ch}」易草稿「{flat_ch}」，氣韻復振。"
+    return draft, critique
 
 def _iter_json_records(input_path: Path) -> List[Dict[str, Any]]:
     _reject_symlink(input_path)
@@ -449,19 +482,22 @@ def build_sft_seeds(
                 task_counts["compose_poem"] += 1
 
             first_line = lines[0]
-            revised_line, critique = _polish_single_line(first_line)
-            revised_lines = [revised_line] + lines[1:]
-            revised_body = "\n".join(revised_lines)
-            revised_target = f"{revised_body}\n\n按：{critique}"
+            draft_line, critique = _degrade_single_line(first_line)
+            draft_lines = [draft_line] + lines[1:]
+            draft_text = "\n".join(draft_lines)
+            revised_target = f"{poem_text}\n\n按：{critique}"
             if len(revised_target) <= max_target_chars:
                 rec_revise = {
                     "task": "revise_poem",
+                    "synthetic_draft": True,
                     "messages": [
-                        {"role": "user", "content": f"请润色以下古诗首句并简评：\n{poem_text}"},
+                        {"role": "user", "content": f"请润色以下古诗首句并简评：\n{draft_text}"},
                         {"role": "assistant", "content": revised_target},
                     ],
                 }
-                h_revise = hashlib.sha256(json.dumps(rec_revise, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+                h_revise = hashlib.sha256(
+                    json.dumps(rec_revise, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
+                ).hexdigest()
                 if h_revise not in seen_hashes:
                     seen_hashes.add(h_revise)
                     seeds.append(rec_revise)
@@ -493,7 +529,7 @@ def build_sft_seeds(
         else:
             skipped += 1
 
-    jsonl_lines = [json.dumps(s, ensure_ascii=False, sort_keys=True) for s in seeds]
+    jsonl_lines = [json.dumps(s, ensure_ascii=False, sort_keys=True, allow_nan=False) for s in seeds]
     jsonl_bytes = ("\n".join(jsonl_lines) + ("\n" if jsonl_lines else "")).encode("utf-8")
     out_jsonl = out_path / "sft_seeds.jsonl"
     _atomic_write_bytes(out_jsonl, jsonl_bytes)
@@ -509,7 +545,9 @@ def build_sft_seeds(
         "task_counts": dict(sorted(task_counts.items())),
         "output_sha256": output_sha256,
     }
-    manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    manifest_bytes = (
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    ).encode("utf-8")
     _atomic_write_bytes(out_path / "sft-seed-manifest.json", manifest_bytes)
     return manifest
 

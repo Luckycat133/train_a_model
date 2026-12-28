@@ -152,7 +152,6 @@ jobs:
           tests/test_classical_eval_sample_inspector.py
           tests/test_classical_eval_stage_trajectory.py
           tests/test_classical_eval_literary_curator.py
-          tests/test_classical_eval_literary_curator.py
           tests/test_classical_repetition_local.py
           tests/test_classical_repetition_scope.py
           tests/test_classical_reuse.py

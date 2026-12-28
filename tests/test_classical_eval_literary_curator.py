@@ -119,6 +119,26 @@ def test_curate_markdown_oov_gate_fail_and_symlink_rejection(tmp_path: Path) -> 
         curator.curate_markdown_sources(src_dir, tmp_path / "out2", tokenizer_path=tok_path)
 
 
+def test_classify_source_path_segment_scoped_rejects_and_title_exceptions() -> None:
+    # Legitimate poetry in literary path whose title mentions 碑记 or 职官 should be accepted.
+    accepted = curator.classify_source_path("诗藏/唐詩.md", title="題古碑記後")
+    assert accepted["accepted"] is True
+    assert accepted["category"] == "poetry"
+
+    # Chronicle/gazetteer titles are still rejected even under literary-looking path.
+    rejected = curator.classify_source_path("集藏/文总集/卷一.md", title="太祖實錄")
+    assert rejected["accepted"] is False
+    assert rejected["reason"] == "chronicle_or_gazetteer"
+
+
+def test_curate_markdown_rejects_invalid_oov_threshold(tmp_path: Path) -> None:
+    src_dir = tmp_path / "corpus"
+    src_dir.mkdir()
+    for bad in (float("nan"), float("inf"), -0.1, 1.5, True):
+        with pytest.raises(ValueError, match="oov_threshold"):
+            curator.curate_markdown_sources(src_dir, tmp_path / "out", oov_threshold=bad)  # type: ignore[arg-type]
+
+
 def test_build_sft_seeds_all_four_tasks_and_dedup(tmp_path: Path) -> None:
     records = [
         {
@@ -139,7 +159,8 @@ def test_build_sft_seeds_all_four_tasks_and_dedup(tmp_path: Path) -> None:
     src_file = tmp_path / "seeds.json"
     src_file.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
 
-    manifest = curator.build_sft_seeds(src_file, tmp_path / "sft_out")
+    out_dir = tmp_path / "sft_out"
+    manifest = curator.build_sft_seeds(src_file, out_dir)
     assert manifest["schema_version"] == "classical-sft-seed-v1"
     assert manifest["quality_passed"] is False
     assert manifest["task_counts"] == {
@@ -150,6 +171,14 @@ def test_build_sft_seeds_all_four_tasks_and_dedup(tmp_path: Path) -> None:
     }
     assert manifest["seed_count"] == 4
     assert manifest["skipped_records"] == 0
+
+    seeded = [json.loads(line) for line in (out_dir / "sft_seeds.jsonl").read_text(encoding="utf-8").splitlines()]
+    revise_rec = next(r for r in seeded if r["task"] == "revise_poem")
+    assert revise_rec["synthetic_draft"] is True
+    user_content = revise_rec["messages"][0]["content"]
+    assistant_content = revise_rec["messages"][1]["content"]
+    assert "千山鳥飛絕，萬徑人蹤滅。" not in user_content
+    assert assistant_content.startswith("千山鳥飛絕，萬徑人蹤滅。\n孤舟簑笠翁，獨釣寒江雪。\n\n按：")
 
 
 def test_cli_curate_help_and_subcommands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
