@@ -816,3 +816,46 @@ def test_rejects_symlinked_parent_and_ablation_inputs(tmp_path: Path, monkeypatc
             out_dir=tmp_path / "sym_ablation_out",
             no_dashboard=True,
         )
+
+
+def test_summary_markdown_target_step_progress_and_optional_sample_fields() -> None:
+    from scripts.classical_eval.epoch_closeout import _render_summary_markdown
+
+    report: Dict[str, Any] = {
+        "title": "Stage Closeout",
+        "schema_version": CLOSEOUT_SCHEMA_VERSION,
+        "stage_name": "Stage 2",
+        "quality_passed": False,
+        "ready_for_epoch_closeout": False,
+        "current_step": 13356,
+        "target_epoch_step": 18312,
+        "epoch_progress_pct": 72.94,
+        "epoch_completed": False,
+        "steps_remaining": 4956,
+        "milestones_summary": {"count": 1, "latest_step": 13356},
+        "checkpoint_summary": None,
+        "quota_summary": None,
+        "ablation_summary": None,
+        "sample_summary": {
+            "mode": "inspect",
+            "source": "samples.json",
+            "updates": 200,
+            "sample_count": 2,
+            "flagged_count": 0,
+            "short_eos_count": 0,
+            "mean_rep4": 0.1,
+            "mean_rep8": 0.05,
+            "mean_distinct_2": 0.8,
+            "mean_distinct_4": 0.9,
+            "mean_han_ratio": 0.95,
+            "script_profile": "traditional",
+            "eos_rate": 0.5,
+        },
+        "alerts": [],
+    }
+    md = _render_summary_markdown(report)
+    assert "Target epoch step: `18312`" in md
+    assert "Epoch progress: `72.94%`" in md
+    assert "Steps remaining: `4956`" in md
+    assert "Script profile: `traditional`" in md
+    assert "EOS rate: `0.5`" in md

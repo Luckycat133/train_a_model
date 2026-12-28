@@ -468,6 +468,10 @@ def _render_summary_markdown(report: Dict[str, Any]) -> str:
                     f"- Distinct-2: `{sample_summary['mean_distinct_2']:.4f}`, Distinct-4: `{sample_summary['mean_distinct_4']:.4f}`, Han ratio: `{sample_summary['mean_han_ratio']:.4f}`",
                 ]
             )
+            if sample_summary.get("script_profile") is not None:
+                lines.append(f"- Script profile: `{sample_summary['script_profile']}`")
+            if sample_summary.get("eos_rate") is not None:
+                lines.append(f"- EOS rate: `{sample_summary['eos_rate']}`")
     else:
         lines.append("- Not supplied.")
 
