@@ -858,4 +858,134 @@ def test_summary_markdown_target_step_progress_and_optional_sample_fields() -> N
     assert "Epoch progress: `72.94%`" in md
     assert "Steps remaining: `4956`" in md
     assert "Script profile: `traditional`" in md
-    assert "EOS rate: `0.5`" in md
+    assert "EOS rate: `0.5000`" in md
+
+
+def test_summary_markdown_formats_dict_profile_and_compare_mode_safely() -> None:
+    from scripts.classical_eval.epoch_closeout import _render_summary_markdown
+
+    inspect_report: Dict[str, Any] = {
+        "title": "Stage Closeout",
+        "schema_version": CLOSEOUT_SCHEMA_VERSION,
+        "stage_name": "Stage 2",
+        "quality_passed": False,
+        "ready_for_epoch_closeout": False,
+        "current_step": 100,
+        "target_epoch_step": None,
+        "epoch_progress_pct": None,
+        "epoch_completed": None,
+        "steps_remaining": None,
+        "milestones_summary": {"count": 1, "latest_step": 100},
+        "checkpoint_summary": None,
+        "quota_summary": None,
+        "ablation_summary": None,
+        "sample_summary": {
+            "mode": "inspect",
+            "source": "samples.json",
+            "updates": 100,
+            "sample_count": 1,
+            "flagged_count": 0,
+            "short_eos_count": 0,
+            "mean_rep4": 0.0,
+            "mean_rep8": 0.0,
+            "mean_distinct_2": 1.0,
+            "mean_distinct_4": 1.0,
+            "mean_han_ratio": 1.0,
+            "script_profile": {
+                "script_label": "traditional`inject\nline",
+                "trad_ratio": 1.0,
+                "han_ratio": 0.9,
+            },
+            "eos_rate": 0.75,
+        },
+        "alerts": [],
+    }
+    inspect_md = _render_summary_markdown(inspect_report)
+    assert "Script profile: `traditionalinject line (trad=100.0%, han=90.0%)`" in inspect_md
+    assert "EOS rate: `0.7500`" in inspect_md
+    assert "'script_label'" not in inspect_md
+    assert "inject\nline" not in inspect_md
+
+    compare_report: Dict[str, Any] = {
+        **inspect_report,
+        "sample_summary": {
+            "mode": "compare",
+            "baseline_source": "base.json",
+            "treatment_source": "treat.json",
+            "pair_count": 1,
+            "matched_count": 1,
+            "mean_rep4_delta": -0.05,
+            "mean_rep4_rel_pct": -10.0,
+            "mean_rep8_delta": 0.0,
+            "mean_distinct_4_delta": 0.0,
+            "improved_rep4_prompts": 1,
+            "regressed_rep4_prompts": 0,
+            "warnings": [],
+            "baseline_script_profile": {"script_label": "traditional", "trad_ratio": 1.0, "han_ratio": 0.8},
+            "treatment_script_profile": {"script_label": "simplified`x\ny", "trad_ratio": 0.0, "han_ratio": 0.85},
+            "baseline_eos_rate": 0.5,
+            "treatment_eos_rate": 1.0,
+        },
+    }
+    compare_md = _render_summary_markdown(compare_report)
+    assert "Baseline script profile: `traditional (trad=100.0%, han=80.0%)`" in compare_md
+    assert "Treatment script profile: `simplifiedx y (trad=0.0%, han=85.0%)`" in compare_md
+    assert "EOS rate: `0.5000` -> `1.0000`" in compare_md
+    assert "'script_label'" not in compare_md
+
+
+def test_end_to_end_forwards_script_profile_and_eos_rate(tmp_path: Path) -> None:
+    m1 = _write_json(tmp_path / "m1.json", _make_receipt(1000, "r1", 20.0, 24.0))
+    inspect_samples = _write_json(
+        tmp_path / "inspect.json",
+        _sample_diagnose_payload(100, "學而時習之，書說萬國。", "仁義不遠，行之即至。"),
+    )
+    inspect_out = tmp_path / "bundle_inspect_ortho"
+    build_closeout_bundle(
+        milestone_paths=[str(m1)],
+        samples_path=str(inspect_samples),
+        out_dir=inspect_out,
+        no_dashboard=True,
+    )
+    inspect_report = json.loads((inspect_out / "closeout-report.json").read_text(encoding="utf-8"))
+    inspect_ss = inspect_report["sample_summary"]
+    assert inspect_ss["script_profile"]["script_label"] == "traditional"
+    assert inspect_ss["eos_rate"] == 0.5
+    inspect_md = (inspect_out / "closeout-summary.md").read_text(encoding="utf-8")
+    assert "Script profile: `traditional (trad=100.0%, han=" in inspect_md
+    assert "EOS rate: `0.5000`" in inspect_md
+
+    base_samples = _write_json(
+        tmp_path / "base_ortho.json",
+        _sample_diagnose_payload(100, "學而時習之，書說萬國。", "仁義不遠，行之即至。"),
+    )
+    treat_samples = _write_json(
+        tmp_path / "treat_ortho.json",
+        {
+            "updates": 200,
+            "stats": {
+                "rows": [
+                    {"prompt": "子曰：", "continuation": "学而时习之，书说万国。", "ended_eos": True},
+                    {"prompt": "孟子見梁惠王：", "continuation": "仁义不远，行之即至。", "ended_eos": True},
+                ]
+            },
+        },
+    )
+    compare_out = tmp_path / "bundle_compare_ortho"
+    build_closeout_bundle(
+        milestone_paths=[str(m1)],
+        samples_path=str(treat_samples),
+        baseline_samples_path=str(base_samples),
+        out_dir=compare_out,
+        no_dashboard=True,
+    )
+    compare_report = json.loads((compare_out / "closeout-report.json").read_text(encoding="utf-8"))
+    compare_ss = compare_report["sample_summary"]
+    assert compare_ss["baseline_script_profile"]["script_label"] == "traditional"
+    assert compare_ss["treatment_script_profile"]["script_label"] == "simplified"
+    assert compare_ss["baseline_eos_rate"] == 0.5
+    assert compare_ss["treatment_eos_rate"] == 1.0
+    compare_md = (compare_out / "closeout-summary.md").read_text(encoding="utf-8")
+    assert "Baseline script profile: `traditional (trad=100.0%, han=" in compare_md
+    assert "Treatment script profile: `simplified (trad=0.0%, han=" in compare_md
+    assert "EOS rate: `0.5000` -> `1.0000`" in compare_md

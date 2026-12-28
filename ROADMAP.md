@@ -2,6 +2,10 @@
 
 ## 当前维护入口 — 2026-12-13
 
+### 0.10.37 古文样本繁简字形/EOS 剖析、收尾辅助模块去重与 AST 门禁
+
+为[古文样本质量检视器](scripts/classical_eval/sample_inspector.py)新增纯标准库 70 组互斥繁简特征字对剖析（`script_profile`：`trad_hits`/`simp_hits`/`trad_ratio`/`script_label`/`han_ratio`）与严格布尔分母 `eos_rate`，并在[阶段收尾打包器](scripts/classical_eval/epoch_closeout.py)的 Markdown 摘要中安全渲染 `inspect`/`compare` 双模式字形与自然停顿指标（恒保 `quality_passed=false`）；彻底去重 [epoch_closeout_helpers.py](scripts/classical_eval/epoch_closeout_helpers.py) 中 8 处重复顶层定义，在 [test_extracted_submodules.py](tests/test_extracted_submodules.py) 新增纯标准库 AST 零重复定义守卫并纳入 `.github/workflows/ci.yml` `baseline` 与 `stdlib-py39`（29 套纯标准库测试）。冻结训练源/数据/检查点保持不变；离线检视与单元测试不替代真实 T4 运行或人工文学质量验收。
+
 ### 0.10.36 收尾打包样本集成与 6 阶段 `lingmao demo`
 
 将[古文样本复读高亮检视器](scripts/classical_eval/sample_inspector.py)接入[原子化阶段收尾打包器](scripts/classical_eval/epoch_closeout.py)（支持 `--samples`/`--baseline-samples`/`--no-sample-html`、`sample-report.html` 纳入 `SHA256SUMS` 校验、基线 `rep4==0` 安全渲染与辅助路径符号链接拒绝，[离线回归](tests/test_classical_eval_epoch_closeout.py) 38 项全绿），并升级 `lingmao demo` 为 6 阶段全流程演练（同步生成 `dashboard.html` 与 `sample_report.html`，纳入 CI `baseline`/`stdlib-py39` 双轨校验，[离线回归](tests/test_classical_ops_cli.py) 47 项全绿）。冻结训练源/数据/检查点保持不变；离线检视与单元测试不替代真实 T4 运行或人工文学质量验收。

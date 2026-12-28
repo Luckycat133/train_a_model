@@ -372,3 +372,35 @@ def test_inspect_and_compare_orthography_and_eos_rate(tmp_path: Path) -> None:
     assert "traditional" in html_cmp
     assert "simplified" in html_cmp
 
+
+def test_eos_rate_partial_bool_and_non_bool_values() -> None:
+    partial = si.inspect_payload(
+        {
+            "stats": {
+                "rows": [
+                    {"prompt": "p1", "continuation": "道可道", "ended_eos": True},
+                    {"prompt": "p2", "continuation": "仁義"},
+                ]
+            }
+        },
+        "partial.json",
+    )
+    assert partial["rows"][0]["ended_eos"] is True
+    assert partial["rows"][1]["ended_eos"] is False
+    assert partial["summary"]["eos_rate"] == 1.0
+
+    non_bool = si.inspect_payload(
+        {
+            "stats": {
+                "rows": [
+                    {"prompt": "p1", "continuation": "道可道", "ended_eos": "false"},
+                    {"prompt": "p2", "continuation": "仁義", "ended_eos": 1},
+                ]
+            }
+        },
+        "non_bool.json",
+    )
+    assert non_bool["rows"][0]["ended_eos"] is False
+    assert non_bool["rows"][1]["ended_eos"] is False
+    assert non_bool["summary"]["eos_rate"] is None
+

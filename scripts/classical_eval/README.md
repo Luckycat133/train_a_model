@@ -84,7 +84,7 @@ python -B -m scripts.classical_eval.panels "$ARCHIVE"/shared-*-samples-*.json \
 
 ## 古文样本复读高亮检视与双臂对照器（`sample_inspector.py`）
 
-- [sample_inspector.py](sample_inspector.py)（`classical-sample-inspection-v1` / `classical-sample-comparison-v1`，亦可通过 `lingmao samples` 调用）：纯标准库解析 Stage R5 `stats.rows` 与历史 `samples`/`items` 续写样本，精确标出重复 4-gram/8-gram 区间并输出 `distinct_2`/`distinct_4`、汉字占比与短收束统计；支持终端高亮与零 CDN 深浅双色 HTML5 单页检视或双臂并排对照报告（严格防 XSS、basename 路径脱敏、恒保 `quality_passed=false`）。
+- [sample_inspector.py](sample_inspector.py)（`classical-sample-inspection-v1` / `classical-sample-comparison-v1`，亦可通过 `lingmao samples` 调用）：纯标准库解析 Stage R5 `stats.rows` 与历史 `samples`/`items` 续写样本，精确标出重复 4-gram/8-gram 区间并输出 `distinct_2`/`distinct_4`、繁简字形剖面（`script_profile`：70 组互斥特征字对统计与 `han_ratio`）、严格布尔分母自然停顿率（`eos_rate`）与短收束统计；支持终端高亮与零 CDN 深浅双色 HTML5 单页检视或双臂并排对照报告（严格防 XSS、basename 路径脱敏、恒保 `quality_passed=false`）。
 
 ## 原子化阶段/轮次收尾打包与防篡改校验器（`epoch_closeout.py`）
 

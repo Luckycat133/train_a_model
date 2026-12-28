@@ -14,6 +14,12 @@
 - Convert `scripts/prepare_data.py` Unicode regex to a raw string literal, update `tokenizer.py` archive-status docstring, add `__all__` in `processor.py`, and clear Ruff lint checks across owned scripts/tests.
 - Add `ruff.toml` (`ruff==0.9.10` in CI baseline) with `refactor/*` push trigger and concurrency cancellation; fix `tests/tokenizer.py` undefined/shadowed names, remove unused variables across legacy test scripts, and sync relative documentation links.
 
+## [0.10.37] - 2026-12-28
+
+- 增强纯标准库古文样本质量检视器 `scripts/classical_eval/sample_inspector.py`（33 项离线测试全绿）：内置 70 组严格互斥的高频繁简特征字对（`TRAD_SIMP_PAIRS`）与 `analyze_script_profile()`，在单份检视（`inspect`）与双臂对照（`compare`）的 JSON、终端摘要及零 CDN HTML5 报告中补充 `script_profile`（`trad_hits`/`simp_hits`/`trad_ratio`/`script_label`/`han_ratio`）与基于显式布尔分母的 `eos_rate`（拒绝将非布尔字符串/整型强转为 `ended_eos`，恒保 `quality_passed=false`）。
+- 清理 `scripts/classical_eval/epoch_closeout_helpers.py` 中 8 处重构遗留重复顶层定义并修正模块文档字符串位置；在 `scripts/classical_eval/epoch_closeout.py` 的 `closeout-summary.md` 中新增安全转义的繁简字形/EOS 摘要（兼容 `inspect` 与 `compare` 双模式，无裸字典或反引号注入）。
+- 在 `tests/test_extracted_submodules.py` 新增纯标准库 AST 门禁（`test_extracted_modules_have_no_duplicate_top_level_definitions`）守卫已拆分辅助模块零重复顶层定义，并将该套件接入 `.github/workflows/ci.yml` 的 `baseline` 与 `stdlib-py39`（29 套纯标准库测试）；冻结活跃 R4d 训练源码、数据与检查点均保持不变。
+
 ## [0.10.36] - 2026-12-27
 
 - 将古文样本质量检视器 `sample_inspector.py` 集成入原子化阶段收尾打包器 `scripts/classical_eval/epoch_closeout.py`（38 项离线测试全绿）：`build` 子命令新增 `--samples`、`--baseline-samples` 与 `--no-sample-html`，支持单份检视与双臂并排对照，自动在 `closeout-report.json` 与 `closeout-summary.md` 写入 `sample_summary`（妥善处理基线 `rep4==0` 的 `None`/`N/A` 相对变化率）、原子写出零 CDN `sample-report.html` 并纳入 `SHA256SUMS` 防篡改校验，同时补全 `parent`/`checkpoint_inventory`/`quota_ledger`/`ablation` 等辅助输入路径的符号链接拒绝保护（恒保 `quality_passed=false`）。

@@ -359,7 +359,7 @@ def inspect_payload(payload: Dict[str, Any], source_name: str) -> Dict[str, Any]
     updates, raw_rows = _extract_rows(payload)
 
     rows: List[Dict[str, Any]] = []
-    eos_bool_present = False
+    eos_bool_count = 0
     ended_eos_count = 0
     for item in raw_rows:
         prompt = str(item.get("prompt", ""))
@@ -369,12 +369,12 @@ def inspect_payload(payload: Dict[str, Any], source_name: str) -> Dict[str, Any]
         continuation = str(cont_val or "")
         raw_eos = item.get("ended_eos")
         if isinstance(raw_eos, bool):
-            eos_bool_present = True
+            eos_bool_count += 1
             if raw_eos:
                 ended_eos_count += 1
             ended_eos = raw_eos
         else:
-            ended_eos = bool(raw_eos) if raw_eos is not None else False
+            ended_eos = False
         gen_tokens = item.get("generated_tokens")
         gen_int = (
             int(gen_tokens)
@@ -390,8 +390,8 @@ def inspect_payload(payload: Dict[str, Any], source_name: str) -> Dict[str, Any]
         fallback_han_ratio=mean_han_ratio,
     )
     eos_rate: Optional[float] = (
-        round(ended_eos_count / float(sample_count), 4)
-        if (eos_bool_present and sample_count > 0)
+        round(ended_eos_count / float(eos_bool_count), 4)
+        if eos_bool_count > 0
         else None
     )
     summary = {

@@ -329,6 +329,10 @@ def _load_sample_summary_and_html(
             mean_distinct_4_delta = float(cmp_summary.get("mean_distinct_4_delta", 0.0))
             if not (math.isfinite(mean_rep4_delta) and math.isfinite(mean_rep8_delta) and math.isfinite(mean_distinct_4_delta)):
                 raise EpochCloseoutError("samples-failed", "non-finite sample comparison delta")
+            for eos_key in ("baseline_eos_rate", "treatment_eos_rate"):
+                raw_eos = cmp_summary.get(eos_key)
+                if raw_eos is not None and not _is_finite_number(raw_eos):
+                    raise EpochCloseoutError("samples-failed", f"non-finite {eos_key}")
             sample_summary: Dict[str, Any] = {
                 "mode": "compare",
                 "baseline_source": os.path.basename(cmp_report.get("baseline_source", baseline_source)),
@@ -344,11 +348,21 @@ def _load_sample_summary_and_html(
                 "warnings": warnings,
                 "quality_passed": False,
             }
+            for prof_key in ("baseline_script_profile", "treatment_script_profile"):
+                if prof_key in cmp_summary:
+                    sample_summary[prof_key] = cmp_summary[prof_key]
+            for eos_key in ("baseline_eos_rate", "treatment_eos_rate"):
+                if eos_key in cmp_summary:
+                    raw_eos = cmp_summary[eos_key]
+                    sample_summary[eos_key] = None if raw_eos is None else float(raw_eos)
             html_text = None if no_sample_html else render_compare_html(cmp_report, title=f"{title} - Samples")
             return sample_summary, html_text
 
         insp_report = inspect_payload(treatment_payload, treatment_source)
         insp_summary = insp_report.get("summary", {})
+        raw_insp_eos = insp_summary.get("eos_rate")
+        if raw_insp_eos is not None and not _is_finite_number(raw_insp_eos):
+            raise EpochCloseoutError("samples-failed", "non-finite eos_rate")
         sample_summary = {
             "mode": "inspect",
             "source": os.path.basename(insp_report.get("source", treatment_source)),
@@ -363,6 +377,10 @@ def _load_sample_summary_and_html(
             "flagged_count": _strict_int(insp_summary.get("flagged_count"), 0),
             "quality_passed": False,
         }
+        if "script_profile" in insp_summary:
+            sample_summary["script_profile"] = insp_summary["script_profile"]
+        if "eos_rate" in insp_summary:
+            sample_summary["eos_rate"] = None if raw_insp_eos is None else float(raw_insp_eos)
         if not all(math.isfinite(sample_summary[k]) for k in ("mean_rep4", "mean_rep8", "mean_distinct_2", "mean_distinct_4", "mean_han_ratio")):
             raise EpochCloseoutError("samples-failed", "non-finite sample inspection metric")
         html_text = None if no_sample_html else render_inspect_html(insp_report, title=f"{title} - Samples")
@@ -371,6 +389,39 @@ def _load_sample_summary_and_html(
         raise
     except (OSError, ValueError) as exc:
         raise EpochCloseoutError("samples-failed", str(exc)) from exc
+
+
+def _sanitize_markdown_inline(value: Any) -> str:
+    text = str(value)
+    text = text.replace("`", "").replace("\r", " ").replace("\n", " ")
+    return " ".join(text.split())
+
+
+def _format_script_profile(val: Any) -> str:
+    if isinstance(val, dict):
+        label = _sanitize_markdown_inline(val.get("script_label") or "neutral")
+        trad_ratio = val.get("trad_ratio")
+        han_ratio = val.get("han_ratio")
+        trad_pct = (
+            f"{float(trad_ratio) * 100:.1f}%"
+            if isinstance(trad_ratio, (int, float)) and not isinstance(trad_ratio, bool) and math.isfinite(trad_ratio)
+            else "n/a"
+        )
+        han_pct = (
+            f"{float(han_ratio) * 100:.1f}%"
+            if isinstance(han_ratio, (int, float)) and not isinstance(han_ratio, bool) and math.isfinite(han_ratio)
+            else "n/a"
+        )
+        return f"{label} (trad={trad_pct}, han={han_pct})"
+    return _sanitize_markdown_inline(val)
+
+
+def _format_eos_rate(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return f"{float(val):.4f}"
+    return _sanitize_markdown_inline(val)
 
 
 def _render_summary_markdown(report: Dict[str, Any]) -> str:
@@ -459,6 +510,18 @@ def _render_summary_markdown(report: Dict[str, Any]) -> str:
                     f"- Warnings: `{len(sample_summary.get('warnings', []))}`",
                 ]
             )
+            if sample_summary.get("baseline_script_profile") is not None:
+                lines.append(
+                    f"- Baseline script profile: `{_format_script_profile(sample_summary['baseline_script_profile'])}`"
+                )
+            if sample_summary.get("treatment_script_profile") is not None:
+                lines.append(
+                    f"- Treatment script profile: `{_format_script_profile(sample_summary['treatment_script_profile'])}`"
+                )
+            base_eos = _format_eos_rate(sample_summary.get("baseline_eos_rate"))
+            treat_eos = _format_eos_rate(sample_summary.get("treatment_eos_rate"))
+            if base_eos is not None or treat_eos is not None:
+                lines.append(f"- EOS rate: `{base_eos or 'n/a'}` -> `{treat_eos or 'n/a'}`")
         else:
             lines.extend(
                 [
@@ -469,9 +532,10 @@ def _render_summary_markdown(report: Dict[str, Any]) -> str:
                 ]
             )
             if sample_summary.get("script_profile") is not None:
-                lines.append(f"- Script profile: `{sample_summary['script_profile']}`")
-            if sample_summary.get("eos_rate") is not None:
-                lines.append(f"- EOS rate: `{sample_summary['eos_rate']}`")
+                lines.append(f"- Script profile: `{_format_script_profile(sample_summary['script_profile'])}`")
+            eos_str = _format_eos_rate(sample_summary.get("eos_rate"))
+            if eos_str is not None:
+                lines.append(f"- EOS rate: `{eos_str}`")
     else:
         lines.append("- Not supplied.")
 

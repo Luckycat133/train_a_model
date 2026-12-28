@@ -23,7 +23,7 @@ if str(_REPO_ROOT) not in sys.path:
 from scripts.classical_eval import milestone_comparator, stage_trajectory  # noqa: E402
 from scripts.colab_r4 import checkpoint_inventory, quota_ledger  # noqa: E402
 
-CLI_VERSION = "0.10.36"
+CLI_VERSION = "0.10.37"
 
 PASSTHROUGH_TARGETS: Dict[str, str] = {
     "trajectory": "scripts.classical_eval.stage_trajectory:main",
