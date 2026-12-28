@@ -80,7 +80,7 @@ python -B -m scripts.classical_eval.panels "$ARCHIVE"/shared-*-samples-*.json \
 ## 零外部依赖交互式 HTML5 看板与统一 CLI（`dashboard.py` & `scripts/classical_ops.py`）
 
 - [dashboard.py](dashboard.py)（`classical-dashboard-v1`）：纯标准库将 `milestone_comparator` 报告及可选配额汇总/消融摘要渲染为单个零 CDN、零外链的 HTML5 页面，内置深浅双色 `color-scheme`、纯 SVG 双域 PPL 折线图（含防重叠刻度与父基线参考徽章）、轻量级悬浮提示、无障碍响应式表格与严格 HTML 转义（恒保 `quality_passed=false`）。
-- [../classical_ops.py](../classical_ops.py)（`lingmao` CLI）：通过 `pyproject.toml` 注册为 `lingmao`，提供 `doctor`、`list`、`demo`（~5 ms 跑通 6 阶段合成演练并生成 `dashboard.html` 与 `sample_report.html`）以及全部 20 个纯标准库子命令透传。
+- [../classical_ops.py](../classical_ops.py)（`lingmao` CLI）：通过 `pyproject.toml` 注册为 `lingmao`，提供 `doctor`、`list`、`demo`（~5 ms 跑通 6 阶段合成演练并生成 `dashboard.html` 与 `sample_report.html`）以及全部 21 个纯标准库子命令透传。
 
 ## 古文样本复读高亮检视与双臂对照器（`sample_inspector.py`）
 
@@ -89,3 +89,7 @@ python -B -m scripts.classical_eval.panels "$ARCHIVE"/shared-*-samples-*.json \
 ## 原子化阶段/轮次收尾打包与防篡改校验器（`epoch_closeout.py`）
 
 - [epoch_closeout.py](epoch_closeout.py)（`classical-epoch-closeout-v1` / `classical-epoch-closeout-verify-v1`，亦可通过 `lingmao closeout` 调用）：单命令串联 `stage_trajectory`、`milestone_comparator`、`dashboard`、`quota_ledger`、`checkpoint_inventory` 与可选 `sample_inspector`（`--samples`/`--baseline-samples`），在目标目录原子落盘 `closeout-report.json`（含 epoch 进度与剩步计算、basename 路径脱敏、恒保 `quality_passed=false`）、`closeout-summary.md`、`dashboard.html`、`sample-report.html` 及 `SHA256SUMS`；`verify` 子命令核验必需产物摘要、阻断路径穿越/符号链接/未追踪文件及 `NaN`/`Infinity` 注入。
+
+## Stage R6 纯古文文学语料筛选与 SFT 种子构造器（`literary_corpus_curator.py`）
+
+- [literary_corpus_curator.py](literary_corpus_curator.py)（`classical-literary-curation-v1` / `classical-sft-seed-v1`，亦可通过 `lingmao curate` 调用）：纯标准库实现 `classify`、`curate` 与 `build-sft` 子命令；整块剔除史藏/史志/方志/医藏与 `redirect_to` 空重定向桩，按细分文学白名单（`ci_qu`/`poetics_criticism`/`literary_anthology`/`arts_aesthetics`/`classical_notes`/`poetry`）原样保留古文字形（`orthography_preserved=true`），按固定词表校验字符 OOV 率并拒绝符号链接与非有限 JSON；`build-sft` 确定性构造聊天（`chat`）、写诗（`compose_poem`）、改诗（`revise_poem`，以真诗作目标并标记 `synthetic_draft=true`）与文言写作（`classical_writing`）四类样本（恒保 `quality_passed=false`）。

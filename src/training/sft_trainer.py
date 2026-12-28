@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 import os
@@ -120,11 +121,14 @@ def format_classical_sft_prompt(
                 formatted_turns = "".join(kept_middle) + last_block
 
     prompt = header + formatted_turns + footer
-    if max_prompt_chars is not None and len(prompt) > max_prompt_chars and len(header) + len(footer) < max_prompt_chars:
-        # Trim from the start of formatted_turns (middle turns) while preserving footer.
-        overflow = len(prompt) - max_prompt_chars
-        trimmed_turns = formatted_turns[overflow:]
-        prompt = header + trimmed_turns + footer
+    if max_prompt_chars is not None and max_prompt_chars > 0 and len(prompt) > max_prompt_chars:
+        if len(header) + len(footer) < max_prompt_chars:
+            # Trim from the start of formatted_turns (middle turns) while preserving footer.
+            overflow = len(prompt) - max_prompt_chars
+            trimmed_turns = formatted_turns[overflow:]
+            prompt = header + trimmed_turns + footer
+        else:
+            prompt = prompt[-max_prompt_chars:]
     return prompt
 
 
@@ -292,8 +296,8 @@ class SFTTrainer(BaseTrainer):
             config = SFTConfig()
         if accelerator is not None:
             raise NotImplementedError("Experimental SFT supports only single-process execution without Accelerate")
-        if config.accumulation_steps < 1:
-            raise ValueError("accumulation_steps must be >= 1")
+        if type(config.accumulation_steps) is not int or config.accumulation_steps < 1:
+            raise ValueError("accumulation_steps must be a positive integer")
         if not (config.response_loss_only and config.mask_prompt_tokens):
             raise ValueError("Experimental SFT supervises response tokens only")
         if config.mode != "modern" or config.use_sliding_window or config.compile_model:
@@ -310,12 +314,12 @@ class SFTTrainer(BaseTrainer):
         self.tokenizer = tokenizer
         self.ignore_token_id = config.ignore_token_id
         amp_dtype_name = str(getattr(config, "amp_dtype", "float16")).lower()
+        if amp_dtype_name not in ("float16", "bfloat16"):
+            raise ValueError(f"Unsupported amp_dtype: {config.amp_dtype!r}")
         if amp_dtype_name == "bfloat16":
             self._amp_dtype = torch.bfloat16 if torch is not None else None
-        elif amp_dtype_name == "float16":
-            self._amp_dtype = torch.float16 if torch is not None else None
         else:
-            raise ValueError(f"Unsupported amp_dtype: {config.amp_dtype!r}")
+            self._amp_dtype = torch.float16 if torch is not None else None
         is_cuda = torch is not None and getattr(self.device, "type", str(self.device)).startswith("cuda")
         self._amp_enabled = bool(getattr(config, "use_amp", False) and is_cuda)
         if self._amp_enabled and amp_dtype_name == "float16":
@@ -417,7 +421,12 @@ class SFTTrainer(BaseTrainer):
                 k: v.to(self.device) if hasattr(v, "to") else v
                 for k, v in batch.items()
             }
-            with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._amp_enabled):
+            autocast_ctx = (
+                torch.amp.autocast(self.device.type, dtype=self._amp_dtype, enabled=True)
+                if self._amp_enabled and torch is not None
+                else nullcontext()
+            )
+            with autocast_ctx:
                 loss, metrics = self.compute_loss(prepared_batch)
 
             scaled_loss = loss / accum_steps
@@ -444,6 +453,7 @@ class SFTTrainer(BaseTrainer):
                     self.scheduler.step()
 
                 self.optimizer.zero_grad(set_to_none=True)
+                self.global_step += 1
                 micro_in_window = 0
 
             total_loss += float(metrics.get("loss", loss.item()))
@@ -464,13 +474,17 @@ class SFTTrainer(BaseTrainer):
             if self.scheduler is not None:
                 self.scheduler.step()
             self.optimizer.zero_grad(set_to_none=True)
+            self.global_step += 1
 
         denom = max(1, step_count)
+        avg_loss = total_loss / denom
         return {
             "epoch": float(epoch),
-            "loss": total_loss / denom,
+            "loss": avg_loss,
+            "train_loss": avg_loss,
             "accuracy": total_acc / denom,
             "num_tokens": total_tokens,
+            "step": self.global_step,
         }
 
     def save_sft_checkpoint(
@@ -512,7 +526,7 @@ class SFTTrainer(BaseTrainer):
             raise RuntimeError("PyTorch is required to load SFT checkpoints")
         target = Path(path)
         loc = map_location if map_location is not None else self.device
-        payload = torch.load(str(target), map_location=loc)
+        payload = torch.load(str(target), map_location=loc, weights_only=True)
 
         if self.model is not None and payload.get("model_state_dict") is not None:
             self.model.load_state_dict(payload["model_state_dict"])

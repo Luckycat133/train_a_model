@@ -57,7 +57,7 @@ def test_pyproject_toml_metadata_and_entrypoints() -> None:
 
     project = data["project"]
     assert project["name"] == "lingmao-moyun"
-    assert project["version"] == "0.10.37"
+    assert project["version"] == "0.10.38"
     assert project["requires-python"] == ">=3.9"
     assert project["dependencies"] == []
     assert project["scripts"]["lingmao"] == "scripts.classical_ops:main"
@@ -71,7 +71,7 @@ def test_doctor_text_output(capsys: pytest.CaptureFixture[str]) -> None:
     rc = classical_ops.main(["doctor"])
     captured = capsys.readouterr()
     assert rc == 0
-    assert "lingmao doctor v0.10.37" in captured.out
+    assert "lingmao doctor v0.10.38" in captured.out
     assert "ops/eval stdlib tools: 21/21 available" in captured.out
 
 
@@ -157,7 +157,7 @@ def test_unknown_command_returns_exit_code_2(capsys: pytest.CaptureFixture[str])
 def test_empty_argv_and_version_flags(capsys: pytest.CaptureFixture[str]) -> None:
     assert classical_ops.main([]) == 2
     assert classical_ops.main(["--version"]) == 0
-    assert "0.10.37" in capsys.readouterr().out
+    assert "0.10.38" in capsys.readouterr().out
 
 
 def test_passthrough_trajectory(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

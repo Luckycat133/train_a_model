@@ -2,6 +2,10 @@
 
 ## 当前维护入口 — 2026-12-13
 
+### 0.10.38 Stage R6 纯古文文学筛选、GPU SFT 引擎与 Stage R5 收官
+
+新增纯标准库[Stage R6 纯古文文学语料筛选与 SFT 种子构造器](scripts/classical_eval/literary_corpus_curator.py)（`lingmao curate`，整块剔除史志与 `redirect_to` 空桩、按细分文学白名单保留原字并做固定词表 OOV 审计、构造聊天/写诗/改诗/文言写作四类 SFT 种子，恒保 `quality_passed=false`，[离线回归](tests/test_classical_eval_literary_curator.py) 27 项全绿），纳入 `.github/workflows/ci.yml` `baseline`/`stdlib-py39`（30 套纯标准库测试）与 `lingmao` CLI（24 项命令，[离线回归](tests/test_classical_ops_cli.py) 48 项全绿）；升级 [src/training/sft_trainer.py](src/training/sft_trainer.py) 支持单卡 CUDA AMP（`float16`/`bfloat16` + `GradScaler`）、真实梯度累积、梯度检查点、原子 `weights_only=True` 检查点读写与四类纯古文 SFT 提示模板（[tests/test_sft_trainer_classical.py](tests/test_sft_trainer_classical.py)）。同步记录 Stage R5 第二遍 `18,312 / 18,312` 步完整收官实绩（`step 18,056` 旧域 PPL `45.8249`）。冻结训练源/数据/检查点保持不变；离线筛选与单元测试不替代真实 T4 运行或人工文学质量验收。
+
 ### 0.10.37 古文样本繁简字形/EOS 剖析、收尾辅助模块去重与 AST 门禁
 
 为[古文样本质量检视器](scripts/classical_eval/sample_inspector.py)新增纯标准库 70 组互斥繁简特征字对剖析（`script_profile`：`trad_hits`/`simp_hits`/`trad_ratio`/`script_label`/`han_ratio`）与严格布尔分母 `eos_rate`，并在[阶段收尾打包器](scripts/classical_eval/epoch_closeout.py)的 Markdown 摘要中安全渲染 `inspect`/`compare` 双模式字形与自然停顿指标（恒保 `quality_passed=false`）；彻底去重 [epoch_closeout_helpers.py](scripts/classical_eval/epoch_closeout_helpers.py) 中 8 处重复顶层定义，在 [test_extracted_submodules.py](tests/test_extracted_submodules.py) 新增纯标准库 AST 零重复定义守卫并纳入 `.github/workflows/ci.yml` `baseline` 与 `stdlib-py39`（29 套纯标准库测试）。冻结训练源/数据/检查点保持不变；离线检视与单元测试不替代真实 T4 运行或人工文学质量验收。

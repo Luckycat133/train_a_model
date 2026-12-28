@@ -65,6 +65,22 @@ def test_sft_trainer_preserves_accelerator_not_implemented():
         SFTTrainer(config=SFTConfig(), accelerator=object())
 
 
+def test_format_classical_sft_prompt_respects_small_max_prompt_chars():
+    messages = [
+        {"role": "system", "content": "守格律，尚雅正。"},
+        {"role": "user", "content": "春夜喜雨，好雨知時節，當春乃發生。"},
+    ]
+    prompt = format_classical_sft_prompt(messages, task="compose_poem", max_prompt_chars=12)
+    assert len(prompt) <= 12
+
+
+def test_sft_trainer_rejects_bool_accumulation_steps_and_invalid_amp_dtype():
+    with pytest.raises(ValueError, match="accumulation_steps"):
+        SFTTrainer(config=SFTConfig(accumulation_steps=True), device="cpu")
+    with pytest.raises(ValueError, match="amp_dtype"):
+        SFTTrainer(config=SFTConfig(amp_dtype="float32"), device="cpu")
+
+
 def test_torch_sft_config_grad_accum_and_atomic_checkpoint(tmp_path):
     torch = pytest.importorskip("torch")
     nn = torch.nn

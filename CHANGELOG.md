@@ -14,6 +14,12 @@
 - Convert `scripts/prepare_data.py` Unicode regex to a raw string literal, update `tokenizer.py` archive-status docstring, add `__all__` in `processor.py`, and clear Ruff lint checks across owned scripts/tests.
 - Add `ruff.toml` (`ruff==0.9.10` in CI baseline) with `refactor/*` push trigger and concurrency cancellation; fix `tests/tokenizer.py` undefined/shadowed names, remove unused variables across legacy test scripts, and sync relative documentation links.
 
+## [0.10.38] - 2026-12-28
+
+- 新增纯标准库 Stage R6 纯古文诗意语料筛选与 SFT 种子构造器 `scripts/classical_eval/literary_corpus_curator.py`（`lingmao curate`，支持 `classify`、`curate` 与 `build-sft` 子命令；27 项离线测试全绿）：整块剔除史藏/史志/方志/医藏等非文学语料，按细分文学白名单（`ci_qu`/`poetics_criticism`/`literary_anthology`/`arts_aesthetics`/`classical_notes`/`poetry`）分类并显式隔离 `redirect_to` 空重定向桩文件，原样保留古文字形（`orthography_preserved=true`），按固定词表校验字符 OOV 率与非有限数/符号链接安全门禁（`classical-literary-curation-v1` / `classical-sft-seed-v1`，恒保 `quality_passed=false`）；`build-sft` 支持诗词与古今对照输入确定性生成聊天（`chat`）、写诗（`compose_poem`）、改诗（`revise_poem`，以真诗作目标并标记 `synthetic_draft=true`）与文言写作（`classical_writing`）四类样本，且接入 `.github/workflows/ci.yml` 的 `baseline` 与 `stdlib-py39`（30 套纯标准库测试）。
+- 升级实验性 `src/training/sft_trainer.py` 以面向免费单卡 T4 与纯古文 SFT：解除 CPU-only 限制，新增 CUDA AMP（`float16`/`bfloat16` + `GradScaler`，CPU 路径使用 `nullcontext()`）、真实梯度累积（严格正整数校验）、梯度检查点与原子检查点读写（`save_sft_checkpoint` / `load_sft_checkpoint` 强制 `weights_only=True`），并新增零依赖四类纯古文 SFT 提示模板（`CLASSICAL_SFT_TASKS` 与 `format_classical_sft_prompt` 硬上限截断；见 `tests/test_sft_trainer_classical.py`）。
+- 扩展统一 `lingmao` CLI（`scripts/classical_ops.py`，48 项离线测试全绿）至 24 项命令（含 21 个纯标准库评测与运维工具，新增 `lingmao curate`）；同步 Stage R5 第二遍完整收官实绩（`18,312 / 18,312` 步完结，里程碑 `step 18,056` 旧域 PPL 再创全历史新低 **`45.8249`**、较冻结 R4d 父点 `-1.0701`，新域 `250.5355`、`step 17,056` 为 `249.8719`，`18,312` 步五题样本 `rep8=0.0000`、`rep4≈1.20%`）。冻结活跃 R4d 与已完结 Stage R5 训练源码、数据与检查点均保持不变；离线筛选、单元测试与单点 PPL 不替代真实 T4 运行或人工文学质量验收。
+
 ## [0.10.37] - 2026-12-28
 
 - 增强纯标准库古文样本质量检视器 `scripts/classical_eval/sample_inspector.py`（33 项离线测试全绿）：内置 70 组严格互斥的高频繁简特征字对（`TRAD_SIMP_PAIRS`）与 `analyze_script_profile()`，在单份检视（`inspect`）与双臂对照（`compare`）的 JSON、终端摘要及零 CDN HTML5 报告中补充 `script_profile`（`trad_hits`/`simp_hits`/`trad_ratio`/`script_label`/`han_ratio`）与基于显式布尔分母的 `eos_rate`（拒绝将非布尔字符串/整型强转为 `ended_eos`，恒保 `quality_passed=false`）。

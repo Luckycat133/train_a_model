@@ -43,6 +43,11 @@ def test_classify_source_path_rejects_non_literary(rel_path: str, title: str, ex
     ("rel_path", "expected_category"),
     [
         ("诗藏/唐詩三百首.md", "poetry"),
+        ("诗藏/诗集/唐诗.md", "poetry"),
+        ("诗藏/词集/词选.md", "ci_qu"),
+        ("诗藏/剧曲/云谣集.md", "ci_qu"),
+        ("诗藏/诗话/然脂余韵.md", "poetics_criticism"),
+        ("诗藏/词话/看山阁.md", "poetics_criticism"),
         ("chinese-poetry/poet.tang.0.json.md", "poetry"),
         ("词集/稼軒長短句.md", "ci_qu"),
         ("剧曲/牡丹亭.md", "ci_qu"),
@@ -129,6 +134,18 @@ def test_classify_source_path_segment_scoped_rejects_and_title_exceptions() -> N
     rejected = curator.classify_source_path("集藏/文总集/卷一.md", title="太祖實錄")
     assert rejected["accepted"] is False
     assert rejected["reason"] == "chronicle_or_gazetteer"
+
+
+def test_curate_markdown_redirect_stub_rejected_explicitly(tmp_path: Path) -> None:
+    src_dir = tmp_path / "corpus"
+    (src_dir / "诗藏" / "诗集").mkdir(parents=True)
+    redirect_doc = "---\ntitle: 某書\nredirect_to: 诗藏/诗集/他書.md\n---\n\n"
+    (src_dir / "诗藏" / "诗集" / "stub.md").write_text(redirect_doc, encoding="utf-8")
+
+    manifest = curator.curate_markdown_sources(src_dir, tmp_path / "out")
+    assert manifest["accepted_documents"] == 0
+    assert manifest["rejected_reasons"] == {"redirect_stub": 1}
+    assert "empty_after_cleaning" not in manifest["rejected_reasons"]
 
 
 def test_curate_markdown_rejects_invalid_oov_threshold(tmp_path: Path) -> None:

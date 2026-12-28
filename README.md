@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) | [English](./README_en.md)
 
-[![Version](https://img.shields.io/badge/version-0.10.37-10b981.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.10.38-10b981.svg)](./CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-38bdf8.svg)](./pyproject.toml)
 [![Ops%2FEval%20Deps](https://img.shields.io/badge/ops%20%26%20eval%20deps-0%20external%20(pure%20stdlib)-f59e0b.svg)](./pyproject.toml)
 [![Offline%20Tests](https://img.shields.io/badge/offline%20tests-1%2C750%2B%20passing-10b981.svg)](./tests/)
@@ -45,7 +45,8 @@ lingmao demo --out-dir ./demo_out
 | --- | --- | --- |
 | `lingmao doctor` | 极速环境自检与纯标准库工具盘点 | `scripts/classical_ops.py` |
 | `lingmao demo` | 合成 6 阶段端到端演练 + 生成 `dashboard.html` 与 `sample_report.html` | `scripts/classical_ops.py` |
-| `lingmao list` | 按分类列出全部 23 个内置及纯标准库子命令与就绪状态 | `scripts/classical_ops.py` |
+| `lingmao list` | 按分类列出全部 24 个内置及纯标准库子命令与就绪状态 | `scripts/classical_ops.py` |
+| `lingmao curate` | Stage R6 纯古文文学语料去史志筛选、词表 OOV 审计与四类 SFT 种子构造 | `scripts/classical_eval/literary_corpus_curator.py` |
 | `lingmao closeout` | 阶段/轮次原子收尾打包与 `SHA256SUMS` 防篡改校验 | `scripts/classical_eval/epoch_closeout.py` |
 | `lingmao samples` | 古文续写样本复读高亮检视与双臂并排零 CDN HTML 对照 | `scripts/classical_eval/sample_inspector.py` |
 | `lingmao trajectory` | 跨里程碑双域 PPL 与面板回归轨迹分析 | `scripts/classical_eval/stage_trajectory.py` |
@@ -67,15 +68,16 @@ pip install -e ".[train]"
 
 - **架构与数据**：126M 参数从零训练 Transformer（12 层、768 维、12 头、16,539 词表、权值共享），约 7,500 万 token 清洗古文语料。
 - **受控重复抑制消融（200 步 126M 真实 T4 对照）**：`han_local`（`repetition_weight=0.1`）将 5 题面板 4-gram 复读率 `rep4` 从 `1.183%` 降至 **`0.610%`（-48.5%）**，同时旧域 PPL 持平、新域 PPL 小幅改善。
-- **Stage R5 双域验证轨迹（跨 `cuDNN 92900 -> 92400` 隔离权重迁移，14 里程碑 `stage_trajectory` 0 告警）**：
+- **Stage R5 第二遍完结双域验证轨迹（跨 `cuDNN 92900 -> 92400` 隔离权重迁移，`18,312 / 18,312` 步完整收官，`stage_trajectory` 0 告警）**：
 
 | 阶段里程碑 | 旧域验证 PPL（727,369） | 新域验证 PPL（60,847） | 相对冻结父点（`46.8950 / 250.8551`） | 状态说明 |
 | --- | ---: | ---: | --- | --- |
 | R5 step `200` | `46.9689` | `252.8597` | `+0.0739 / +2.0046` | `han_local` 消融胜出起点 |
 | R5 step `6,000` | `46.3106` | `250.8497` | `-0.5844 / -0.0054` | 首次双域全面超越冻结父点参考线 |
-| R5 step `7,000` | `46.2440` | **`249.3818`** | `-0.6510 / -1.4733` | 新域首次击穿 `250.0`（当前新域最低） |
+| R5 step `7,000` | `46.2440` | **`249.3818`** | `-0.6510 / -1.4733` | 新域首次击穿 `250.0`（全阶段新域最低） |
 | R5 step `13,056` | `45.9465` | `249.8305` | `-0.9485 / -1.0246` | 旧域首次击穿 `46.0` + 第二遍重破新域 `250.0` |
-| R5 step `16,056` | **`45.8425`** | `250.2934` | **`-1.0525 / -0.5617`** | 同步数较冻结 R4d 父点低 `1.0525` PPL，再创全历史最低 |
+| R5 step `17,056` | `45.8473` | `249.8719` | `-1.0477 / -0.9832` | 尾段再次击穿新域 `250.0` |
+| R5 step `18,056` | **`45.8249`** | `250.5355` | **`-1.0701 / -0.3196`** | 全历史最低旧域 PPL（随后 `18,312` 步完整收官，5 题 `rep8=0.0000`、`rep4≈1.20%`） |
 
 > 注：上述数字为真实验证集 PPL，跨 cuDNN 版本比较仅供趋势参考；`quality_passed=false`，人工盲评与完整开发集评测独立进行。
 
@@ -86,6 +88,10 @@ pip install -e ".[train]"
 数据下载器支持按分类和页数获取 Wiki 内容，按朝代和首数选择诗词。例如 `WikiDownloader(language="zh").download_by_category("唐朝", max_pages=5)` 或 `PoetryDownloader().download_song(max_poems=10)`。诗词上限为 `None` 时读取选定朝代的全部文件，为 `0` 时写入空结果并跳过抓取。
 
 `scripts/train_usable_model.py` 支持在 CPU 上训练、加载生成的 checkpoint 并续写短文本。按轮保存的 checkpoint 含优化器状态，最佳模型保存轮次和训练损失，最终模型仅保存参数和模型配置。
+
+## 0.10.38 Stage R6 纯古文文学筛选、GPU SFT 引擎与 Stage R5 收官（2026-12-28）
+
+新增纯标准库[Stage R6 纯古文诗意语料筛选与 SFT 种子构造器](scripts/classical_eval/literary_corpus_curator.py)（`lingmao curate`，提供 `classify`/`curate`/`build-sft` 子命令，剔除史志与 `redirect_to` 空桩、按细分文学白名单保原字过滤、执行固定词表 OOV 审计并生成聊天/写诗/改诗/文言写作四类种子，恒保 `quality_passed=false`；[离线回归](tests/test_classical_eval_literary_curator.py) 27 项全绿）；升级 [src/training/sft_trainer.py](src/training/sft_trainer.py) 支持单卡 CUDA AMP（`float16`/`bfloat16` + `GradScaler`）、真实梯度累积、梯度检查点、原子 `weights_only=True` 检查点读写与四类纯古文 SFT 提示模板（[tests/test_sft_trainer_classical.py](tests/test_sft_trainer_classical.py)）；同步将 `lingmao` CLI 扩展至 24 项命令（[离线回归](tests/test_classical_ops_cli.py) 48 项全绿）并将 `baseline`/`stdlib-py39` CI 扩展至 30 套纯标准库测试，记录 Stage R5 第二遍 `18,312 / 18,312` 步完整收官实绩。冻结训练源、数据与检查点未动；离线筛选与单元测试不替代真实 T4 运行或人工文学质量验收。
 
 ## 0.10.36 收尾打包样本集成与 6 阶段 `lingmao demo`（2026-12-27）
 

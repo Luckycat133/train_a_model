@@ -4,7 +4,7 @@
 
 [English Overview](./README_en.md) | [Canonical README](./README.md)
 
-[![Version](https://img.shields.io/badge/version-0.10.37-10b981.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.10.38-10b981.svg)](./CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-38bdf8.svg)](./pyproject.toml)
 [![Ops%2FEval%20Deps](https://img.shields.io/badge/ops%20%26%20eval%20deps-0%20external%20(pure%20stdlib)-f59e0b.svg)](./pyproject.toml)
 [![Offline%20Tests](https://img.shields.io/badge/offline%20tests-1%2C750%2B%20passing-10b981.svg)](./tests/)
@@ -34,7 +34,7 @@ cd train_a_model
 # Recommended inside a virtualenv (or run directly without installing via python3 -m scripts.classical_ops)
 pip install -e . --no-deps
 
-# 1. Instant environment check & full 23-command catalog (<100 ms)
+# 1. Instant environment check & full 24-command catalog (<100 ms)
 lingmao doctor
 lingmao list
 
@@ -46,6 +46,9 @@ lingmao samples --help
 
 # 4. Build & verify a tamper-evident stage/epoch closeout bundle (SHA256SUMS + report + dashboard)
 lingmao closeout --help
+
+# 5. Curate non-chronicle Classical Chinese literary corpora & build SFT seeds
+lingmao curate --help
 ```
 
 Or run without installing: `python3 -m scripts.classical_ops demo --out-dir ./demo_out`.
@@ -56,7 +59,7 @@ For full PyTorch training dependencies: `pip install -e ".[train]"`.
 ## Real 126M Classical Chinese Pretraining Highlights (Free Colab T4)
 
 - **Controlled Repetition Ablation (200-step 126M T4)**: `han_local` (`repetition_weight=0.1`) reduced 4-gram repetition `rep4` from `1.183%` to **`0.610%` (-48.5%)** without harming dual-domain PPL.
-- **Stage R5 Dual-Domain Convergence (14 milestones, 0 `stage_trajectory` alerts, cross-runtime `cuDNN 92900 -> 92400` advisory reference)**:
+- **Stage R5 Epoch 2 Complete Dual-Domain Convergence (`18,312 / 18,312` steps, 0 `stage_trajectory` alerts, cross-runtime `cuDNN 92900 -> 92400` advisory reference)**:
 
 | Milestone | Old-Domain PPL (727,369) | New-Domain PPL (60,847) | Delta vs. Frozen Parent (`46.8950 / 250.8551`) | Highlight |
 | --- | ---: | ---: | --- | --- |
@@ -64,7 +67,8 @@ For full PyTorch training dependencies: `pip install -e ".[train]"`.
 | R5 step `6,000` | `46.3106` | `250.8497` | `-0.5844 / -0.0054` | First dual-domain surpass of parent reference |
 | R5 step `7,000` | `46.2440` | **`249.3818`** | `-0.6510 / -1.4733` | First break below `250.0` (best new-domain PPL) |
 | R5 step `13,056` | `45.9465` | `249.8305` | `-0.9485 / -1.0246` | First break below `46.0` + Epoch 2 return below `250.0` |
-| R5 step `16,056` | **`45.8425`** | `250.2934` | **`-1.0525 / -0.5617`** | All-time best old-domain PPL (`-1.0525` vs frozen parent at step 16,056) |
+| R5 step `17,056` | `45.8473` | `249.8719` | `-1.0477 / -0.9832` | Late-epoch return below `250.0` |
+| R5 step `18,056` | **`45.8249`** | `250.5355` | **`-1.0701 / -0.3196`** | All-time best old-domain PPL (Epoch 2 finished at `18,312`, `rep8=0.0000`, `rep4≈1.20%`) |
 
 ---
 

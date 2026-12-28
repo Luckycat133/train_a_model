@@ -64,12 +64,12 @@ _REJECT_PREFIX_RULES: Sequence[Tuple[str, Tuple[str, ...]]] = (
 
 # Conservative allowlist for pure Classical Chinese literary/poetic collections.
 _ACCEPT_CATEGORY_RULES: Sequence[Tuple[str, Tuple[str, ...]]] = (
-    ("poetry", ("诗藏", "詩藏", "诗集", "詩集", "楚辞", "楚辭", "汉赋", "漢賦", "对联", "對聯", "chinese-poetry")),
     ("ci_qu", ("词集", "詞集", "剧曲", "劇曲")),
     ("poetics_criticism", ("诗话", "詩話", "词话", "詞話", "集藏/文评", "集藏/文評")),
     ("literary_anthology", ("集藏/四库别集", "集藏/四庫別集", "集藏/文总集", "集藏/文總集")),
     ("arts_aesthetics", ("艺藏", "藝藏")),
     ("classical_notes", ("子藏/笔记", "子藏/筆記", "子藏/诸子", "子藏/諸子")),
+    ("poetry", ("诗藏", "詩藏", "诗集", "詩集", "楚辞", "楚辭", "汉赋", "漢賦", "对联", "對聯", "chinese-poetry")),
 )
 
 _PUA_AND_PLACEHOLDER_RE = re.compile(r"[\ue000-\uf8ff\ufffd□■◇◻█〓〼]")
@@ -159,9 +159,10 @@ def classify_source_path(rel_path: str, title: str = "") -> Dict[str, Any]:
     }
 
 
-def _parse_frontmatter_and_title(raw_text: str, fallback_title: str) -> Tuple[str, str]:
+def _parse_frontmatter_and_title(raw_text: str, fallback_title: str) -> Tuple[str, str, bool]:
     title = fallback_title
     body = raw_text
+    has_redirect_stub = False
     match = _FRONTMATTER_RE.match(raw_text)
     if match:
         fm_block = match.group(1)
@@ -170,11 +171,12 @@ def _parse_frontmatter_and_title(raw_text: str, fallback_title: str) -> Tuple[st
             if ":" not in line:
                 continue
             key, val = line.split(":", 1)
-            if key.strip().lower() in ("title", "name"):
-                cleaned_val = val.strip().strip("\"'")
-                if cleaned_val:
-                    title = cleaned_val
-                break
+            norm_key = key.strip().lower()
+            cleaned_val = val.strip().strip("\"'")
+            if norm_key == "redirect_to" and cleaned_val:
+                has_redirect_stub = True
+            elif norm_key in ("title", "name") and title == fallback_title and cleaned_val:
+                title = cleaned_val
     if title == fallback_title:
         for line in body.splitlines():
             stripped = line.strip()
@@ -183,7 +185,7 @@ def _parse_frontmatter_and_title(raw_text: str, fallback_title: str) -> Tuple[st
                 if heading:
                     title = heading
                     break
-    return title, body
+    return title, body, has_redirect_stub
 
 def _has_unbalanced_brackets(text: str) -> bool:
     pairs = (("【", "】"), ("（", "）"))
@@ -320,7 +322,7 @@ def curate_markdown_sources(
         rel_path = file_path.relative_to(input_path).as_posix()
         fallback_title = file_path.stem
         raw_text = file_path.read_text(encoding="utf-8")
-        title, body = _parse_frontmatter_and_title(raw_text, fallback_title)
+        title, body, has_redirect_stub = _parse_frontmatter_and_title(raw_text, fallback_title)
 
         classification = classify_source_path(rel_path, title=title)
         if not classification["accepted"]:
@@ -345,7 +347,8 @@ def curate_markdown_sources(
             kept_lines.append(cleaned)
 
         if not kept_lines:
-            rejected_reasons["empty_after_cleaning"] = rejected_reasons.get("empty_after_cleaning", 0) + 1
+            reason = "redirect_stub" if (has_redirect_stub and not body.strip()) else "empty_after_cleaning"
+            rejected_reasons[reason] = rejected_reasons.get(reason, 0) + 1
             continue
 
         doc_text = "\n".join(kept_lines)
