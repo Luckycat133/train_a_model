@@ -60,6 +60,7 @@ jobs:
           tests/test_classical_eval_panel_regression.py
           tests/test_classical_eval_sample_inspector.py
           tests/test_classical_eval_stage_trajectory.py
+          tests/test_classical_eval_literary_curator.py
           tests/test_classical_repetition_local.py
           tests/test_classical_repetition_scope.py
           tests/test_classical_reuse.py
@@ -134,7 +135,7 @@ jobs:
         run: python -m pip install 'pytest>=8.0,<9'
       - name: Compile pure-stdlib modules
         run: python -m compileall -q src scripts/classical_eval scripts/colab_r4 experiments/classical_mlx
-      - name: Run all 29 pure-stdlib test suites
+      - name: Run all 30 pure-stdlib test suites
         run: >-
           python -m pytest -q
           tests/test_classical_eval_panels.py
@@ -150,6 +151,8 @@ jobs:
           tests/test_classical_eval_panel_regression.py
           tests/test_classical_eval_sample_inspector.py
           tests/test_classical_eval_stage_trajectory.py
+          tests/test_classical_eval_literary_curator.py
+          tests/test_classical_eval_literary_curator.py
           tests/test_classical_repetition_local.py
           tests/test_classical_repetition_scope.py
           tests/test_classical_reuse.py

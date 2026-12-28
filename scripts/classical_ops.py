@@ -46,6 +46,7 @@ PASSTHROUGH_TARGETS: Dict[str, str] = {
     "ablation-orchestrate": "scripts.colab_r4.ablation_orchestrator:main",
     "ablation-dry-run": "scripts.colab_r4.ablation_dry_run_report:main",
     "ablation-archive": "scripts.colab_r4.ablation_archive:main",
+    "curate": "scripts.classical_eval.literary_corpus_curator:main",
 }
 
 COMMAND_CATALOG: Dict[str, Tuple[str, str]] = {
@@ -72,6 +73,7 @@ COMMAND_CATALOG: Dict[str, Tuple[str, str]] = {
     "ablation-orchestrate": ("ops", "Orchestrate multi-stage ablation workflows."),
     "ablation-dry-run": ("ops", "Produce ablation dry-run reports."),
     "ablation-archive": ("ops", "Archive completed ablation artifacts."),
+    "curate": ("eval", "Curate Classical Chinese literary corpora and build SFT seeds."),
 }
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")

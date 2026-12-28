@@ -72,7 +72,7 @@ def test_doctor_text_output(capsys: pytest.CaptureFixture[str]) -> None:
     captured = capsys.readouterr()
     assert rc == 0
     assert "lingmao doctor v0.10.37" in captured.out
-    assert "ops/eval stdlib tools: 20/20 available" in captured.out
+    assert "ops/eval stdlib tools: 21/21 available" in captured.out
 
 
 def test_doctor_json_output(capsys: pytest.CaptureFixture[str]) -> None:
@@ -83,7 +83,7 @@ def test_doctor_json_output(capsys: pytest.CaptureFixture[str]) -> None:
     assert payload["schema_version"] == "lingmao-doctor-v1"
     assert payload["ok"] is True
     assert payload["quality_passed"] is False
-    assert payload["ops_eval_tools_available"] == 20
+    assert payload["ops_eval_tools_available"] == 21
     assert isinstance(payload["torch_available"], bool)
     assert payload["elapsed_ms"] >= 0.0
 
@@ -285,7 +285,7 @@ def test_list_text_and_json_categories(capsys: pytest.CaptureFixture[str]) -> No
     assert payload["schema_version"] == "lingmao-command-list-v1"
     assert payload["quality_passed"] is False
     assert payload["category"] == "eval"
-    assert payload["total_commands"] == 10
+    assert payload["total_commands"] == 11
     assert all(cmd["category"] == "eval" for cmd in payload["commands"])
 
 
@@ -308,8 +308,8 @@ def test_doctor_checks_all_passthrough_modules_and_preserves_keys(capsys: pytest
         "elapsed_ms",
     }
     assert expected_keys.issubset(payload.keys())
-    assert payload["ops_eval_tools_total"] == 20
-    assert payload["ops_eval_tools_available"] == 20
+    assert payload["ops_eval_tools_total"] == 21
+    assert payload["ops_eval_tools_available"] == 21
     assert payload["ok"] is True
     for target in classical_ops.PASSTHROUGH_TARGETS.values():
         mod_name = target.split(":", 1)[0]
@@ -352,6 +352,7 @@ def test_demo_json_summary_schema(tmp_path: Path, capsys: pytest.CaptureFixture[
         "ablation-orchestrate",
         "ablation-dry-run",
         "ablation-archive",
+        "curate",
     ],
 )
 def test_passthrough_help_exits_zero(cmd: str, capsys: pytest.CaptureFixture[str]) -> None:
