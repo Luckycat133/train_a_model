@@ -115,9 +115,15 @@ def test_kv_cache_matches_full_prefix_and_generates() -> None:
         tail_logits, _ = model(input_ids[:, 6:], past_key_values=presents_half, use_cache=True)
         assert torch.allclose(tail_logits, logits_full[:, 6:, :], atol=1e-4)
 
-    # generate() runs cleanly.
-    out = model.generate(input_ids[:, :4], max_new_tokens=6, temperature=1.0, top_k=0, eos_token_id=1)
+    # generate() runs cleanly: no EOS => fixed deterministic length (no flake).
+    out = model.generate(input_ids[:, :4], max_new_tokens=6, temperature=1.0, top_k=0, eos_token_id=None)
     assert out.shape == (2, 10)
+
+    # Batched EOS: stops once every sequence in the batch finishes.
+    out_eos = model.generate(
+        input_ids[:, :4], max_new_tokens=6, temperature=0.8, top_k=8, eos_token_id=1
+    )
+    assert out_eos.shape[0] == 2 and 5 <= out_eos.shape[1] <= 10
 
 
 def test_t4_trainer_pretrain_chat_sft_adafactor_and_atomic_checkpoint(tmp_path) -> None:

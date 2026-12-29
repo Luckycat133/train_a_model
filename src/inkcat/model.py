@@ -156,6 +156,9 @@ class InkcatForCausalLM(_TORCH_MODULE):
         self.eval()
         input_ids = input_ids.clone()
         past_key_values = None
+        finished = torch.zeros(
+            input_ids.size(0), dtype=torch.bool, device=input_ids.device
+        )
         for _ in range(int(max_new_tokens)):
             if past_key_values is None:
                 logits, past_key_values = self.forward(input_ids, use_cache=True)
@@ -175,9 +178,14 @@ class InkcatForCausalLM(_TORCH_MODULE):
                     torch.full_like(next_logits, float("-inf")),
                     next_logits,
                 )
-            probs = F.softmax(next_logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)
+            if temperature is not None and temperature == 0:
+                next_token = torch.argmax(next_logits, dim=-1, keepdim=True)
+            else:
+                probs = F.softmax(next_logits, dim=-1)
+                next_token = torch.multinomial(probs, num_samples=1)
             input_ids = torch.cat([input_ids, next_token], dim=1)
-            if eos_token_id is not None and int(next_token.item()) == int(eos_token_id):
-                break
+            if eos_token_id is not None:
+                finished = finished | (next_token.squeeze(-1) == int(eos_token_id))
+                if bool(finished.all().item()):
+                    break
         return input_ids
