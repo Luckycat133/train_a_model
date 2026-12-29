@@ -238,16 +238,43 @@ class FusedGQAAttention(_TORCH_MODULE):
             v = torch.repeat_interleave(v, expand, dim=1)
 
         dropout_p = self.dropout if self.training else 0.0
+        if past_len == 0:
+            attn_mask = None
+            use_is_causal = bool(causal)
+        elif tgt_len == 1 or not causal:
+            # A single new token attends to every cached key (past_len + 1).
+            attn_mask = None
+            use_is_causal = False
+        else:
+            # Causal mask over the full (past + new) KV sequence: the query at
+            # absolute position ``past_len + i`` may attend only to keys
+            # ``0 .. past_len + i``.  Block every key beyond that (SDPA treats a
+            # BoolTensor ``True`` entry as "not allowed to attend").
+            query_pos = torch.arange(tgt_len, device=q.device)
+            key_pos = torch.arange(total_len, device=q.device)
+            attn_mask = key_pos[None, :] > past_len + query_pos[:, None]
+            use_is_causal = False
+
         if q.is_cuda and self._sdpa_backend is not None:
             from torch.backends.cuda import sdpa_kernel  # noqa: WPS440
 
             with sdpa_kernel(self._sdpa_backend):
                 attn_out = F.scaled_dot_product_attention(
-                    q, k, v, attn_mask=None, dropout_p=dropout_p, is_causal=causal
+                    q,
+                    k,
+                    v,
+                    attn_mask=attn_mask,
+                    dropout_p=dropout_p,
+                    is_causal=use_is_causal,
                 )
         else:
             attn_out = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=None, dropout_p=dropout_p, is_causal=causal
+                q,
+                k,
+                v,
+                attn_mask=attn_mask,
+                dropout_p=dropout_p,
+                is_causal=use_is_causal,
             )
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, tgt_len, self.hidden_size)
         attn_out = self.w_out(attn_out)
@@ -344,8 +371,9 @@ class MemoryEfficientAdafactor(_OPTIMIZER_BASE):
                     col_mean = g2.mean(dim=0)
                     state["row"].lerp_(row_mean, weight=1.0 - beta2)
                     state["col"].lerp_(col_mean, weight=1.0 - beta2)
-                    r_row = (state["row"] + eps).rsqrt()
-                    r_col = (state["col"] + eps).rsqrt()
+                    row_mean_val = state["row"].mean().clamp_min(eps)
+                    r_row = (state["row"] / row_mean_val).clamp_min(eps).rsqrt()
+                    r_col = state["col"].clamp_min(eps).rsqrt()
                     update = g * r_row[:, None] * r_col[None, :]
                 else:
                     state["exp_avg_sq"].lerp_(g2, weight=1.0 - beta2)

@@ -40,7 +40,7 @@ def test_chunked_cross_entropy_matches_full_loss_and_gradients() -> None:
     labels[0, 0] = -100
     labels[1, -1] = -100
 
-    loss_chunked = chunked_cross_entropy(hidden, lm_head_weight, labels, chunk_size=256)
+    loss_chunked = chunked_cross_entropy(hidden, lm_head_weight, labels, chunk_size=5)
     loss_chunked.backward()
 
     hidden_grad = hidden.grad.clone()
@@ -55,9 +55,9 @@ def test_chunked_cross_entropy_matches_full_loss_and_gradients() -> None:
     )
     loss_full.backward()
 
-    assert abs(float(loss_chunked) - float(loss_full)) < 1e-5, (
-        float(loss_chunked),
-        float(loss_full),
+    assert abs(loss_chunked.item() - loss_full.item()) < 1e-5, (
+        loss_chunked.item(),
+        loss_full.item(),
     )
     assert hidden.grad is not None and lm_head_weight.grad is not None
     assert (hidden_grad - hidden.grad).abs().max().item() < 1e-5
@@ -65,8 +65,10 @@ def test_chunked_cross_entropy_matches_full_loss_and_gradients() -> None:
 
     # All-ignored batch: finite zero loss attached to the graph, no NaN.
     all_ignored = torch.full((1, 5), -100)
-    loss_empty = chunked_cross_entropy(hidden.detach()[:, :5], lm_head_weight.detach(), all_ignored)
-    assert torch.isfinite(loss_empty) and float(loss_empty) == 0.0
+    h_empty = hidden[:1, :5].detach().requires_grad_(True)
+    w_empty = lm_head_weight.detach().requires_grad_(True)
+    loss_empty = chunked_cross_entropy(h_empty, w_empty, all_ignored)
+    assert torch.isfinite(loss_empty) and loss_empty.item() == 0.0
     loss_empty.backward()
 
 
@@ -151,7 +153,7 @@ def test_t4_trainer_pretrain_chat_sft_adafactor_and_atomic_checkpoint(tmp_path) 
         else:
             optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
         config = T4TrainConfig(
-            model_preset="inkcat-0.2-test-tiny",
+            model_preset="inkcat-0.2-t4-500m",
             stage="sft",
             optimizer=optimizer_name,
             micro_batch_size=1,
