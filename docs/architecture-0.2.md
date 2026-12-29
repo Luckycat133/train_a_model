@@ -1,27 +1,28 @@
-# Inkcat 0.2 架构说明
+# Inkcat 0.2 架构与 Tesla T4 (`sm_75`) 算子优化说明
 
-`Inkcat 0.2` 以「纯标准库合约层 + 可插拔后端（MLX / PyTorch）」的分层设计，避免早期框架耦合，同时确保在无 GPU 环境下也能毫秒级完成配置校验、内存规划、数据审计、工具注册与 Agent 轨迹验证。
+`Inkcat 0.2` 以「纯标准库合约/规划层 + 延迟加载的 T4 针对性 PyTorch 算子引擎」分层设计：日常开发与 CLI 保持零第三方依赖，在 Colab T4（或 Linux CPU CI）加载 PyTorch 时启用全套无损显存与算子优化。
 
-## 模块分层
+## 1. 参数量重估与 Tensor Core 对齐（`src/inkcat/config.py`）
 
-1. **配置与内存建模（`src/inkcat/config.py`）**
-   - 定义 RoPE + GQA + SwiGLU + RMSNorm 模型规格（`ModelSpec`）与四档预设：`inkcat-0.2-nano`（~152M）、`inkcat-0.2-mini`（~695M）、`inkcat-0.2-base`（~1.62B）、`inkcat-0.2-pro`（~3.97B）。
-   - 定义硬件画像（`HardwareProfile`）：`m5p-64g`（Mac mini M5 Pro 64 GB）、`m2u-192g`（Mac Studio M2 Ultra 192 GB）、`colab-t4-16g` 与 `cpu-dev`。
-   - 提供 `estimate_parameter_count()` 与 `estimate_training_memory_gb()`，支持 BF16/FP16/FP32、全参或 LoRA（`lora_rank > 0`）与梯度检查点内存核算。
+全部张量维度均按 `64 / 128 / 256` 对齐（匹配 Turing `sm_75` FP16 Tensor Core 最佳吞吐），词表在 16,539 古文字表 + 对话控制 Token 基础上向上对齐至 `16,576`（`259 × 64`）：
 
-2. **统一对话与多模态模板（`src/inkcat/chat_template.py`）**
-   - 固化 14 个特殊控制 Token，涵盖对话边界（`<|im_start|>`/`<|im_end|>`）、显式思考（`<|think|>`/`<|/think|>`）、视觉输入（`<|image_start|>`/`<|image_pad|>`/`<|image_end|>`）及工具交互（`<|tool_call|>`/`<|tool_response|>`）。
-   - `parse_assistant_turn()` 对非法 JSON 工具参数做非崩溃容错上报（`parse_errors`）。
+- **`inkcat-0.2-t4-500m`（~513M，0.2 Colab T4 主力全参档）**：20 层、`hidden=1536`、24 Q 头 / 4 KV 头（6:1 GQA、`head_dim=64`）、`intermediate=4096`、权值共享。FP16 + Fused AdamW + 分块 CE + 梯度检查点下，估算峰值显存 **`7.91 GB`**（T4 13.6 GB 可用预算内留有 `5.69 GB` 裕度）。
+- **`inkcat-0.2-t4-1b`（~1.07B，0.2 Colab T4 极限全参档）**：24 层、`hidden=2048`、32 Q 头 / 4 KV 头（8:1 GQA）、`intermediate=5504`、权值共享。FP16 + `MemoryEfficientAdafactor` + 分块 CE + 梯度检查点下，估算峰值显存 **`9.19 GB`**（留有 `4.41 GB` 裕度）。
+- **`inkcat-0.2-3b`（~2.97B）与 `inkcat-0.2-7b`（~6.27B）**：面向未来切换至 `Mac mini M5P 64G` / `Mac Studio M2U 192G` 的 `0.3+` 多语言与多模态扩展档。
 
-3. **识图切块规划（`src/inkcat/vision.py`）**
-   - 采用 AnyRes 动态高分辨率切片 + 2×2 空间合并（默认 `448px`、`patch=14`、`merge=2`，每片 `256` 视觉 Token + 缩略图），通过 `plan_image_tiles(width, height)` 提前核算视觉 Token 预算与纵横比畸变。
+## 2. Tesla T4 (`sm_75`) 无损算子优化（`src/inkcat/kernels.py` & `model.py`）
 
-4. **工具调用、推理校验与 Agent 闭环（`tools.py`、`reasoning.py`、`agent.py`）**
-   - `ToolRegistry` 提供 JSON Schema 严格类型检查（显式拒绝 Python `bool` 伪装为 `int`/`float`）及异常捕获包装。
-   - `reasoning.py` 提供 `FormatVerifier`、`ExactMatchVerifier`、`NumericToleranceVerifier` 与 `ToolCallVerifier`，直接服务于阶段 4 的 RLVR / GRPO 训练与评测。
-   - `AgentLoop` 串联模型回调与 `ToolRegistry`，以 `max_steps` 护栏运行多轮工具调用并输出标准 JSONL 轨迹。
+1. **分块交叉熵（`chunked_cross_entropy`）**：传统实现会一次性生成 `[B, L, V]` FP32 Logits，成为单卡 16 GB T4 的主要显存瓶颈。分块实现将序列切成 `chunk_size=256` 小块逐块做 LM Head 线性投影与交叉熵，按全局有效非 `-100` token 数精确加权，将 Logits 显存压低约 **8×** 且与全量 CE 保持 `< 1e-5` 数学等价（含全掩码安全零损失护栏）。
+2. **融合 QKV + GQA + MemEff SDPA（`FusedGQAAttention`）**：将 Q/K/V 合并为单次 GEMM；在 T4 `sm_75` 上优先路由至 `SDPBackend.EFFICIENT_ATTENTION`（避免 `sm_80+` FlashAttention-2 缺失回退慢路径），推理阶段支持增量 KV Cache。
+3. **融合 SwiGLU（`FusedSwiGLU`）与原生 RMSNorm（`FusedRMSNorm`）**：单次 `w_gate_up` 投影输出 `2 × intermediate_size`，`PyTorch >= 2.4` 自动走 `F.rms_norm`。
+4. **预缓存 RoPE（`RotaryEmbedding`）**：按需自动扩容的连续 `cos/sin` 缓存，避免每步重复计算。
+5. **内置 `MemoryEfficientAdafactor` 与 CUDA `AdamW(fused=True)`**：在零外部 `bitsandbytes` 依赖下，支持 `513M` 无损 Fused AdamW 与 `1.07B` 低显存 Adafactor 全参训练；自动分离 `decay` / `no_decay` 参数组（不对 1D 归一化与偏置施加权重衰减）。
 
-5. **统一数据审计与训练规划（`data.py`、`training.py`、`cli.py`）**
-   - `data.py` 面向 `classical`、`multilingual`、`vision`、`tool_use`、`reasoning_agent` 五域数据，执行符号链接与非有限数拦截、域分布统计及原子清单落盘。
-   - `training.py` 输出覆盖 `pretrain`、`vision_align`、`sft`、`rl_reasoning`、`agent_sft` 五阶段的训练计划与检查点 SHA-256 清单。
-   - 所有离线计划与审计产物均恒保 `quality_passed=false`。
+## 3. Colab T4 训练与古文聊天 SFT 引擎（`src/inkcat/trainer_t4.py`）
+
+- 支持 `pretrain` 与古文聊天 `sft` 双模式；`encode_chat_example` 采用 `enable_thinking=False` 对齐 `0.2` 古文聊天格式，对全部非助手提示 token 打 `-100` 掩码，仅监督纯古文回复与 `<|eos|>`。
+- 训练循环统一采用 `torch.amp.autocast("cuda", dtype=torch.float16)` + `GradScaler`（CPU 自动退化为 `nullcontext()`）、梯度累积、梯度范数裁剪、`zero_grad(set_to_none=True)` 与同目录临时文件 + `fsync` + `os.replace` 原子检查点（回载强制 `weights_only=True`）。
+
+## 4. 0.3+ 预留扩展模块
+
+`vision.py`、`tools.py`、`reasoning.py`、`agent.py` 与 `data.py` 保持精简、零外部依赖与 100% 离线测试覆盖，为后续在 `Mac mini M5P 64G` / `Mac Studio M2U 192G` 上扩展多语言、识图、工具调用、推理与 Agent 预留统一接口。

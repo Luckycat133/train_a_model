@@ -1,0 +1,299 @@
+"""Colab Tesla T4 pretrain + classical-chat SFT training engine (lazy torch).
+
+``T4TrainConfig``, ``cosine_lr_with_warmup``, tokenization and chat-example
+encoding are pure standard library; the ``T4Trainer`` itself requires torch.
+"""
+from __future__ import annotations
+
+import math
+import os
+import re
+import tempfile
+import time
+from contextlib import nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+try:
+    import torch
+    _HAS_TORCH = True
+except Exception:  # torch not installed
+    torch = None  # type: ignore[assignment]
+    _HAS_TORCH = False
+
+from .chat_template import Message, SPECIAL_TOKENS, render_conversation
+from .config import MODEL_PRESETS
+from .kernels import build_t4_optimizer
+
+_SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
+
+
+def _tokenize_text(text: str, vocab: dict) -> list[int]:
+    """Deterministic tokenizer: special tokens first, then whitespace runs.
+
+    Special tokens are never split or swallowed by adjacent text runs.
+    """
+    unk_id = vocab.get("<|unk|>", 0)
+    ids: list[int] = []
+    pos = 0
+    for match in _SPECIAL_TOKEN_RE.finditer(text):
+        if match.start() > pos:
+            ids.extend(vocab.get(tok, unk_id) for tok in text[pos:match.start()].split())
+        ids.append(vocab.get(match.group(0), unk_id))
+        pos = match.end()
+    if pos < len(text):
+        ids.extend(vocab.get(tok, unk_id) for tok in text[pos:].split())
+    return ids
+
+
+@dataclass
+class T4TrainConfig:
+    """Colab T4 training configuration.
+
+    ``stage`` is "pretrain" or "sft"; ``optimizer`` one of adamw/adamw8bit/
+    adafactor/sgd.  ``sequence-chunked cross-entropy`` (chunk_size=256) keeps
+    the logits buffer small on 15-16 GiB T4s.
+    """
+
+    model_preset: str
+    stage: str = "pretrain"
+    optimizer: str = "adamw"
+    lr: float = 3e-4
+    min_lr: float = 1e-5
+    warmup_steps: int = 100
+    max_steps: int = 1000
+    micro_batch_size: int = 2
+    grad_accum_steps: int = 8
+    seq_len: int = 2048
+    chunk_size: int = 256
+    max_grad_norm: float = 1.0
+    gradient_checkpointing: bool = True
+    use_amp: bool = True
+    save_every_steps: int = 100
+    save_every_seconds: float = 180.0
+    checkpoint_dir: str = "./checkpoints"
+
+    def __post_init__(self) -> None:
+        if self.model_preset not in MODEL_PRESETS:
+            raise KeyError(f"unknown model preset: {self.model_preset!r}")
+        if self.stage not in ("pretrain", "sft"):
+            raise ValueError(f"unsupported stage: {self.stage!r}")
+        if self.optimizer not in ("adamw", "adamw8bit", "adafactor", "sgd"):
+            raise ValueError(f"unsupported optimizer: {self.optimizer!r}")
+
+
+def cosine_lr_with_warmup(step: int, warmup_steps: int, max_steps: int, peak_lr: float, min_lr: float) -> float:
+    """Cosine learning rate schedule with linear warmup (pure Python)."""
+    step = int(step)
+    warmup_steps = int(warmup_steps)
+    max_steps = int(max_steps)
+    if warmup_steps > 0 and step < warmup_steps:
+        return float(peak_lr) * step / max(warmup_steps, 1)
+    progress = (step - warmup_steps) / max(max_steps - warmup_steps, 1)
+    progress = min(max(progress, 0.0), 1.0)
+    return float(min_lr) + 0.5 * (float(peak_lr) - float(min_lr)) * (1.0 + math.cos(math.pi * progress))
+
+
+def encode_chat_example(messages: list[Message], vocab: dict, *, max_len: int = 2048) -> dict:
+    """Encode a chat example for Classical Chinese SFT.
+
+    Renders the conversation with ``enable_thinking=False`` (0.2 Classical Chat
+    has no thinking mode) and masks every non-assistant prompt token with
+    ``-100``, so loss supervises **only** the assistant reply (Classical
+    Chinese chat / poem / writing) plus the ``<|eos|>`` reply terminator.
+    """
+    rendered = render_conversation(messages, enable_thinking=False, add_generation_prompt=False)
+    assistant_token = SPECIAL_TOKENS["assistant"]
+    idx = rendered.rfind(assistant_token)
+    if idx < 0:
+        prompt_len = len(rendered)
+    else:
+        prompt_len = len(_tokenize_text(rendered[: idx + len(assistant_token)], vocab))
+    ids = _tokenize_text(rendered, vocab)
+    if len(ids) > max_len:
+        ids = ids[-max_len:]
+        prompt_len = min(prompt_len, len(ids))
+    labels = list(ids)
+    for i in range(prompt_len):
+        labels[i] = -100
+    return {
+        "input_ids": ids,
+        "labels": labels,
+        "prompt_len": prompt_len,
+        "num_trained_tokens": sum(1 for t in labels if t != -100),
+    }
+
+
+class ChatSFTBatchCollator:
+    """Pads a list of encoded chat examples into a batch."""
+
+    def __init__(self, pad_token_id: int = 0, label_pad_token_id: int = -100) -> None:
+        self.pad_token_id = pad_token_id
+        self.label_pad_token_id = label_pad_token_id
+
+    def __call__(self, features: list[dict]) -> dict:
+        if not _HAS_TORCH:
+            raise RuntimeError("torch is required for ChatSFTBatchCollator")
+        max_len = max(len(f["input_ids"]) for f in features)
+        input_ids = []
+        labels = []
+        for f in features:
+            pad = max_len - len(f["input_ids"])
+            input_ids.append(list(f["input_ids"]) + [self.pad_token_id] * pad)
+            labels.append(list(f["labels"]) + [self.label_pad_token_id] * pad)
+        return {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "labels": torch.tensor(labels, dtype=torch.long),
+        }
+
+
+class T4Trainer:
+    """Colab T4 trainer: AMP + GradScaler on CUDA, gradient accumulation,
+
+    grad norm clipping, throughput/peak-VRAM reporting, atomic checkpoints.
+    """
+
+    def __init__(
+        self,
+        config: T4TrainConfig,
+        model,
+        optimizer=None,
+        train_dataloader=None,
+        device: str = "cpu",
+    ) -> None:
+        if not _HAS_TORCH:
+            raise RuntimeError("torch is required for T4Trainer")
+        self.config = config
+        self.device = device
+        self.is_cuda = device == "cuda" and torch.cuda.is_available()
+        self.model = model.to(device) if hasattr(model, "to") else model
+        self.train_dataloader = train_dataloader
+        if optimizer is None:
+            optimizer = build_t4_optimizer(
+                model,
+                optimizer_name=config.optimizer,
+                lr=config.lr,
+                weight_decay=0.1,
+                is_cuda=self.is_cuda,
+            )
+        self.optimizer = optimizer
+        self.scaler = (
+            torch.cuda.amp.GradScaler() if (self.is_cuda and config.use_amp) else None
+        )
+        self.global_step = 0
+        self._micro_step = 0
+        self._running_tokens = 0
+        self._running_loss_sum = 0.0
+        self._start_time = time.perf_counter()
+
+    def train_step(self, batch: dict) -> dict:
+        """One micro-batch step with real gradient accumulation.
+
+        Returns a metrics dict (loss, tok/s, peak VRAM, ...).  The optimizer
+        steps every ``grad_accum_steps`` micro-batches.
+        """
+        config = self.config
+        model = self.model
+        model.train()
+        input_ids = batch["input_ids"].to(self.device)
+        labels = batch["labels"].to(self.device)
+
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.float16)
+            if (self.is_cuda and config.use_amp)
+            else nullcontext()
+        )
+        with amp_ctx:
+            loss, _ = model(input_ids, labels=labels, chunk_size=config.chunk_size)
+            loss = loss / config.grad_accum_steps
+        if self.scaler is not None:
+            self.scaler.scale(loss).backward()
+        else:
+            loss.backward()
+
+        self._micro_step += 1
+        with torch.no_grad():
+            valid_tokens = int((labels != -100).sum().item())
+        self._running_tokens += valid_tokens
+        self._running_loss_sum += float(loss.detach()) * config.grad_accum_steps
+
+        stepped = False
+        if self._micro_step % config.grad_accum_steps == 0:
+            if self.scaler is not None:
+                self.scaler.unscale_(self.optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
+            if self.scaler is not None:
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                self.optimizer.step()
+            self.optimizer.zero_grad(set_to_none=True)
+            self.global_step += 1
+            stepped = True
+
+        elapsed = time.perf_counter() - self._start_time
+        return {
+            "loss": self._running_loss_sum / max(self._micro_step, 1),
+            "global_step": self.global_step,
+            "stepped": stepped,
+            "micro_step": self._micro_step,
+            "tokens": valid_tokens,
+            "tok_s": self._running_tokens / max(elapsed, 1e-9),
+            "peak_vram_mb": (
+                torch.cuda.max_memory_allocated() / (1024 ** 2) if self.is_cuda else 0.0
+            ),
+            "device": self.device,
+        }
+
+    def save_checkpoint(self, path, *, step: Optional[int] = None, meta: Optional[dict] = None) -> Path:
+        """Atomic checkpoint save: temp file + fsync + os.replace."""
+        if not _HAS_TORCH:
+            raise RuntimeError("torch is required for T4Trainer.save_checkpoint")
+        config = self.config
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema_version": "inkcat-t4-checkpoint-v1",
+            "step": int(step if step is not None else self.global_step),
+            "model_state_dict": {k: v.detach().cpu() for k, v in self.model.state_dict().items()},
+            "optimizer_state_dict": self.optimizer.state_dict(),
+            "config": {
+                "model_preset": config.model_preset,
+                "stage": config.stage,
+                "optimizer": config.optimizer,
+                "lr": config.lr,
+                "min_lr": config.min_lr,
+            },
+            "meta": meta or {},
+        }
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as tmp:
+                torch.save(payload, tmp)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return path
+
+    def load_checkpoint(self, path, *, weights_only: bool = True) -> dict:
+        """Load checkpoint (``weights_only=True`` by default) into model+optimizer."""
+        if not _HAS_TORCH:
+            raise RuntimeError("torch is required for T4Trainer.load_checkpoint")
+        payload = torch.load(path, map_location=self.device, weights_only=weights_only)
+        missing, unexpected = self.model.load_state_dict(payload["model_state_dict"], strict=False)
+        if "optimizer_state_dict" in payload:
+            self.optimizer.load_state_dict(payload["optimizer_state_dict"])
+        self.global_step = int(payload.get("step", 0))
+        return {
+            "step": self.global_step,
+            "missing_keys": list(missing),
+            "unexpected_keys": list(unexpected),
+            "meta": payload.get("meta", {}),
+        }

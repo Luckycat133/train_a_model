@@ -67,6 +67,8 @@ class ModelSpec:
     """Transformer model specification (RoPE + GQA + SwiGLU + RMSNorm).
 
     Optional vision encoder flag.  ``languages`` lists supported ISO codes.
+    All dimensions are multiples of 64/128/256 for Turing ``sm_75`` Tensor
+    Core alignment.
     """
 
     name: str
@@ -83,58 +85,58 @@ class ModelSpec:
 
 
 MODEL_PRESETS: Dict[str, ModelSpec] = {
-    "inkcat-0.2-nano": ModelSpec(
-        name="inkcat-0.2-nano",
-        vocab_size=32000,
-        hidden_size=768,
-        num_layers=16,
-        num_attention_heads=12,
-        num_key_value_heads=4,
-        intermediate_size=2100,
-        max_position_embeddings=4096,
-        tie_word_embeddings=False,
-        vision_enabled=False,
-        languages=("zh", "en"),
-    ),  # ~150M parameters
-    "inkcat-0.2-mini": ModelSpec(
-        name="inkcat-0.2-mini",
-        vocab_size=32000,
+    "inkcat-0.2-t4-500m": ModelSpec(
+        name="inkcat-0.2-t4-500m",
+        vocab_size=16576,
         hidden_size=1536,
-        num_layers=24,
+        num_layers=20,
         num_attention_heads=24,
-        num_key_value_heads=8,
-        intermediate_size=4032,
-        max_position_embeddings=8192,
-        tie_word_embeddings=False,
+        num_key_value_heads=4,
+        intermediate_size=4096,
+        max_position_embeddings=2048,
+        tie_word_embeddings=True,
         vision_enabled=False,
-        languages=("zh", "en"),
-    ),  # ~695M parameters, M5P 64G sweet spot
-    "inkcat-0.2-base": ModelSpec(
-        name="inkcat-0.2-base",
-        vocab_size=32000,
+        languages=("zh-classical", "zh"),
+    ),  # ~513M parameters — active Colab T4 full-param primary
+    "inkcat-0.2-t4-1b": ModelSpec(
+        name="inkcat-0.2-t4-1b",
+        vocab_size=16576,
         hidden_size=2048,
+        num_layers=24,
+        num_attention_heads=32,
+        num_key_value_heads=4,
+        intermediate_size=5504,
+        max_position_embeddings=2048,
+        tie_word_embeddings=True,
+        vision_enabled=False,
+        languages=("zh-classical", "zh"),
+    ),  # ~1.07B parameters — Colab T4 max full-param with adafactor/adamw8bit
+    "inkcat-0.2-3b": ModelSpec(
+        name="inkcat-0.2-3b",
+        vocab_size=65536,
+        hidden_size=3072,
+        num_layers=28,
+        num_attention_heads=24,
+        num_key_value_heads=4,
+        intermediate_size=8192,
+        max_position_embeddings=8192,
+        tie_word_embeddings=True,
+        vision_enabled=True,
+        languages=("zh-classical", "zh", "en", "ja"),
+    ),  # ~3.05B parameters — future M5P 64G LoRA / M2U 192G full-param
+    "inkcat-0.2-7b": ModelSpec(
+        name="inkcat-0.2-7b",
+        vocab_size=65536,
+        hidden_size=4096,
         num_layers=32,
         num_attention_heads=32,
         num_key_value_heads=8,
-        intermediate_size=5760,
-        max_position_embeddings=8192,
+        intermediate_size=11008,
+        max_position_embeddings=16384,
         tie_word_embeddings=False,
         vision_enabled=True,
-        languages=("zh", "en"),
-    ),  # ~1.6B parameters, M5P LoRA / M2U full-param
-    "inkcat-0.2-pro": ModelSpec(
-        name="inkcat-0.2-pro",
-        vocab_size=32000,
-        hidden_size=3072,
-        num_layers=36,
-        num_attention_heads=32,
-        num_key_value_heads=16,
-        intermediate_size=8192,
-        max_position_embeddings=131072,
-        tie_word_embeddings=False,
-        vision_enabled=True,
-        languages=("zh", "en", "ja", "ko", "fr", "es"),
-    ),  # ~3.9B parameters, M2U 192G flagship
+        languages=("zh-classical", "zh", "en", "ja"),
+    ),  # ~7.25B parameters — future M2U 192G flagship
 }
 
 
@@ -163,8 +165,14 @@ def estimate_parameter_count(spec: ModelSpec) -> int:
 
 
 _PRECISION_BYTES = {"bf16": 2, "fp16": 2, "fp32": 4, "int8": 1}
-_OPTIMIZER_STATE_BYTES = {"adamw": 8, "sgd": 4, "adafactor": 4}
+_OPTIMIZER_STATE_BYTES = {"adamw": 8, "adamw8bit": 2, "adafactor": 1, "sgd": 4}
+# Optimizers that additionally keep a FP32 master copy under fp16/bf16.
+_FP16_MASTER_OPTIMIZERS = {"adamw", "adamw8bit", "adafactor"}
 _BYTES_PER_GB = 1024 ** 3
+# Sequence-chunked cross-entropy never materializes logits beyond this many
+# sequence positions per chunk on Tesla T4 (8x logits-VRAM reduction at
+# seq_len=1024 vs the full logits buffer).
+_CHUNKED_CE_CHUNK_SEQ_LEN = 256
 
 
 def _validate_positive_int(value: int, name: str) -> int:
@@ -185,11 +193,23 @@ def estimate_training_memory_gb(
     optimizer: str = "adamw",
     lora_rank: int = 0,
     gradient_checkpointing: bool = True,
+    chunked_ce: bool = True,
 ) -> dict:
     """Estimate per-device training memory in GB.
 
     Strictly rejects booleans where integers are expected, non-positive or
     non-finite numbers, and unknown precision/optimizer names.
+
+    Optimizer state bytes per trainable parameter:
+      - ``adamw``:     8 (FP32 momentum + variance)           [+4 FP32 master under fp16/bf16]
+      - ``adamw8bit``: 2 (8-bit momentum + variance)          [+4 FP32 master under fp16/bf16]
+      - ``adafactor``: 1 (factored second moment)             [+4 FP32 master under fp16/bf16]
+      - ``sgd``:       4 (FP32 momentum)
+
+    When ``chunked_ce`` is true the LM-head logits buffer is
+    ``batch_size * min(seq_len, 256) * vocab_size * 4`` instead of the full
+    ``batch_size * seq_len * vocab_size * 4`` (an 8x logits VRAM reduction at
+    ``seq_len=1024`` on T4).
     """
     if not isinstance(spec, ModelSpec):
         raise TypeError("spec must be a ModelSpec instance")
@@ -212,6 +232,8 @@ def estimate_training_memory_gb(
         raise ValueError(f"unsupported optimizer: {optimizer!r}")
     if not isinstance(gradient_checkpointing, bool):
         raise TypeError("gradient_checkpointing must be a bool")
+    if not isinstance(chunked_ce, bool):
+        raise TypeError("chunked_ce must be a bool")
     for label, value in (
         ("unified_memory_gb", hardware.unified_memory_gb),
         ("usable_memory_fraction", hardware.usable_memory_fraction),
@@ -234,7 +256,11 @@ def estimate_training_memory_gb(
         trainable_params = total_params
 
     grads_gb = to_gb(trainable_params * param_bytes)
-    optimizer_gb = to_gb(trainable_params * _OPTIMIZER_STATE_BYTES[optimizer])
+
+    optimizer_bytes_per_param = _OPTIMIZER_STATE_BYTES[optimizer]
+    if optimizer in _FP16_MASTER_OPTIMIZERS and precision in ("fp16", "bf16"):
+        optimizer_bytes_per_param += 4  # FP32 master copy
+    optimizer_gb = to_gb(trainable_params * optimizer_bytes_per_param)
 
     activation_bytes = (
         batch_size * seq_len * spec.hidden_size * spec.num_layers * param_bytes * 4
@@ -243,7 +269,12 @@ def estimate_training_memory_gb(
         activation_bytes = int(activation_bytes * 0.5)
     activations_gb = to_gb(activation_bytes)
 
-    total_gb = weights_gb + grads_gb + optimizer_gb + activations_gb
+    # FP32 logits buffer for the chunked cross-entropy loss.
+    ce_seq_len = min(seq_len, _CHUNKED_CE_CHUNK_SEQ_LEN) if chunked_ce else seq_len
+    logits_bytes = batch_size * ce_seq_len * spec.vocab_size * 4
+    logits_gb = to_gb(logits_bytes)
+
+    total_gb = weights_gb + grads_gb + optimizer_gb + activations_gb + logits_gb
     usable_budget_gb = hardware.unified_memory_gb * hardware.usable_memory_fraction
     fits_hardware = total_gb <= usable_budget_gb
     headroom_gb = usable_budget_gb - total_gb
@@ -253,6 +284,7 @@ def estimate_training_memory_gb(
         "grads_gb": grads_gb,
         "optimizer_gb": optimizer_gb,
         "activations_gb": activations_gb,
+        "logits_gb": logits_gb,
         "total_gb": total_gb,
         "usable_budget_gb": usable_budget_gb,
         "fits_hardware": bool(fits_hardware),

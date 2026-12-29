@@ -2,22 +2,18 @@
 
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)规范。
 
-> `v0.1` 时代（`0.1.0` 至 `0.10.38`）的全部完整变更记录与源码已永久归档于 [`archive/v0.1`](https://github.com/Luckycat133/train_a_model/tree/archive/v0.1) 分支及 [`inkcat-v0.1`](https://github.com/Luckycat133/train_a_model/releases/tag/inkcat-v0.1) 发布页。
+> `v0.1` 时代（`0.1.0` 至 `0.10.38`）的完整变更记录与源码永久封存于 [`archive/v0.1`](https://github.com/Luckycat133/train_a_model/tree/archive/v0.1) 分支及 [`inkcat-v0.1`](https://github.com/Luckycat133/train_a_model/releases/tag/inkcat-v0.1) 发布页。
 
 ## [0.2.0-dev] - 2026-12-29
 
-- **主目录全面切换至 Inkcat 0.2（灵猫墨韵 0.2）**：将历史 `v0.1` 古文 126M 单语训练代码完整归档至 `archive/v0.1` 分支并清理主目录旧文件，主仓库切换到面向 **多语言、识图、工具调用、推理与 Agent** 的全新模块化结构（包名 `inkcat`，保留 `lingmao` 命令别名）。
-- **新增纯标准库 `src/inkcat/` 核心架构（10 个模块，Python 3.9+ 零外部依赖）**：
-  - `config.py`：提供 `inkcat-0.2-nano`/`mini`/`base`/`pro` 多档 GQA+SwiGLU+RoPE 模型预设、`m5p-64g`（Mac mini M5P 64G）/`m2u-192g`（Mac Studio M2U 192G）/`colab-t4-16g`/`cpu-dev` 硬件画像与 BF16/LoRA 解析内存估算器。
-  - `chat_template.py`：统一 14 项特殊控制 Token（思考、识图、工具调用与工具返回）渲染与容错解析。
-  - `vision.py`：AnyRes 动态高分辨率切片与 2×2 空间合并视觉 Token 预算规划器。
-  - `tools.py`：严格 JSON Schema 参数校验工具注册表与异常隔离执行器。
-  - `reasoning.py`：`<|think|>` 轨迹解析与 4 类确定性 RLVR/GRPO 校验器。
-  - `agent.py`：步数受控的多轮 `think → tool_call → tool_response → answer` Agent 闭环与 JSONL 轨迹导出。
-  - `data.py` 与 `training.py`：五域（`classical`/`multilingual`/`vision`/`tool_use`/`reasoning_agent`）数据集审计、五阶段训练规划与检查点 SHA-256 清单生成器（恒保 `quality_passed=false`）。
-  - `cli.py`：提供 `inkcat doctor`、`plan`、`vision-plan`、`audit-data` 与亚毫秒级 `agent-demo` 端到端演练命令。
-- **测试与 CI 焕新**：新增 59 项纯标准库回归测试（[tests/](tests/)）与精简快速的 Python 3.9/3.11/3.12 全矩阵 CI 门禁（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
+- **目标收敛与参数量重新评估调大**：明确 `Inkcat 0.2` 以 **Colab Tesla T4（16 GB, `sm_75`）** 为主力算力、以**纯古文聊天能力**（聊天/写诗/改诗/文言写作）为核心交付目标（多语言/识图/工具调用/推理/Agent 保留为 `0.3+` 后续规划）；将模型档位大幅调大为 `inkcat-0.2-t4-500m`（~513M，T4 主力全参 Fused AdamW `7.91 GB`）、`inkcat-0.2-t4-1b`（~1.07B，T4 极限全参 Adafactor `9.19 GB`）、`inkcat-0.2-3b`（~2.97B，后续 M5P 64G）与 `inkcat-0.2-7b`（~6.27B，后续 M2U 192G）。
+- **新增 Tesla T4（`sm_75`）针对性无损算子优化与完整训练引擎**：
+  - `src/inkcat/kernels.py`：实现分块交叉熵 `chunked_cross_entropy`（8× Logits 显存压降，损失与梯度 `<1e-5` 数学等价）、融合 QKV + GQA + MemEff SDPA（`FusedGQAAttention`）、融合 SwiGLU（`FusedSwiGLU`）、原生 RMSNorm（`FusedRMSNorm`）、预缓存 `RotaryEmbedding`、零外部依赖 `MemoryEfficientAdafactor` 与 CUDA `AdamW(fused=True)` 工厂；采用延迟导入保持 CLI 与纯标准库零依赖。
+  - `src/inkcat/model.py`：新增 `InkcatForCausalLM`（Pre-RMSNorm + GQA + RoPE + SwiGLU + 权值共享 + 逐层梯度检查点 + KV Cache 生成）。
+  - `src/inkcat/trainer_t4.py`：新增 `T4Trainer`、`T4TrainConfig`、余弦预热学习率与古文聊天 `-100` 提示掩码编码器，支持 FP16 AMP + `GradScaler`、梯度累积、吞吐/峰值显存统计与原子 `weights_only=True` 检查点读写。
+  - 更新 `src/inkcat/config.py`、`src/inkcat/training.py` 与 `src/inkcat/cli.py`：支持 `adamw`/`adamw8bit`/`adafactor`/`sgd` 显存建模、`chunked_ce` 开关与 T4 自动 FP16 精度解析。
+- **双轨 CI 验证**：纯标准库 76 项回归在 Python 3.9/3.11/3.12 全绿；新增 `.github/workflows/ci.yml` `torch-cpu-kernels` 作业，在真实 PyTorch CPU 上验证分块 CE 梯度等价、融合算子前反向、KV Cache 一致性、Adafactor 与原子检查点恢复（恒保 `quality_passed=false`）。
 
 ## [inkcat-v0.1] - 2026-12-29（归档发布 · 基于 `v0.10.38`）
 
-- 正式将 Stage R5 第二遍完结终局检查点（126M 参数，第 18,312 步，150,006,264 训练目标，旧域 PPL `45.8249` / 新域 `250.5355`，`han_local` 抑制后 5 题 `rep8=0.0000`、`rep4≈1.20%`）打包为 `灵猫墨韵 0.1（Inkcat 0.1）` 发布至 [GitHub Release `inkcat-v0.1`](https://github.com/Luckycat133/train_a_model/releases/tag/inkcat-v0.1)（含 265 MB FP16 推理权重 `inkcat-0.1-126m-fp16.pt`、16,539 词表 `tokenizer.json`、`model_config.json`、`MODEL_CARD.md` 与 `SHA256SUMS`），并将完整 `v0.1` 代码库归档于 `archive/v0.1` 分支。
+- 正式将 Stage R5 第二遍完结终局检查点（126M 参数，第 18,312 步，旧域 PPL `45.8249` / 新域 `250.5355`，5 题 `rep8=0.0000`、`rep4≈1.20%`）打包为 `灵猫墨韵 0.1（Inkcat 0.1）` 发布至 [GitHub Release `inkcat-v0.1`](https://github.com/Luckycat133/train_a_model/releases/tag/inkcat-v0.1)，全量 `v0.1` 代码封存于 `archive/v0.1` 分支。

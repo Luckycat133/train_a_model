@@ -49,6 +49,33 @@ jobs:
         run: |
           inkcat --version
           inkcat doctor --json >/dev/null
-          inkcat plan --model inkcat-0.2-mini --hardware m5p-64g --json >/dev/null
-          inkcat plan --model inkcat-0.2-pro --hardware m2u-192g --json >/dev/null
+          inkcat plan --model inkcat-0.2-t4-500m --hardware colab-t4-16g --json >/dev/null
+          inkcat plan --model inkcat-0.2-t4-1b --hardware colab-t4-16g --optimizer adafactor --json >/dev/null
+          inkcat plan --model inkcat-0.2-7b --hardware m2u-192g --json >/dev/null
           inkcat agent-demo --json >/dev/null
+
+  torch-cpu-kernels:
+    name: T4 kernels + model on CPU (PyTorch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            ruff.toml
+      - name: Install CPU-only PyTorch
+        run: python -m pip install --upgrade pip && python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Install test and lint dependencies
+        run: python -m pip install 'pytest>=8.0,<9' 'ruff>=0.9'
+      - name: Install inkcat with zero external runtime dependencies
+        run: python -m pip install --no-deps -e .
+      - name: Compile sources
+        run: python -m compileall -q src tests
+      - name: Lint with ruff
+        run: python -m ruff check .
+      - name: Run T4 kernel/model tests on real PyTorch (CPU)
+        run: pytest -q tests/test_t4_kernels_and_model_torch.py

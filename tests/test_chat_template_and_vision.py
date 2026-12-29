@@ -10,6 +10,7 @@ from inkcat.chat_template import (
     parse_assistant_turn,
     render_conversation,
 )
+from inkcat.trainer_t4 import encode_chat_example
 from inkcat.vision import (
     TilePlan,
     VisionEncoderSpec,
@@ -192,3 +193,73 @@ def test_plan_image_tiles_validation() -> None:
             pass
         else:
             raise AssertionError(f"expected ValueError for height={bad}")
+
+
+# -- encode_chat_example (pure stdlib, zero torch) ------------------------------
+
+_CLASSICAL_VOCAB = {
+    "<|bos|>": 0,
+    "<|eos|>": 1,
+    "<|user|>": 2,
+    "<|assistant|>": 3,
+    "<|think|>": 4,
+    "<|/think|>": 5,
+    "<|unk|>": 6,
+    "床": 7,
+    "前": 8,
+    "明": 9,
+    "月": 10,
+    "光": 11,
+    "疑": 12,
+    "是": 13,
+    "地": 14,
+    "上": 15,
+    "霜": 16,
+    "举": 17,
+    "头": 18,
+    "望": 19,
+    "明月": 20,
+    "思": 23,
+    "故乡": 24,
+}
+
+
+def test_encode_chat_example_masks_prompt_trains_assistant() -> None:
+    messages = [
+        Message(role="user", content="床前明月光"),
+        Message(role="assistant", content="疑是地上霜"),
+    ]
+    encoded = encode_chat_example(messages, _CLASSICAL_VOCAB, max_len=2048)
+    assert set(encoded) == {"input_ids", "labels", "prompt_len", "num_trained_tokens"}
+    assert encoded["input_ids"][0] == _CLASSICAL_VOCAB["<|bos|>"]
+    assert encoded["prompt_len"] > 0
+    # Every prompt token (including <|user|>, <|assistant|>) is masked.
+    assert all(t == -100 for t in encoded["labels"][: encoded["prompt_len"]])
+    # Assistant reply tokens are trained (not -100), including <|eos|>.
+    trained = encoded["labels"][encoded["prompt_len"] :]
+    assert all(t != -100 for t in trained)
+    assert _CLASSICAL_VOCAB["<|eos|>"] in trained
+    assert encoded["num_trained_tokens"] == len(trained)
+    assert len(encoded["input_ids"]) == len(encoded["labels"])
+
+
+def test_encode_chat_example_thinking_disabled() -> None:
+    messages = [
+        Message(role="user", content="请写一首七言绝句"),
+        Message(role="assistant", content="春风得意马蹄疾"),
+    ]
+    encoded = encode_chat_example(messages, _CLASSICAL_VOCAB, max_len=2048)
+    # <|think|> /  tag ids must not appear in trained labels (thinking off).
+    think_id = _CLASSICAL_VOCAB["<|think|>"]
+    assert think_id not in encoded["labels"][encoded["prompt_len"] :]
+
+
+def test_encode_chat_example_truncation() -> None:
+    messages = [
+        Message(role="user", content="床前明月光"),
+        Message(role="assistant", content="疑是地上霜"),
+    ]
+    encoded = encode_chat_example(messages, _CLASSICAL_VOCAB, max_len=4)
+    assert len(encoded["input_ids"]) == 4
+    assert len(encoded["labels"]) == 4
+    assert encoded["prompt_len"] <= 4

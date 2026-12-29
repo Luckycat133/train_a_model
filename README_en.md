@@ -1,43 +1,37 @@
 # Inkcat 0.2 (灵猫墨韵 0.2)
 
-[English](./README_en.md) | [简体中文](./README.md) | [0.2 Architecture](./docs/architecture-0.2.md) | [v0.1 Archive](./docs/v0.1-archive.md)
+[English](./README_en.md) | [简体中文](./README.md) | [0.2 Architecture & T4 Kernels](./docs/architecture-0.2.md) | [v0.1 Archive](./docs/v0.1-archive.md)
 
 [![Version](https://img.shields.io/badge/version-0.2.0--dev-10b981.svg)](./CHANGELOG.md)
 [![v0.1%20Release](https://img.shields.io/badge/Inkcat%200.1-archived%20%26%20released-6366f1.svg)](https://github.com/Luckycat133/train_a_model/releases/tag/inkcat-v0.1)
 [![Python](https://img.shields.io/badge/python-3.9%2B-38bdf8.svg)](./pyproject.toml)
-[![Core%20Deps](https://img.shields.io/badge/core%20deps-0%20external%20(pure%20stdlib)-f59e0b.svg)](./pyproject.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-64748b.svg)](./LICENSE)
 
-**Inkcat 0.2** is the next-generation modular foundation transitioning from the archived `v0.1` 126M Classical Chinese base checkpoint toward **multilingual understanding, vision, tool calling, explicit reasoning, and multi-turn agentic workflows**, engineered for unified-memory Apple Silicon training (**Mac mini M5P 64G** and **Mac Studio M2U 192G**) alongside CUDA/CPU backends.
+**Inkcat 0.2** scales up from the archived `v0.1` 126M base model to **`513M` (primary Colab T4 full-param tier)** and **`1.07B` (max Colab T4 full-param Adafactor tier)** using lossless **Tesla T4 (`sm_75`) operator optimizations**, with active `0.2` training focused squarely on **poetic Classical Chinese chat** (chat, poetry composition, poetry revision, and classical writing). Multilingual, vision, tool calling, reasoning, and agent capabilities remain reserved as clean `0.3+` roadmap tracks for future migration to **Mac mini M5P 64G** / **Mac Studio M2U 192G** once T4 capacity is outgrown.
 
 > **Looking for Inkcat 0.1 (`灵猫墨韵 0.1`)?**
-> The completed 126M Classical Chinese Stage R5 Epoch 2 checkpoint (step `18,312`, FP16 weights + tokenizer + model card + `SHA256SUMS`) is published at [GitHub Release `inkcat-v0.1`](https://github.com/Luckycat133/train_a_model/releases/tag/inkcat-v0.1), and the full `v0.1` codebase is preserved on branch [`archive/v0.1`](https://github.com/Luckycat133/train_a_model/tree/archive/v0.1). See [docs/v0.1-archive.md](./docs/v0.1-archive.md).
+> Released at [GitHub Release `inkcat-v0.1`](https://github.com/Luckycat133/train_a_model/releases/tag/inkcat-v0.1); full `v0.1` source is frozen on branch [`archive/v0.1`](https://github.com/Luckycat133/train_a_model/tree/archive/v0.1).
 
-## 3-Second Quickstart (Zero External Dependencies, Python 3.9+)
+## Targeted Tesla T4 (`sm_75`) Optimizations
+
+- **Lossless Chunked Cross-Entropy (`chunked_cross_entropy`)**: avoids materializing full `[B, L, V]` FP32 logits (~8× logits VRAM savings, `< 1e-5` loss & gradient equivalence verified in PyTorch CPU CI).
+- **Fused QKV + GQA + MemEff SDPA (`FusedGQAAttention`)**: single QKV GEMM, 6:1/8:1 GQA, `SDPBackend.EFFICIENT_ATTENTION` preference on `sm_75`, and KV-cached chat decoding.
+- **Fused SwiGLU (`FusedSwiGLU`), Fused RMSNorm (`FusedRMSNorm`), and Cached RoPE (`RotaryEmbedding`)**: 64/128/256-aligned dimensions for Turing Tensor Cores.
+- **Memory-Efficient Optimizers (`build_t4_optimizer`)**: CUDA `AdamW(fused=True)` for `513M` (~`7.91 GB` peak VRAM on T4) and built-in zero-dependency `MemoryEfficientAdafactor` for `1.07B` (~`9.19 GB` peak VRAM on T4).
+- **T4 Classical Chat Trainer (`trainer_t4.py`)**: FP16 AMP + `GradScaler`, per-layer gradient checkpointing (`use_reentrant=False`), `-100` prompt-token loss masking for Classical Chat SFT, and atomic `weights_only=True` checkpoints.
+
+## Scaled-Up Presets
+
+| Preset | Est. Params | Target Hardware | Mode (`chunked_ce=true`) | Est. Memory | Budget | Role |
+| --- | ---: | --- | --- | ---: | ---: | --- |
+| `inkcat-0.2-t4-500m` | ~513M | Colab T4 16G | FP16 + Fused AdamW (`seq=1024, mb=2`) | `7.91 GB` | `13.6 GB` | Active 0.2 T4 primary |
+| `inkcat-0.2-t4-1b` | ~1.07B | Colab T4 16G | FP16 + Adafactor (`seq=1024, mb=1`) | `9.19 GB` | `13.6 GB` | Active 0.2 T4 1B tier |
+| `inkcat-0.2-3b` | ~2.97B | Mac mini M5P 64G | BF16 LoRA (`r=16, seq=4096`) | `8.43 GB` | `48.0 GB` | Future 0.3+ tier |
+| `inkcat-0.2-7b` | ~6.27B | Mac Studio M2U 192G | BF16 full AdamW (`seq=4096`) | `97.63 GB` | `153.6 GB` | Future 0.3+ flagship |
 
 ```bash
-git clone https://github.com/Luckycat133/train_a_model.git
-cd train_a_model
 pip install --no-deps -e .
-
 inkcat doctor --json
-inkcat plan --model inkcat-0.2-mini --hardware m5p-64g --json
-inkcat plan --model inkcat-0.2-pro  --hardware m2u-192g --json
-inkcat vision-plan --width 1920 --height 1080 --json
-inkcat agent-demo --json
+inkcat plan --model inkcat-0.2-t4-500m --hardware colab-t4-16g --seq-len 1024 --batch-size 2 --optimizer adamw --json
+inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --batch-size 1 --optimizer adafactor --json
 ```
-
-Optional training extras: `pip install -e ".[mlx]"`, `pip install -e ".[torch]"`, `pip install -e ".[vision]"`.
-
-## Key Modules (`src/inkcat/`)
-
-- `config.py`: RoPE/GQA/SwiGLU/RMSNorm presets (`nano` ~152M, `mini` ~695M, `base` ~1.62B, `pro` ~3.97B), Apple Silicon & T4 hardware profiles (`m5p-64g`, `m2u-192g`, `colab-t4-16g`, `cpu-dev`), and strict analytical training-memory estimation.
-- `chat_template.py`: Unified 14-token multimodal/reasoning/tool chat contract and resilient turn parser.
-- `vision.py`: Deterministic AnyRes tiling & merged visual-token budget planner.
-- `tools.py`: Strict JSON-schema tool registry (rejects booleans for numeric/integer params) and exception-safe execution wrapper.
-- `reasoning.py`: `<|think|>` trace extraction and deterministic RLVR/GRPO verifiers (`FormatVerifier`, `ExactMatchVerifier`, `NumericToleranceVerifier`, `ToolCallVerifier`).
-- `agent.py`: Bounded multi-turn `think -> tool_call -> tool_response -> answer` loop with JSONL trajectory export.
-- `data.py`: Unified 5-domain (`classical`, `multilingual`, `vision`, `tool_use`, `reasoning_agent`) dataset validator and atomic SHA-256 auditor (`quality_passed=false`).
-- `training.py` & `cli.py`: 5-stage training planner, checkpoint manifest builder, and pure-stdlib `inkcat` CLI.
-
-See [ROADMAP.md](./ROADMAP.md), [docs/architecture-0.2.md](./docs/architecture-0.2.md), and [CHANGELOG.md](./CHANGELOG.md).

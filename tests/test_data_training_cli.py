@@ -1,4 +1,4 @@
-"""Tests for inkcat.data, inkcat.training, and the inkcat CLI."""
+"""Tests for inkcat.data, inkcat.training, inkcat.trainer_t4 (pure stdlib), and the inkcat CLI."""
 from __future__ import annotations
 
 import hashlib
@@ -7,11 +7,14 @@ from pathlib import Path
 
 from inkcat.cli import main
 from inkcat.data import SUPPORTED_DOMAINS, audit_jsonl_dataset, validate_record
+from inkcat.trainer_t4 import cosine_lr_with_warmup
 from inkcat.training import (
     TRAINING_STAGES,
+    SUPPORTED_OPTIMIZERS,
     build_checkpoint_manifest,
     build_training_plan,
 )
+from inkcat.kernels import detect_t4_kernel_policy
 
 
 def test_supported_domains() -> None:
@@ -22,6 +25,10 @@ def test_supported_domains() -> None:
         "tool_use",
         "reasoning_agent",
     )
+
+
+def test_supported_optimizers() -> None:
+    assert SUPPORTED_OPTIMIZERS == ("adamw", "adamw8bit", "adafactor", "sgd")
 
 
 def test_validate_record() -> None:
@@ -132,20 +139,61 @@ def test_training_stages() -> None:
 
 def test_build_training_plan() -> None:
     plan = build_training_plan(
-        "inkcat-0.2-mini", "m5p-64g", stage="sft", lora_rank=8
+        "inkcat-0.2-t4-500m", "colab-t4-16g", stage="sft", lora_rank=0
     )
     assert plan["schema_version"] == "inkcat-training-plan-v2"
     assert plan["quality_passed"] is False
-    assert plan["model_name"] == "inkcat-0.2-mini"
-    assert plan["hardware_name"] == "m5p-64g"
+    assert plan["model_name"] == "inkcat-0.2-t4-500m"
+    assert plan["hardware_name"] == "colab-t4-16g"
     assert plan["stage"] == "sft"
     assert plan["effective_batch_tokens"] == 2 * 8 * 4096
     assert isinstance(plan["parameter_estimate"], int)
     assert plan["parameter_estimate"] > 0
-    assert plan["recommended_backend"] == "mlx"
+    assert plan["recommended_backend"] == "torch-cuda"
     assert "memory_estimate_gb" in plan
     assert plan["fits_hardware"] is True
     assert isinstance(plan["headroom_gb"], float)
+    assert plan["optimizer"] == "adamw"
+    assert plan["chunked_ce"] is True
+
+
+def test_build_training_plan_t4_defaults_to_fp16() -> None:
+    # T4 has no bf16: precision must default to fp16, never bf16.
+    plan = build_training_plan("inkcat-0.2-t4-500m", "colab-t4-16g")
+    assert plan["precision"] == "fp16"
+    assert plan["memory_estimate_gb"]["fits_hardware"] is True
+
+    plan_m5p = build_training_plan("inkcat-0.2-3b", "m5p-64g")
+    assert plan_m5p["precision"] == "bf16"  # M5P supports bf16
+
+
+def test_build_training_plan_optimizer_and_chunked_ce() -> None:
+    plan = build_training_plan(
+        "inkcat-0.2-t4-1b",
+        "colab-t4-16g",
+        optimizer="adafactor",
+        chunked_ce=True,
+        seq_len=1024,
+        micro_batch_size=1,
+    )
+    assert plan["optimizer"] == "adafactor"
+    assert plan["chunked_ce"] is True
+    assert plan["precision"] == "fp16"
+    assert plan["fits_hardware"] is True
+    assert plan["memory_estimate_gb"]["total_gb"] <= 12.75
+
+
+def test_build_training_plan_no_chunked_ce() -> None:
+    plan_chunked = build_training_plan(
+        "inkcat-0.2-t4-500m", "colab-t4-16g", chunked_ce=True, seq_len=1024
+    )
+    plan_full = build_training_plan(
+        "inkcat-0.2-t4-500m", "colab-t4-16g", chunked_ce=False, seq_len=1024
+    )
+    assert plan_full["memory_estimate_gb"]["logits_gb"] == (
+        plan_chunked["memory_estimate_gb"]["logits_gb"] * 4.0
+    )
+    assert plan_full["memory_estimate_gb"]["total_gb"] > plan_chunked["memory_estimate_gb"]["total_gb"]
 
 
 def test_build_training_plan_validation() -> None:
@@ -156,30 +204,36 @@ def test_build_training_plan_validation() -> None:
     else:
         raise AssertionError("expected KeyError for unknown model")
     try:
-        build_training_plan("inkcat-0.2-mini", "unknown-hw")
+        build_training_plan("inkcat-0.2-t4-500m", "unknown-hw")
     except KeyError:
         pass
     else:
         raise AssertionError("expected KeyError for unknown hardware")
     try:
-        build_training_plan("inkcat-0.2-mini", "m5p-64g", stage="nope")
+        build_training_plan("inkcat-0.2-t4-500m", "m5p-64g", stage="nope")
     except ValueError:
         pass
     else:
         raise AssertionError("expected ValueError for unknown stage")
+    try:
+        build_training_plan("inkcat-0.2-t4-500m", "m5p-64g", optimizer="badopt")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for unknown optimizer")
 
 
 def test_build_checkpoint_manifest(tmp_path) -> None:
     ckpt = tmp_path / "model.pt"
     ckpt.write_bytes(b"checkpoint-bytes")
     manifest = build_checkpoint_manifest(
-        ckpt, model_name="inkcat-0.2-base", step=100, stage="sft", backend="mlx"
+        ckpt, model_name="inkcat-0.2-t4-1b", step=100, stage="sft", backend="torch-cuda"
     )
     assert manifest["schema_version"] == "inkcat-checkpoint-manifest-v2"
-    assert manifest["model_name"] == "inkcat-0.2-base"
+    assert manifest["model_name"] == "inkcat-0.2-t4-1b"
     assert manifest["step"] == 100
     assert manifest["stage"] == "sft"
-    assert manifest["backend"] == "mlx"
+    assert manifest["backend"] == "torch-cuda"
     assert manifest["sha256"] == hashlib.sha256(b"checkpoint-bytes").hexdigest()
 
 
@@ -226,6 +280,48 @@ def test_build_checkpoint_manifest_guards() -> None:
             ckpt.unlink()
 
 
+# -- pure-stdlib trainer_t4 bits ------------------------------------------------
+
+def test_cosine_lr_with_warmup() -> None:
+    # Warmup ramps linearly from 0 to peak_lr.
+    assert cosine_lr_with_warmup(0, 100, 1000, 1e-3, 1e-5) == 0.0
+    assert cosine_lr_with_warmup(50, 100, 1000, 1e-3, 1e-5) == 5e-4
+    assert cosine_lr_with_warmup(100, 100, 1000, 1e-3, 1e-5) == 1e-3
+    # Cosine decay floor at min_lr.
+    assert cosine_lr_with_warmup(1000, 100, 1000, 1e-3, 1e-5) == 1e-5
+    mid = cosine_lr_with_warmup(550, 100, 1000, 1e-3, 1e-5)
+    assert 1e-5 <= mid <= 1e-3
+    # No warmup edge case.
+    assert cosine_lr_with_warmup(0, 0, 100, 1e-3, 1e-5) <= 1e-3
+
+
+# -- kernels (pure-Python parts) -------------------------------------------------
+
+def test_detect_t4_kernel_policy() -> None:
+    policy = detect_t4_kernel_policy("Tesla T4", (7, 5))
+    assert policy["is_t4"] is True
+    assert policy["is_sm_75"] is True
+    assert policy["compute_capability"] == (7, 5)
+    assert policy["supports_fp16"] is True
+    assert policy["supports_bf16"] is False
+    assert policy["recommended_precision"] == "fp16"
+    assert policy["preferred_sdpa_backend"] == "efficient_attention"
+    assert policy["recommended_chunk_size"] == 256
+
+    policy_cpu = detect_t4_kernel_policy("cpu", None)
+    assert policy_cpu["is_t4"] is False
+    assert policy_cpu["recommended_precision"] == "fp32"
+    assert policy_cpu["preferred_sdpa_backend"] is None
+
+    policy_ampere = detect_t4_kernel_policy("A100", (8, 0))
+    assert policy_ampere["supports_bf16"] is True
+    assert policy_ampere["preferred_sdpa_backend"] is None  # not a T4
+
+    # string / float compute capabilities parse too
+    assert detect_t4_kernel_policy("T4", "7.5")["compute_capability"] == (7, 5)
+    assert detect_t4_kernel_policy("T4", 7.5)["compute_capability"] == (7, 5)
+
+
 def test_cli_version() -> None:
     assert main(["--version"]) == 0
 
@@ -236,11 +332,47 @@ def test_cli_doctor_json() -> None:
 
 def test_cli_plan_json() -> None:
     assert (
-        main(["plan", "--model", "inkcat-0.2-mini", "--hardware", "m5p-64g", "--json"])
+        main(["plan", "--model", "inkcat-0.2-t4-500m", "--hardware", "colab-t4-16g", "--json"])
         == 0
     )
     assert (
-        main(["plan", "--model", "inkcat-0.2-pro", "--hardware", "m2u-192g", "--json"])
+        main(["plan", "--model", "inkcat-0.2-t4-1b", "--hardware", "colab-t4-16g", "--optimizer", "adafactor", "--json"])
+        == 0
+    )
+    assert (
+        main(["plan", "--model", "inkcat-0.2-7b", "--hardware", "m2u-192g", "--json"])
+        == 0
+    )
+
+
+def test_cli_plan_t4_precision_and_flags() -> None:
+    import io
+    import contextlib
+
+    # T4 must default to fp16 (never bf16) even without --precision.
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = main(["plan", "--model", "inkcat-0.2-t4-500m", "--hardware", "colab-t4-16g", "--json"])
+    assert rc == 0
+    plan = json.loads(buf.getvalue())
+    assert plan["precision"] == "fp16"
+    assert plan["fits_hardware"] is True
+
+    # --no-chunked-ce accepted.
+    assert (
+        main(
+            [
+                "plan",
+                "--model",
+                "inkcat-0.2-t4-1b",
+                "--hardware",
+                "colab-t4-16g",
+                "--optimizer",
+                "adafactor",
+                "--no-chunked-ce",
+                "--json",
+            ]
+        )
         == 0
     )
 

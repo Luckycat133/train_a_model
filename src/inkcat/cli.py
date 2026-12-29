@@ -125,7 +125,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
         micro_batch_size=args.batch_size,
         grad_accum_steps=args.grad_accum,
         precision=args.precision,
+        optimizer=args.optimizer,
         lora_rank=args.lora_rank,
+        chunked_ce=args.chunked_ce,
         gradient_checkpointing=args.gradient_checkpointing,
     )
     if args.json:
@@ -281,10 +283,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--seq-len", type=int, default=4096)
     p_plan.add_argument("--batch-size", type=int, default=2)
     p_plan.add_argument("--grad-accum", type=int, default=8)
-    p_plan.add_argument("--precision", default="bf16")
+    p_plan.add_argument("--precision", default=None, help="bf16/fp16/fp32 (defaults to fp16 on non-bf16 hardware such as T4)")
+    p_plan.add_argument("--optimizer", default="adamw", choices=["adamw", "adamw8bit", "adafactor", "sgd"])
     p_plan.add_argument("--lora-rank", type=int, default=0)
     p_plan.add_argument("--gradient-checkpointing", action="store_true", default=True)
     p_plan.add_argument("--no-gradient-checkpointing", action="store_false", dest="gradient_checkpointing")
+    p_plan.add_argument("--no-chunked-ce", action="store_false", dest="chunked_ce", default=True,
+                        help="disable sequence-chunked cross-entropy (full logits buffer)")
     p_plan.add_argument("--json", action="store_true")
     p_plan.set_defaults(func=cmd_plan)
 

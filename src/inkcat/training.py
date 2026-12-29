@@ -20,6 +20,17 @@ TRAINING_STAGES: tuple[str, ...] = (
     "agent_sft",
 )
 
+# Supported optimizers for full-param training; "adafactor" is the
+# bitsandbytes-free path that keeps ~1 byte of state per parameter.
+SUPPORTED_OPTIMIZERS: tuple[str, ...] = ("adamw", "adamw8bit", "adafactor", "sgd")
+
+
+def _resolve_precision(precision: str | None, hardware: HardwareProfile) -> str:
+    """Resolve the effective precision: T4 (no bf16) always falls back to fp16."""
+    if precision is not None:
+        return precision
+    return "bf16" if hardware.supports_bf16 else "fp16"
+
 
 def build_training_plan(
     model_name: str,
@@ -29,8 +40,10 @@ def build_training_plan(
     seq_len: int = 4096,
     micro_batch_size: int = 2,
     grad_accum_steps: int = 8,
-    precision: str = "bf16",
+    precision: str | None = None,
+    optimizer: str = "adamw",
     lora_rank: int = 0,
+    chunked_ce: bool = True,
     gradient_checkpointing: bool = True,
 ) -> dict:
     """Build a deterministic training plan dict.
@@ -38,6 +51,9 @@ def build_training_plan(
     Returns ``schema_version="inkcat-training-plan-v2"`` with
     ``quality_passed=False`` plus memory estimates, backend, effective batch
     tokens, and parameter estimate.
+
+    When ``precision`` is not given it defaults to ``"bf16"`` on bf16-capable
+    hardware and ``"fp16"`` elsewhere (so Tesla T4 never gets invalid bf16).
     """
     if model_name not in MODEL_PRESETS:
         raise KeyError(f"unknown model preset: {model_name!r}")
@@ -45,8 +61,11 @@ def build_training_plan(
         raise KeyError(f"unknown hardware preset: {hardware_name!r}")
     if stage not in TRAINING_STAGES:
         raise ValueError(f"unknown stage: {stage!r}")
+    if optimizer not in SUPPORTED_OPTIMIZERS:
+        raise ValueError(f"unsupported optimizer: {optimizer!r}")
     spec: ModelSpec = MODEL_PRESETS[model_name]
     hardware: HardwareProfile = HARDWARE_PRESETS[hardware_name]
+    precision = _resolve_precision(precision, hardware)
 
     memory = estimate_training_memory_gb(
         spec,
@@ -54,8 +73,10 @@ def build_training_plan(
         batch_size=micro_batch_size,
         seq_len=seq_len,
         precision=precision,
+        optimizer=optimizer,
         lora_rank=lora_rank,
         gradient_checkpointing=gradient_checkpointing,
+        chunked_ce=chunked_ce,
     )
 
     return {
@@ -69,6 +90,8 @@ def build_training_plan(
         "grad_accum_steps": grad_accum_steps,
         "effective_batch_tokens": micro_batch_size * grad_accum_steps * seq_len,
         "precision": precision,
+        "optimizer": optimizer,
+        "chunked_ce": chunked_ce,
         "lora_rank": lora_rank,
         "gradient_checkpointing": gradient_checkpointing,
         "parameter_estimate": estimate_parameter_count_for(spec),

@@ -1,38 +1,34 @@
-# 灵猫墨韵 0.2（Inkcat 0.2）扩展路线图
+# 灵猫墨韵（Inkcat）演进路线图
 
-> `v0.1`（126M 纯古文从零预训练）已全量归档于 [`archive/v0.1`](https://github.com/Luckycat133/train_a_model/tree/archive/v0.1) 并发布检查点 [`inkcat-v0.1`](https://github.com/Luckycat133/train_a_model/releases/tag/inkcat-v0.1)。本文档规划 `Inkcat 0.2` 从核心契约到 Apple Silicon 统一内存训练的五阶段演进路线。
+> `v0.1`（126M 纯古文基座）已封存于 [`archive/v0.1`](https://github.com/Luckycat133/train_a_model/tree/archive/v0.1) 并发布 [`inkcat-v0.1`](https://github.com/Luckycat133/train_a_model/releases/tag/inkcat-v0.1)。
 
-## 算力策略
+## 算力与存储策略
 
-- **不再耗尽免费 Colab T4 额度**：日常开发、合约测试与小规模验证保持纯离线/零费用推进；大吞吐持续训练留待切换到本地 Apple Silicon 统一内存设备执行。
-- **目标训练硬件**：
-  - **Mac mini M5P 64G**（`m5p-64g`，可用预算 ~48 GB，推荐 `mlx` 后端）：适合 `inkcat-0.2-mini`（~695M）全参 BF16 预训练与 `inkcat-0.2-base`（~1.62B）LoRA/QLoRA 多模态与推理微调。
-  - **Mac Studio M2U 192G**（`m2u-192g`，可用预算 ~153.6 GB，推荐 `mlx` 后端）：适合 `inkcat-0.2-base`（~1.62B）与 `inkcat-0.2-pro`（~3.97B）全参 BF16 预训练、视觉对齐、长上下文 RLVR 推理与 Agent 轨迹微调。
+- **0.2 阶段主力算力**：继续使用免费 **Colab Tesla T4（16 GB, `sm_75`）** 每日自动推进，榨干 T4 算子与显存效率；等 T4 算力/显存不再够用时，再切换至 **Mac mini M5P 64G** 或 **Mac Studio M2U 192G**。
+- **精简存储原则**：代码只用 Git 分支与 Release 封存，不再在本地做代码/旧权重冗余备份；Google Drive 仅存放活跃训练数据与有效检查点。
 
 ---
 
-## 分阶段里程碑
+## `Inkcat 0.2`（当前聚焦 · Colab T4 古文聊天）
 
-### 阶段 0（已完成 · `0.2.0-dev`）：主目录切换与纯标准库核心契约
-- 完成 `v0.1` 全量归档与 `inkcat-v0.1` 检查点发布。
-- 落地 `src/inkcat/` 10 个零外部依赖核心模块（配置与内存规划、14 特殊 Token 模板、AnyRes 识图切片、工具 Schema 注册表、显式推理校验器、多轮 Agent 闭环、五域数据审计、五阶段训练规划与 `inkcat` CLI），59 项离线回归测试在 Python 3.9/3.11/3.12 全绿。
+### 阶段 0.2.0（已完成）：T4 算子优化、参数扩档与训练引擎
+- 将参数规模从 `126M` 重新评估并调大至 **`513M`（T4 主力全参 Fused AdamW，~7.91 GB）** 与 **`1.07B`（T4 全参 Adafactor，~9.19 GB）**，并规划后续 **`2.97B` / `6.27B`** 档位。
+- 落地 `kernels.py`、`model.py`、`trainer_t4.py`（Chunked CE、Fused QKV+GQA MemEff SDPA、Fused SwiGLU、Fused RMSNorm、预缓存 RoPE、Adafactor/Fused AdamW、FP16 AMP + 梯度检查点 + 古文聊天 `-100` 响应掩码 + 原子 `weights_only=True` 检查点），通过纯标准库 76 项回归 + 真实 PyTorch CPU CI 算子与梯度等价验证。
 
-### 阶段 1（`0.2.1`）：多语言 + 古文统一 BPE 词表与 MLX/PyTorch Backbone
-- 构建支持中文（现代+古文）、英文、日文及代码/JSON 结构的字节级 BPE 词表（65,536 词表，内嵌全部 14 项特殊控制 Token）。
-- 实现共享权重的 `MLX`（Apple Silicon 主力）与 `PyTorch`（MPS/CUDA/CPU 兼容）RoPE + GQA + SwiGLU + RMSNorm 模型前向/反向与原子检查点互转。
-- 将已备齐的 8,900 万字非史志纯古文语料作为 `classical` 域融入多语言预训练配比。
+### 阶段 0.2.1（进行中 · Colab T4）：纯古文预训练与诗意域强化
+- 在免费 Colab T4 上基于 `8,984 万` 非史志纯古文 token（诗词、文总集、四库别集、诗话、词话、艺藏、子部诸子/笔记）+ 冻结 R4b 语料开展 `inkcat-0.2-t4-500m`（及 `1.07B` 压测对照）预训练，验证实测 T4 吞吐（`tok/s`）与峰值显存。
 
-### 阶段 2（`0.2.2`）：识图（Vision）编码器与多模态对齐
-- 接入轻量级视觉编码器（SigLIP/ViT 风格）+ 2×2 空间合并 MLP 投影器，实现 `vision.py` 的 AnyRes 动态切块与 `<|image_start|><|image_pad|><|image_end|>` 特征注入。
-- 在 `vision_align` 阶段冻结主干训练投影层，再进入图文混合指令微调（含古籍书影、OCR、图表与通用图文问答）。
+### 阶段 0.2.2（`0.2` 收官目标 · Colab T4）：纯古文聊天 SFT 与对话验收
+- 使用已去漏的 `48,121` 条四类古文 SFT 数据（`聊天` 11,570 + `改诗/诗话品评` 16,551 + `写诗` 10,000 + `文言写作` 10,000）执行全参 SFT。
+- 达成 **`Inkcat 0.2` 交付标准**：用户以现代简体中文或文言提问时，模型能自然、流畅、富于诗意地以纯文言文对话、作诗、润色诗句与文言行文。
 
-### 阶段 3（`0.2.3`）：工具调用（Tool Calling）与结构化输出
-- 构造覆盖函数调用、多工具编排、参数纠错与拒答的多语言工具调用 SFT 数据集。
-- 将 `tools.py` 严格 JSON Schema 校验器接入离线评测，量化工具选择准确率、参数合法率与容错恢复率。
+---
 
-### 阶段 4（`0.2.4`）：显式推理（Reasoning）与可验证强化学习（RLVR / GRPO）
-- 基于 `<|think|>...</|/think|>` 格式执行推理冷启动 SFT，随后使用 `reasoning.py` 中的确定性校验器（数学、代码/计算、格律诗韵与工具调用格式）开展低内存 GRPO/RLVR 训练。
+## `Inkcat 0.3+`（后续规划 · 切换 `Mac mini M5P 64G` / `Mac Studio M2U 192G`）
 
-### 阶段 5（`0.2.5`）：多轮 Agent 能力与端到端评测闭环
-- 结合 `agent.py` 多轮执行环采集真实工具交互与自我纠错轨迹（`AgentTrajectory` JSONL），执行 `agent_sft` 与多步环境评测。
-- 在 `Mac mini M5P 64G` / `Mac Studio M2U 192G` 上产出可复现推理权重并发布 `Inkcat 0.2`。
+待 `0.2` 达成古文聊天目标且单卡 T4 不足时，按需依次开启以下扩展（对应纯标准库合约模块已预留在 `src/inkcat/`）：
+1. **多语言 65k BPE 词表与 `3B`/`7B` 基座**（`MLX` 后端）
+2. **识图（AnyRes Vision 编码器与多模态对齐）**（`vision.py`）
+3. **工具调用（JSON Schema 强校验函数调用）**（`tools.py`）
+4. **显式推理（`<|think|>` + RLVR/GRPO 可验证强化学习）**（`reasoning.py`）
+5. **多轮 Agent 能力与端到端轨迹训练**（`agent.py`）
