@@ -99,17 +99,21 @@ def test_kv_cache_matches_full_prefix_and_generates() -> None:
 
     input_ids = torch.randint(0, spec.vocab_size, (2, 10))
     with torch.no_grad():
-        logits_full, presents = model(input_ids, use_cache=True)
+        logits_full, _ = model(input_ids, use_cache=True)
 
     # Incremental decoding with the KV cache must match the full-prefix pass.
     with torch.no_grad():
-        logits_step, presents_step = model(input_ids, use_cache=True)
-        assert logits_step.shape == logits_full.shape
-        assert (logits_step - logits_full).abs().max().item() < 1e-4
-        # Single-token stepping with cache.
-        next_logits, _ = model(input_ids[:, -1:], past_key_values=presents, use_cache=True)
+        # Prefill the first 9 tokens; step the final token.
+        _, presents_prefix = model(input_ids[:, :-1], use_cache=True)
+        next_logits, _ = model(input_ids[:, -1:], past_key_values=presents_prefix, use_cache=True)
         assert next_logits.shape == (2, 1, spec.vocab_size)
         assert torch.allclose(next_logits[:, 0, :], logits_full[:, -1, :], atol=1e-4)
+
+        # Multi-token cached step (past_len > 0 and tgt_len > 1: rectangular
+        # causal mask path).
+        _, presents_half = model(input_ids[:, :6], use_cache=True)
+        tail_logits, _ = model(input_ids[:, 6:], past_key_values=presents_half, use_cache=True)
+        assert torch.allclose(tail_logits, logits_full[:, 6:, :], atol=1e-4)
 
     # generate() runs cleanly.
     out = model.generate(input_ids[:, :4], max_new_tokens=6, temperature=1.0, top_k=0, eos_token_id=1)

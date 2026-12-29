@@ -248,11 +248,11 @@ class FusedGQAAttention(_TORCH_MODULE):
         else:
             # Causal mask over the full (past + new) KV sequence: the query at
             # absolute position ``past_len + i`` may attend only to keys
-            # ``0 .. past_len + i``.  Block every key beyond that (SDPA treats a
-            # BoolTensor ``True`` entry as "not allowed to attend").
+            # ``0 .. past_len + i``.  Allow exactly those keys (SDPA treats a
+            # BoolTensor ``True`` entry as "allowed to attend").
             query_pos = torch.arange(tgt_len, device=q.device)
             key_pos = torch.arange(total_len, device=q.device)
-            attn_mask = key_pos[None, :] > past_len + query_pos[:, None]
+            attn_mask = key_pos[None, :] <= past_len + query_pos[:, None]
             use_is_causal = False
 
         if q.is_cuda and self._sdpa_backend is not None:
