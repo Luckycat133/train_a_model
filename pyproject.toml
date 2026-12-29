@@ -1,27 +1,34 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "lingmao-moyun"
-version = "0.10.38"
-description = "Classical Chinese 126M LLM pretraining & zero-dependency reproducible ops/eval toolkit"
-readme = "README.md"
+name = "inkcat"
+version = "0.2.0-dev"
+description = "Inkcat 0.2 (灵猫墨韵 0.2): clean, modular, zero-mandatory-dependency foundation for multilingual, vision, tool calling, reasoning, and agent capabilities"
 requires-python = ">=3.9"
 dependencies = []
+license = {text = "Apache-2.0"}
+
+[project.optional-dependencies]
+torch = [
+    "torch>=2.1",
+]
+mlx = [
+    "mlx>=0.18",
+]
+vision = [
+    "Pillow>=10.0",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.9",
+]
 
 [project.scripts]
-lingmao = "scripts.classical_ops:main"
+inkcat = "inkcat.cli:main"
+lingmao = "inkcat.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["scripts*", "src*"]
-
-[tool.ruff]
-target-version = "py311"
-line-length = 120
-
-[tool.ruff.lint]
-select = ["E9", "F", "W605", "B018", "B023", "E722"]
-
-[tool.ruff.lint.per-file-ignores]
-"tests/__init__.py" = ["F401"]
+where = ["src"]
+include = ["inkcat*"]

@@ -1,16 +1,27 @@
-# Agent entry
+# Agent Entry — Inkcat 0.2 (`train_a_model`)
 
-Read `README.md`, `EXPERIMENT_REPORT.md`, and `.agents/SKILLS.md` before substantive work. This repository (`Lingmao Moyun` / `train_a_model`) is in **Experimental — Preparing for Archive** status; focus on reproducible engineering evidence and safe closeout rather than starting unbounded pretraining. Preserve existing work, keep changes scoped, and run focused checks proportional to the change.
+Read [README.md](README.md), [ROADMAP.md](ROADMAP.md), and [docs/architecture-0.2.md](docs/architecture-0.2.md) before substantive work.
+
+## Active Direction (`Inkcat 0.2` / `0.2.0-dev`)
+
+- **v0.1 Frozen Archive**: `灵猫墨韵 0.1 (Inkcat 0.1)` (126M Classical Chinese Stage R5 step `18,312`) is released at tag `inkcat-v0.1` and archived in full on branch `archive/v0.1`. Do not overwrite or rewrite `archive/v0.1` or `inkcat-v0.1`.
+- **0.2 Scope**: Build a clean, modular foundation supporting **multilingual + Classical Chinese**, **vision (`识图`)**, **tool calling (`工具调用`)**, **explicit reasoning (`推理`)**, and **multi-turn agent (`agent`)** capabilities.
+- **Compute Policy**: Target future heavy training on Apple Silicon unified-memory hardware (**Mac mini M5P 64G** / **Mac Studio M2U 192G**, `mlx` / `torch-mps`). Do **not** exhaust free Colab T4 quota prematurely.
 
 ## Quick Entry Pointers
 
-- **CLI entrypoint**: `src/run.py` (`python -m src.run --help`; smoke path `--quick --no_cuda` writes to `quick_runs/` using `examples/quick_train.jsonl`; explicit checkpoint continuation should prefer `--resume_from` over `--resume`).
-- **Configuration defaults** live in `src/config/_defaults.py`. Normal imports use `src/config/__init__.py`. Direct loads of the legacy `src/config.py` retain their own gradient-checkpointing and compile settings. Verify both entry points when changing shared defaults.
-- **Lightweight verification (CI baseline)**: `python -m compileall -q src tests scripts`, `python -m ruff check .`, and `pytest -q tests/test_cli_contract.py tests/test_merge_balanced.py tests/test_merge_invalid_input.py tests/test_merge_output_identity.py` (see `.github/workflows/ci.yml`; legacy `test/` suite was consolidated into `tests/`).
-- **Evidence & weight boundaries**: never commit new `.pt`/`.pth`/`.ckpt` weights, never rewrite Git history or force-push without explicit approval, and never infer model quality from smoke runs or source compilation (see `model_weights/README.md` and `CHANGELOG.md`).
+- **Package root**: `src/inkcat/` (pure Python 3.9+ stdlib core, zero mandatory external dependencies; optional `[mlx]`, `[torch]`, `[vision]`, `[dev]` extras in `pyproject.toml`).
+- **CLI entrypoint**: `inkcat` (alias `lingmao`) -> `inkcat.cli:main` (`doctor`, `plan`, `vision-plan`, `audit-data`, `agent-demo`).
+- **Baseline verification**:
+  - `python -m compileall -q src tests`
+  - `ruff check .`
+  - `pytest -q`
+  - Isolated zero-dep install: `pip install --no-deps -e .` + `inkcat doctor --json` + `inkcat agent-demo --json`
+- **Safety & honesty invariants**:
+  - Never commit model weight binaries (`.pt`, `.pth`, `.ckpt`, `.safetensors`, `.bin`), private host paths, Drive IDs, or personal emails.
+  - Never force-push or rewrite Git history without explicit user approval.
+  - All offline audits, plans, verifiers, and demos must keep `quality_passed=false` and never claim end-to-end model quality from unit tests alone.
 
 ## Skill Routing
 
-- Training code, tokenizer/evaluation contracts, and engineering review: [train-a-model-development](.agents/skills/train-a-model-development/SKILL.md).
-- Default experiment reproduction, checkpoint provenance, report, and archive closeout: `.agents/skills/lingmao-experiment-closeout/SKILL.md`
-- Additional curated skills (`pytorch-patterns`, `managing-python-dependencies`, `github-actions`): see `.agents/SKILLS.md`. Load only the Skill matching the current task.
+- Additional curated skills live under `.agents/SKILLS.md`. Load only the Skill matching the current task.
