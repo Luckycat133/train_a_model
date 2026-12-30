@@ -200,13 +200,21 @@ class FusedGQAAttention(_TORCH_MODULE):
         self.o_proj = nn.Linear(hidden_size, hidden_size, bias=False)
         self.rotary = RotaryEmbedding(self.head_dim)
         self._sdpa_backend = None
+        self._sdpa_kernel_fn = None
         if _HAS_TORCH:
             try:
-                from torch.backends.cuda import SDPBackend  # noqa: WPS440
-
-                self._sdpa_backend = SDPBackend.EFFICIENT_ATTENTION
+                # PyTorch >= 2.14 moved ``sdpa_kernel``/``SDPBackend`` out of
+                # ``torch.backends.cuda`` into ``torch.nn.attention``.
+                from torch.nn.attention import SDPBackend, sdpa_kernel  # noqa: WPS440
             except Exception:
-                self._sdpa_backend = None
+                try:
+                    from torch.backends.cuda import SDPBackend, sdpa_kernel  # noqa: WPS440
+                except Exception:
+                    SDPBackend = None  # type: ignore[assignment]
+                    sdpa_kernel = None  # type: ignore[assignment]
+            if SDPBackend is not None and sdpa_kernel is not None:
+                self._sdpa_backend = SDPBackend.EFFICIENT_ATTENTION
+                self._sdpa_kernel_fn = sdpa_kernel
 
     def forward(self, hidden_states, causal: bool = True, past_key_values=None, use_cache: bool = False):
         if not _HAS_TORCH:
@@ -255,10 +263,12 @@ class FusedGQAAttention(_TORCH_MODULE):
             attn_mask = key_pos[None, :] <= past_len + query_pos[:, None]
             use_is_causal = False
 
-        if q.is_cuda and self._sdpa_backend is not None:
-            from torch.backends.cuda import sdpa_kernel  # noqa: WPS440
-
-            with sdpa_kernel(self._sdpa_backend):
+        if (
+            q.is_cuda
+            and self._sdpa_backend is not None
+            and self._sdpa_kernel_fn is not None
+        ):
+            with self._sdpa_kernel_fn(self._sdpa_backend):
                 attn_out = F.scaled_dot_product_attention(
                     q,
                     k,

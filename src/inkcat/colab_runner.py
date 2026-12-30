@@ -540,8 +540,9 @@ def run_benchmark_entries(
             entry_result.update(metrics)
         except Exception as exc:  # keep benchmarking the remaining entries
             msg = str(exc).lower()
-            is_oom = isinstance(exc, getattr(torch.cuda, "OutOfMemoryError", RuntimeError)) or (
-                "out of memory" in msg or "cuda" in msg
+            oom_cls = getattr(torch.cuda, "OutOfMemoryError", None)
+            is_oom = (oom_cls is not None and isinstance(exc, oom_cls)) or (
+                "out of memory" in msg
             )
             entry_result["oom"] = bool(is_oom)
             entry_result["error"] = f"{type(exc).__name__}: {exc}"
