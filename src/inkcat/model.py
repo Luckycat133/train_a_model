@@ -8,6 +8,7 @@ Imports cleanly without torch; constructing/running the model requires torch.
 """
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 try:
@@ -24,6 +25,7 @@ except Exception:  # torch not installed
     _HAS_TORCH = False
 
 _TORCH_MODULE = nn.Module if _HAS_TORCH else object  # type: ignore[assignment]
+_NO_GRAD = torch.no_grad if _HAS_TORCH else lambda func: func  # type: ignore[assignment]
 
 from .config import ModelSpec
 from .kernels import (
@@ -83,6 +85,30 @@ class InkcatForCausalLM(_TORCH_MODULE):
         else:
             self.lm_head = nn.Linear(spec.hidden_size, spec.vocab_size, bias=False)
         self.gradient_checkpointing = False
+        if _HAS_TORCH:
+            self._init_weights()
+
+    def _init_weights(self) -> None:
+        """Initialize embeddings and linear projections with N(0, 0.02), zero any
+        bias, and scale residual output projections down so each block's residual
+        branch starts with smaller output variance (GPT-2 / GPT-NeoX style).
+
+        Residual output projections (self-attention ``o_proj`` and SwiGLU
+        ``w_down``) use ``std = 0.02 / sqrt(2 * num_layers)``.
+        """
+        if not _HAS_TORCH:
+            return
+        for module in self.modules():
+            if isinstance(module, nn.Embedding):
+                nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            elif isinstance(module, nn.Linear):
+                nn.init.normal_(module.weight, mean=0.0, std=0.02)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+        std = 0.02 / math.sqrt(2 * max(self.spec.num_layers, 1))
+        for layer in self.layers:
+            nn.init.normal_(layer.self_attn.o_proj.weight, mean=0.0, std=std)
+            nn.init.normal_(layer.mlp.w_down.weight, mean=0.0, std=std)
 
     @property
     def lm_head_weight(self):
@@ -141,7 +167,7 @@ class InkcatForCausalLM(_TORCH_MODULE):
         logits = hidden_states @ weight.T
         return logits, tuple(layer_presents) if use_cache else None
 
-    @torch.no_grad()
+    @_NO_GRAD
     def generate(
         self,
         input_ids,

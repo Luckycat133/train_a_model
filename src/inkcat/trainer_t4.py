@@ -178,14 +178,23 @@ class T4Trainer:
                 is_cuda=self.is_cuda,
             )
         self.optimizer = optimizer
-        self.scaler = (
-            torch.cuda.amp.GradScaler() if (self.is_cuda and config.use_amp) else None
-        )
+        if self.is_cuda and config.use_amp:
+            if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+                self.scaler = torch.amp.GradScaler("cuda")
+            else:
+                self.scaler = torch.cuda.amp.GradScaler()
+        else:
+            self.scaler = None
         self.global_step = 0
         self._micro_step = 0
         self._running_tokens = 0
         self._running_loss_sum = 0.0
+        self._step_loss_sum = 0.0
         self._start_time = time.perf_counter()
+        if config.gradient_checkpointing and hasattr(self.model, "gradient_checkpointing_enable"):
+            self.model.gradient_checkpointing_enable()
+        elif not config.gradient_checkpointing and hasattr(self.model, "gradient_checkpointing_disable"):
+            self.model.gradient_checkpointing_disable()
 
     def train_step(self, batch: dict) -> dict:
         """One micro-batch step with real gradient accumulation.
@@ -217,9 +226,20 @@ class T4Trainer:
             valid_tokens = int((labels != -100).sum().item())
         self._running_tokens += valid_tokens
         self._running_loss_sum += float(loss.detach()) * config.grad_accum_steps
+        self._step_loss_sum += float(loss.detach()) * config.grad_accum_steps
 
         stepped = False
+        current_lr = float(self.optimizer.param_groups[0]["lr"])
         if self._micro_step % config.grad_accum_steps == 0:
+            current_lr = cosine_lr_with_warmup(
+                self.global_step + 1,
+                config.warmup_steps,
+                config.max_steps,
+                config.lr,
+                config.min_lr,
+            )
+            for group in self.optimizer.param_groups:
+                group["lr"] = current_lr
             if self.scaler is not None:
                 self.scaler.unscale_(self.optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
@@ -233,11 +253,18 @@ class T4Trainer:
             stepped = True
 
         elapsed = time.perf_counter() - self._start_time
+        if stepped:
+            step_loss = self._step_loss_sum / config.grad_accum_steps
+            self._step_loss_sum = 0.0
+        else:
+            step_loss = float(loss.detach()) * config.grad_accum_steps
         return {
-            "loss": self._running_loss_sum / max(self._micro_step, 1),
+            "loss": step_loss,
+            "avg_loss": self._running_loss_sum / max(self._micro_step, 1),
             "global_step": self.global_step,
             "stepped": stepped,
             "micro_step": self._micro_step,
+            "lr": current_lr,
             "tokens": valid_tokens,
             "tok_s": self._running_tokens / max(elapsed, 1e-9),
             "peak_vram_mb": (
@@ -258,6 +285,9 @@ class T4Trainer:
             "step": int(step if step is not None else self.global_step),
             "model_state_dict": {k: v.detach().cpu() for k, v in self.model.state_dict().items()},
             "optimizer_state_dict": self.optimizer.state_dict(),
+            "scaler_state_dict": (
+                self.scaler.state_dict() if self.scaler is not None else None
+            ),
             "config": {
                 "model_preset": config.model_preset,
                 "stage": config.stage,
@@ -290,6 +320,8 @@ class T4Trainer:
         missing, unexpected = self.model.load_state_dict(payload["model_state_dict"], strict=False)
         if "optimizer_state_dict" in payload:
             self.optimizer.load_state_dict(payload["optimizer_state_dict"])
+        if self.scaler is not None and payload.get("scaler_state_dict"):
+            self.scaler.load_state_dict(payload["scaler_state_dict"])
         self.global_step = int(payload.get("step", 0))
         return {
             "step": self.global_step,

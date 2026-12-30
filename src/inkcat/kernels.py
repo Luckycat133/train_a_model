@@ -197,7 +197,7 @@ class FusedGQAAttention(_TORCH_MODULE):
         self.w_qkv = nn.Linear(
             hidden_size, (num_heads + 2 * num_kv_heads) * self.head_dim, bias=False
         )
-        self.w_out = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.o_proj = nn.Linear(hidden_size, hidden_size, bias=False)
         self.rotary = RotaryEmbedding(self.head_dim)
         self._sdpa_backend = None
         if _HAS_TORCH:
@@ -277,7 +277,7 @@ class FusedGQAAttention(_TORCH_MODULE):
                 is_causal=use_is_causal,
             )
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, tgt_len, self.hidden_size)
-        attn_out = self.w_out(attn_out)
+        attn_out = self.o_proj(attn_out)
         return attn_out, present_key_values
 
 

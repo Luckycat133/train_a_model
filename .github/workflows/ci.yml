@@ -78,4 +78,4 @@ jobs:
       - name: Lint with ruff
         run: python -m ruff check .
       - name: Run T4 kernel/model tests on real PyTorch (CPU)
-        run: pytest -q tests/test_t4_kernels_and_model_torch.py
+        run: pytest -q tests/test_t4_kernels_and_model_torch.py tests/test_colab_runner.py
