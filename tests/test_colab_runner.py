@@ -511,7 +511,7 @@ def test_run_pretrain_resume_pruning_and_status(tmp_path: Path) -> None:
         device="cpu",
     )
     assert result1["step"] == 2
-    assert result1["window_cursor"] == 2
+    assert result1["window_cursor"] == 4
     assert (ckpt_dir / "checkpoint_step_000002.pt").exists()
     status1 = json.loads(status_file.read_text(encoding="utf-8"))
     assert status1["state"] == "completed"
@@ -547,9 +547,9 @@ def test_run_pretrain_resume_pruning_and_status(tmp_path: Path) -> None:
     )
     assert result2["step"] == 4
     status2 = json.loads(status_file.read_text(encoding="utf-8"))
-    assert status2["window_cursor"] == 4, status2
-    # 8 train windows (val_windows=2): cursor 4 is still in epoch 0
-    assert status2["epoch"] == 4 // 8
+    assert status2["window_cursor"] == 8, status2
+    # 8 train windows (val_windows=2): cursor 8 is exactly epoch 1
+    assert status2["epoch"] == 8 // 8
     assert status2["quality_passed"] is False
     assert status2["latest_checkpoint"] is not None
     assert status2["val_nll"] is not None
