@@ -8,6 +8,7 @@ Imports cleanly without torch; constructing/running the model requires torch.
 """
 from __future__ import annotations
 
+import contextlib
 import math
 from typing import Optional
 
@@ -175,25 +176,56 @@ class InkcatForCausalLM(_TORCH_MODULE):
         temperature: float = 0.8,
         top_k: int = 40,
         eos_token_id: Optional[int] = None,
+        top_p: float = 1.0,
+        repetition_penalty: float = 1.0,
     ):
         """KV-cached autoregressive generation."""
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for InkcatForCausalLM.generate")
+        if not (0.0 < float(top_p) <= 1.0):
+            raise ValueError(f"top_p must be in (0.0, 1.0], got {top_p!r}")
+        if float(repetition_penalty) < 1.0:
+            raise ValueError(
+                f"repetition_penalty must be >= 1.0, got {repetition_penalty!r}"
+            )
         self.eval()
         input_ids = input_ids.clone()
         past_key_values = None
         finished = torch.zeros(
             input_ids.size(0), dtype=torch.bool, device=input_ids.device
         )
+        def _cuda_amp_ctx(is_cuda: bool):
+            if is_cuda and torch.cuda.is_available():
+                return torch.amp.autocast("cuda", dtype=torch.float16)
+            return contextlib.nullcontext()
+
+        rep_penalty = float(repetition_penalty)
+        top_p_val = float(top_p)
         for _ in range(int(max_new_tokens)):
-            if past_key_values is None:
-                logits, past_key_values = self.forward(input_ids, use_cache=True)
-                next_logits = logits[:, -1, :]
-            else:
-                logits, past_key_values = self.forward(
-                    input_ids[:, -1:], past_key_values=past_key_values, use_cache=True
-                )
-                next_logits = logits[:, -1, :]
+            with _cuda_amp_ctx(bool(input_ids.is_cuda)):
+                if past_key_values is None:
+                    logits, past_key_values = self.forward(input_ids, use_cache=True)
+                    next_logits = logits[:, -1, :]
+                else:
+                    logits, past_key_values = self.forward(
+                        input_ids[:, -1:], past_key_values=past_key_values, use_cache=True
+                    )
+                    next_logits = logits[:, -1, :]
+            next_logits = next_logits.float()
+            if rep_penalty != 1.0:
+                for row_idx in range(input_ids.size(0)):
+                    prev_tokens = torch.unique(input_ids[row_idx])
+                    prev_tokens = prev_tokens[
+                        (prev_tokens >= 0) & (prev_tokens < next_logits.size(-1))
+                    ]
+                    if prev_tokens.numel() > 0:
+                        row_logits = next_logits[row_idx, prev_tokens]
+                        penalized = torch.where(
+                            row_logits > 0,
+                            row_logits / rep_penalty,
+                            row_logits * rep_penalty,
+                        )
+                        next_logits[row_idx, prev_tokens] = penalized
             if temperature is not None and temperature > 0:
                 next_logits = next_logits / float(temperature)
             if top_k is not None and top_k > 0:
@@ -203,6 +235,21 @@ class InkcatForCausalLM(_TORCH_MODULE):
                     next_logits < topk_vals,
                     torch.full_like(next_logits, float("-inf")),
                     next_logits,
+                )
+            if top_p_val < 1.0:
+                sorted_logits, sorted_indices = torch.sort(
+                    next_logits, descending=True, dim=-1
+                )
+                sorted_probs = F.softmax(sorted_logits, dim=-1)
+                cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+                sorted_remove = cumulative_probs > top_p_val
+                sorted_remove[..., 1:] = sorted_remove[..., :-1].clone()
+                sorted_remove[..., 0] = False
+                sorted_logits = sorted_logits.masked_fill(
+                    sorted_remove, float("-inf")
+                )
+                next_logits = torch.full_like(next_logits, float("-inf")).scatter(
+                    -1, sorted_indices, sorted_logits
                 )
             if temperature is not None and temperature == 0:
                 next_token = torch.argmax(next_logits, dim=-1, keepdim=True)

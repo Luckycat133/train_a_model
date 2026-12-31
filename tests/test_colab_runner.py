@@ -15,13 +15,17 @@ from typing import Optional
 import pytest
 
 from inkcat.colab_runner import (
+    DEFAULT_CLASSICAL_EVAL_PANEL,
     DEFAULT_SEED,
     PackedTokenWindowIndex,
     UnicodeCharTokenizer,
     atomic_write_json,
+    compute_generation_metrics,
+    export_fp16_weights,
     find_latest_checkpoint,
     main,
     prune_old_checkpoints,
+    run_eval_chat,
 )
 from inkcat.chat_template import Message, render_conversation
 
@@ -175,6 +179,34 @@ def test_tokenizer_encode_chat_truncation(tmp_path: Path) -> None:
     )
     assert len(enc["input_ids"]) == 2
     assert enc["prompt_len"] <= len(enc["input_ids"])
+    assert enc["num_trained_tokens"] > 0
+    assert enc["labels"][-1] == enc["input_ids"][-1]
+
+
+def test_compute_generation_metrics_and_panel() -> None:
+    empty = compute_generation_metrics("")
+    assert empty == {
+        "char_len": 0,
+        "han_chars": 0,
+        "han_ratio": 0.0,
+        "rep4": 0.0,
+        "rep8": 0.0,
+        "non_empty": False,
+    }
+    short = compute_generation_metrics("春风")
+    assert short["char_len"] == 2
+    assert short["han_chars"] == 2
+    assert short["han_ratio"] == pytest.approx(1.0)
+    assert short["rep4"] == 0.0
+    assert short["rep8"] == 0.0
+    assert short["non_empty"] is True
+
+    repeated = compute_generation_metrics("春风又绿春风又绿")
+    assert repeated["rep4"] > 0.0
+    assert repeated["rep8"] == 0.0
+
+    categories = {item["category"] for item in DEFAULT_CLASSICAL_EVAL_PANEL}
+    assert categories == {"chat", "compose_poem", "revise_poem", "classical_writing"}
 
 
 def _make_train_bin(tmp_path: Path, seq_len: int, num_windows: int, vocab_size: Optional[int] = None) -> Path:
@@ -295,7 +327,7 @@ def test_cli_help_exits_zero() -> None:
 
 
 def test_cli_subcommand_help_exits_zero() -> None:
-    for command in ("benchmark", "pretrain", "sft"):
+    for command in ("benchmark", "pretrain", "sft", "eval-chat", "export-fp16"):
         with pytest.raises(SystemExit) as exc_info:
             main([command, "--help"])
         assert exc_info.value.code == 0
@@ -660,5 +692,112 @@ def test_run_sft_loads_pretrain_checkpoint_and_writes_status(tmp_path: Path) -> 
     assert status["val_ppl"] is not None
     assert math.isfinite(status["val_ppl"])
     assert isinstance(status["samples"], list)
-    assert len(status["samples"]) == 3
+    assert len(status["samples"]) == 4
     assert all(isinstance(sample, str) for sample in status["samples"])
+
+
+def test_run_eval_chat_and_export_fp16_end_to_end(tmp_path: Path, monkeypatch) -> None:
+    torch = pytest.importorskip("torch")
+    import inkcat.colab_runner as cr_mod
+    from inkcat.config import ModelSpec
+    from inkcat.model import InkcatForCausalLM
+
+    spec = ModelSpec(
+        name="inkcat-0.2-eval-tiny",
+        vocab_size=64,
+        hidden_size=16,
+        num_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        intermediate_size=32,
+        max_position_embeddings=64,
+        tie_word_embeddings=True,
+        vision_enabled=False,
+    )
+    monkeypatch.setitem(cr_mod.MODEL_PRESETS, spec.name, spec)
+
+    vocab = {"<pad>": 0, "<unk>": 1, "<bos>": 2, "<eos>": 3}
+    for i, ch in enumerate("春江花月夜子曰学而时习之，。？"):
+        vocab[ch] = 4 + i
+    vocab_path = _write_vocab(tmp_path, vocab)
+
+    torch.manual_seed(7)
+    model = InkcatForCausalLM(spec)
+    ckpt_path = tmp_path / "sft_ckpt.pt"
+    torch.save(
+        {
+            "schema_version": "inkcat-t4-checkpoint-v1",
+            "step": 12,
+            "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "optimizer_state_dict": {"state": {}, "param_groups": []},
+            "scaler_state_dict": {"scale": 1.0},
+        },
+        ckpt_path,
+    )
+
+    eval_out = tmp_path / "eval_report.json"
+    report = run_eval_chat(
+        checkpoint=ckpt_path,
+        tokenizer_path=vocab_path,
+        preset=spec.name,
+        output=eval_out,
+        max_new_tokens=6,
+        temperature=0.7,
+        top_k=8,
+        top_p=0.9,
+        repetition_penalty=1.15,
+        seed=123,
+        device="cpu",
+    )
+    assert eval_out.exists()
+    assert report["quality_passed"] is False
+    assert report["summary"]["num_prompts"] == 4
+    assert len(report["items"]) == 4
+
+    fp16_out = tmp_path / "model_fp16.pt"
+    cfg_out = tmp_path / "model_config.json"
+    export_summary = export_fp16_weights(
+        checkpoint=ckpt_path,
+        output=fp16_out,
+        preset=spec.name,
+        config_output=cfg_out,
+    )
+    assert fp16_out.exists()
+    assert cfg_out.exists()
+    assert export_summary["step"] == 12
+    assert export_summary["num_tensors"] > 0
+    assert export_summary["param_count"] > 0
+    assert export_summary["bytes"] > 0
+
+    exported = torch.load(fp16_out, map_location="cpu", weights_only=True)
+    assert exported["schema_version"] == "inkcat-0.2-fp16-v1"
+    assert "optimizer_state_dict" not in exported
+    assert "scaler_state_dict" not in exported
+    for v in exported["model_state_dict"].values():
+        if v.is_floating_point():
+            assert v.dtype == torch.float16
+
+    reloaded = InkcatForCausalLM(spec)
+    reloaded.load_state_dict(exported["model_state_dict"], strict=False)
+    cfg = json.loads(cfg_out.read_text(encoding="utf-8"))
+    assert cfg["dtype"] == "float16"
+    assert cfg["vocab_size"] == spec.vocab_size
+
+    prompts_jsonl = tmp_path / "prompts.jsonl"
+    prompts_jsonl.write_text(
+        '{"task": "compose_poem", "prompt": "春江花月夜"}\n'
+        '{"task": "revise_poem", "prompt": "润色此句"}\n',
+        encoding="utf-8",
+    )
+    task_report = run_eval_chat(
+        checkpoint=ckpt_path,
+        tokenizer_path=vocab_path,
+        preset=spec.name,
+        prompts_jsonl=prompts_jsonl,
+        max_new_tokens=3,
+        device="cpu",
+    )
+    assert [item["category"] for item in task_report["items"]] == [
+        "compose_poem",
+        "revise_poem",
+    ]

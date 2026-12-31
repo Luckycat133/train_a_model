@@ -76,6 +76,15 @@ def test_render_conversation_structure() -> None:
     rendered_gp = render_conversation(messages, add_generation_prompt=True)
     assert rendered_gp.endswith(SPECIAL_TOKENS["assistant"] + SPECIAL_TOKENS["think"])
 
+    # Train/inference newline parity when enable_thinking=False.
+    rendered_train = render_conversation(
+        messages, enable_thinking=False, add_generation_prompt=False
+    )
+    rendered_infer_prefix = render_conversation(
+        messages[:-1], enable_thinking=False, add_generation_prompt=True
+    )
+    assert rendered_train.startswith(rendered_infer_prefix)
+
     rendered_tools = render_conversation(
         messages,
         tools=[{"type": "function", "function": {"name": "calc"}}],
@@ -263,3 +272,15 @@ def test_encode_chat_example_truncation() -> None:
     assert len(encoded["input_ids"]) == 4
     assert len(encoded["labels"]) == 4
     assert encoded["prompt_len"] <= 4
+    # Left-truncation must preserve unmasked assistant reply tokens.
+    assert encoded["num_trained_tokens"] > 0
+    assert encoded["labels"][-1] == _CLASSICAL_VOCAB["<|eos|>"]
+
+
+def test_encode_chat_example_missing_assistant_masks_all_tokens() -> None:
+    messages = [Message(role="user", content="hello world")]
+    encoded = encode_chat_example(messages, _CLASSICAL_VOCAB, max_len=2048)
+    assert len(encoded["input_ids"]) == len(encoded["labels"])
+    assert encoded["prompt_len"] == len(encoded["input_ids"])
+    assert encoded["num_trained_tokens"] == 0
+    assert all(t == -100 for t in encoded["labels"])

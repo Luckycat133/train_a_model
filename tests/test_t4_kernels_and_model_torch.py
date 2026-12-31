@@ -125,6 +125,45 @@ def test_kv_cache_matches_full_prefix_and_generates() -> None:
     )
     assert out_eos.shape[0] == 2 and 5 <= out_eos.shape[1] <= 10
 
+    # top_p and repetition_penalty options + validation.
+    out_nucleus = model.generate(
+        input_ids[:, :4],
+        max_new_tokens=5,
+        temperature=0.8,
+        top_k=16,
+        top_p=0.9,
+        repetition_penalty=1.2,
+        eos_token_id=None,
+    )
+    assert out_nucleus.shape == (2, 9)
+    with pytest.raises(ValueError):
+        model.generate(input_ids[:, :4], top_p=0.0)
+    with pytest.raises(ValueError):
+        model.generate(input_ids[:, :4], top_p=1.5)
+    with pytest.raises(ValueError):
+        model.generate(input_ids[:, :4], repetition_penalty=0.5)
+
+    # top_p keeps the boundary token crossing top_p (right-shifted mask).
+    class _FixedTopPModel(InkcatForCausalLM):
+        def forward(self, input_ids, labels=None, past_key_values=None, use_cache=False, chunk_size=256):
+            batch, seq = input_ids.shape
+            logits = torch.full((batch, seq, self.spec.vocab_size), -100.0)
+            logits[:, -1, 5] = 10.0  # ~0.50
+            logits[:, -1, 6] = 10.0  # ~0.50
+            logits[:, -1, 7] = 0.0   # ~0.00
+            return logits, None
+
+    fixed_model = _FixedTopPModel(spec)
+    out_top_p = fixed_model.generate(
+        input_ids[:1, :2],
+        max_new_tokens=1,
+        temperature=1.0,
+        top_k=0,
+        top_p=0.5,
+        eos_token_id=None,
+    )
+    assert out_top_p[0, -1].item() in (5, 6)
+
 
 def test_t4_trainer_pretrain_chat_sft_adafactor_and_atomic_checkpoint(tmp_path) -> None:
     torch.manual_seed(3)

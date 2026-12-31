@@ -107,13 +107,14 @@ def encode_chat_example(messages: list[Message], vocab: dict, *, max_len: int = 
     assistant_token = SPECIAL_TOKENS["assistant"]
     idx = rendered.rfind(assistant_token)
     if idx < 0:
-        prompt_len = len(rendered)
+        prompt_len = len(_tokenize_text(rendered, vocab))
     else:
         prompt_len = len(_tokenize_text(rendered[: idx + len(assistant_token)], vocab))
     ids = _tokenize_text(rendered, vocab)
     if len(ids) > max_len:
-        ids = ids[-max_len:]
-        prompt_len = min(prompt_len, len(ids))
+        trim = len(ids) - max_len
+        ids = ids[trim:]
+        prompt_len = max(0, prompt_len - trim)
     labels = list(ids)
     for i in range(prompt_len):
         labels[i] = -100

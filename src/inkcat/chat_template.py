@@ -97,7 +97,7 @@ def render_conversation(
                 )
         parts.append(f"{SPECIAL_TOKENS['eos']}\n")
     if add_generation_prompt:
-        parts.append(SPECIAL_TOKENS["assistant"])
+        parts.append(f"\n{SPECIAL_TOKENS['assistant']}")
         if enable_thinking:
             parts.append(SPECIAL_TOKENS["think"])
     return "".join(parts)

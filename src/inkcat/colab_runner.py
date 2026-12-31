@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import array
+import contextlib
 import gc
 import json
 import math
@@ -88,6 +89,12 @@ def _resolve_device(device: str = "auto") -> str:
             return "cuda"
         return "cpu"
     return device
+
+
+def _cuda_amp_ctx(device: str):
+    if device == "cuda" and _HAS_TORCH and torch.cuda.is_available():  # type: ignore[attr-defined]
+        return torch.amp.autocast("cuda", dtype=torch.float16)  # type: ignore[attr-defined]
+    return contextlib.nullcontext()
 
 
 # ---------------------------------------------------------------------------
@@ -252,8 +259,9 @@ class UnicodeCharTokenizer:
             prompt_len = len(self.encode(prompt_text))
         ids = self.encode(rendered)
         if len(ids) > max_len:
-            ids = ids[-max_len:]
-            prompt_len = min(prompt_len, len(ids))
+            trim = len(ids) - max_len
+            ids = ids[trim:]
+            prompt_len = max(0, prompt_len - trim)
         labels = list(ids)
         for i in range(prompt_len):
             labels[i] = -100
@@ -404,6 +412,58 @@ def atomic_write_json(path: Path | str, payload: dict[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+def _excess_ngram_repetition(text: str, n: int) -> float:
+    if n <= 0 or len(text) < n:
+        return 0.0
+    total = len(text) - n + 1
+    seen: set[str] = set()
+    excess = 0
+    for i in range(total):
+        gram = text[i : i + n]
+        if gram in seen:
+            excess += 1
+        else:
+            seen.add(gram)
+    return excess / total
+
+
+def compute_generation_metrics(text: str) -> dict[str, Any]:
+    """Compute lightweight character/CJK and n-gram repetition metrics (pure stdlib)."""
+    char_len = len(text)
+    han_chars = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    han_ratio = (han_chars / char_len) if char_len > 0 else 0.0
+    rep4 = _excess_ngram_repetition(text, 4)
+    rep8 = _excess_ngram_repetition(text, 8)
+    return {
+        "char_len": char_len,
+        "han_chars": han_chars,
+        "han_ratio": han_ratio,
+        "rep4": rep4,
+        "rep8": rep8,
+        "non_empty": bool(text.strip()),
+    }
+
+
+DEFAULT_CLASSICAL_EVAL_PANEL: tuple[dict[str, str], ...] = (
+    {
+        "category": "chat",
+        "prompt": "子曰：学而时习之，不亦说乎？请以古风简答。",
+    },
+    {
+        "category": "compose_poem",
+        "prompt": "请作七言绝句一首，题为《秋江夜泊》。",
+    },
+    {
+        "category": "revise_poem",
+        "prompt": "润色下句：春风吹绿江南岸，明月照亮旧城楼。",
+    },
+    {
+        "category": "classical_writing",
+        "prompt": "仿欧阳修笔法，写一段书斋记事。",
+    },
+)
 
 
 # ---------------------------------------------------------------------------
@@ -668,7 +728,7 @@ def run_pretrain(
         model.eval()
         total = 0.0
         count = 0
-        with torch.no_grad():
+        with torch.no_grad(), _cuda_amp_ctx(device):
             for vi in range(index.num_val_windows):
                 abs_window = index.num_train_windows + vi
                 if abs_window >= index.num_windows:
@@ -696,7 +756,7 @@ def run_pretrain(
         prompts = ["春風又綠江南岸，", "月落烏啼霜滿天，", "子曰：學而時習之，"]
         outs: list[str] = []
         model.eval()
-        with torch.no_grad():
+        with torch.no_grad(), _cuda_amp_ctx(device):
             for prompt in prompts:
                 prompt_ids = tokenizer.encode(prompt)
                 input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
@@ -957,7 +1017,7 @@ def run_sft(
         model.eval()
         total = 0.0
         count = 0
-        with torch.no_grad():
+        with torch.no_grad(), _cuda_amp_ctx(device):
             for feat in val_features:
                 input_ids = torch.tensor(
                     [feat["input_ids"]], dtype=torch.long, device=device
@@ -977,13 +1037,12 @@ def run_sft(
     def generate_samples() -> None:
         nonlocal samples
         conversations = [
-            [{"role": "user", "content": "春江花月夜，江何所有？"}],
-            [{"role": "user", "content": "寒山暮色苍茫，石上霜？"}],
-            [{"role": "user", "content": "子曰：学而时习之，不亦说乎？"}],
+            [{"role": "user", "content": item["prompt"]}]
+            for item in DEFAULT_CLASSICAL_EVAL_PANEL
         ]
         outs: list[str] = []
         model.eval()
-        with torch.no_grad():
+        with torch.no_grad(), _cuda_amp_ctx(device):
             for messages in conversations:
                 rendered = render_conversation(
                     [Message(role=m["role"], content=m["content"]) for m in messages],
@@ -1100,6 +1159,205 @@ def run_sft(
     }
 
 
+def run_eval_chat(
+    *,
+    checkpoint: Path | str,
+    tokenizer_path: Path | str,
+    preset: str = "inkcat-0.2-t4-500m",
+    prompts_jsonl: Optional[Path | str] = None,
+    output: Optional[Path | str] = None,
+    max_new_tokens: int = 64,
+    temperature: float = 0.7,
+    top_k: int = 40,
+    top_p: float = 0.9,
+    repetition_penalty: float = 1.15,
+    seed: int = DEFAULT_SEED,
+    device: str = "auto",
+) -> dict[str, Any]:
+    """Evaluate a checkpoint on Classical Chat prompts using KV-cached generation."""
+    _require_torch()
+    import torch  # noqa: F401
+
+    from .model import InkcatForCausalLM
+
+    if preset not in MODEL_PRESETS:
+        raise KeyError(f"unknown model preset: {preset!r}")
+    spec = MODEL_PRESETS[preset]
+    resolved_device = _resolve_device(device)
+    torch.manual_seed(int(seed))
+
+    tokenizer = UnicodeCharTokenizer.from_file(Path(tokenizer_path))
+    model = InkcatForCausalLM(spec).to(resolved_device)
+    payload = torch.load(Path(checkpoint), map_location=resolved_device, weights_only=True)
+    state_dict = payload["model_state_dict"] if isinstance(payload, dict) and "model_state_dict" in payload else payload
+    model.load_state_dict(state_dict, strict=False)
+    model.eval()
+
+    panel: list[dict[str, str]]
+    if prompts_jsonl is not None:
+        panel = []
+        with Path(prompts_jsonl).open(encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                category = str(row.get("category") or row.get("task") or "chat")
+                if "prompt" in row:
+                    prompt = str(row["prompt"])
+                elif "messages" in row and row["messages"]:
+                    prompt = str(row["messages"][0].get("content", ""))
+                else:
+                    prompt = ""
+                panel.append({"category": category, "prompt": prompt})
+    else:
+        panel = [dict(item) for item in DEFAULT_CLASSICAL_EVAL_PANEL]
+
+    items: list[dict[str, Any]] = []
+    with torch.no_grad(), _cuda_amp_ctx(resolved_device):
+        for item in panel:
+            category = item["category"]
+            prompt = item["prompt"]
+            rendered = render_conversation(
+                [Message(role="user", content=prompt)],
+                enable_thinking=False,
+                add_generation_prompt=True,
+            )
+            prompt_ids = tokenizer.encode(rendered)
+            input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=resolved_device)
+            out = model.generate(
+                input_ids,
+                max_new_tokens=int(max_new_tokens),
+                temperature=float(temperature),
+                top_k=int(top_k),
+                top_p=float(top_p),
+                repetition_penalty=float(repetition_penalty),
+                eos_token_id=tokenizer.eos_id,
+            )
+            gen_ids = out[0, len(prompt_ids) :].tolist()
+            eos_stopped = bool(gen_ids and gen_ids[-1] == tokenizer.eos_id)
+            response = tokenizer.decode(gen_ids, skip_special=True)
+            metrics = compute_generation_metrics(response)
+            items.append(
+                {
+                    "category": category,
+                    "prompt": prompt,
+                    "response": response,
+                    "eos_stopped": eos_stopped,
+                    **metrics,
+                }
+            )
+
+    n = len(items)
+    summary = {
+        "num_prompts": n,
+        "mean_han_ratio": (sum(x["han_ratio"] for x in items) / n) if n else 0.0,
+        "mean_rep4": (sum(x["rep4"] for x in items) / n) if n else 0.0,
+        "mean_rep8": (sum(x["rep8"] for x in items) / n) if n else 0.0,
+        "eos_rate": (sum(1.0 for x in items if x["eos_stopped"]) / n) if n else 0.0,
+        "non_empty_rate": (sum(1.0 for x in items if x["non_empty"]) / n) if n else 0.0,
+    }
+    report: dict[str, Any] = {
+        "preset": preset,
+        "checkpoint": str(checkpoint),
+        "device": resolved_device,
+        "summary": summary,
+        "items": items,
+        "quality_passed": False,
+    }
+    if output is not None:
+        atomic_write_json(Path(output), report)
+    return report
+
+
+def export_fp16_weights(
+    *,
+    checkpoint: Path | str,
+    output: Path | str,
+    preset: str = "inkcat-0.2-t4-500m",
+    config_output: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """Export a checkpoint's model weights as FP16 on CPU, stripping optimizer/scaler state."""
+    _require_torch()
+    import torch  # noqa: F401
+
+    if preset not in MODEL_PRESETS:
+        raise KeyError(f"unknown model preset: {preset!r}")
+    spec = MODEL_PRESETS[preset]
+
+    payload = torch.load(Path(checkpoint), map_location="cpu", weights_only=True)
+    if isinstance(payload, dict) and "model_state_dict" in payload:
+        raw_state = payload["model_state_dict"]
+        step = int(payload.get("step", 0))
+    else:
+        raw_state = payload
+        step = 0
+
+    fp16_state: dict[str, Any] = {}
+    num_tensors = 0
+    param_count = 0
+    for key, tensor in raw_state.items():
+        num_tensors += 1
+        param_count += int(tensor.numel())
+        t = tensor.detach().cpu()
+        if t.is_floating_point():
+            t = t.to(dtype=torch.float16)
+        fp16_state[key] = t
+
+    export_payload = {
+        "schema_version": "inkcat-0.2-fp16-v1",
+        "preset": preset,
+        "step": step,
+        "model_state_dict": fp16_state,
+    }
+
+    out_path = Path(output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as tmp:
+            torch.save(export_payload, tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_name, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+    config_out_str: Optional[str] = None
+    if config_output is not None:
+        cfg_path = Path(config_output)
+        cfg_payload = {
+            "name": spec.name,
+            "vocab_size": spec.vocab_size,
+            "hidden_size": spec.hidden_size,
+            "num_layers": spec.num_layers,
+            "num_attention_heads": spec.num_attention_heads,
+            "num_key_value_heads": spec.num_key_value_heads,
+            "intermediate_size": spec.intermediate_size,
+            "max_position_embeddings": spec.max_position_embeddings,
+            "tie_word_embeddings": spec.tie_word_embeddings,
+            "vision_enabled": spec.vision_enabled,
+            "languages": list(spec.languages),
+            "dtype": "float16",
+        }
+        atomic_write_json(cfg_path, cfg_payload)
+        config_out_str = str(cfg_path)
+
+    return {
+        "output": str(out_path),
+        "preset": preset,
+        "step": step,
+        "num_tensors": num_tensors,
+        "param_count": param_count,
+        "bytes": int(out_path.stat().st_size),
+        "config_output": config_out_str,
+    }
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -1174,6 +1432,26 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sft.add_argument("--keep-checkpoints", type=int, default=2)
     p_sft.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p_sft.add_argument("--device", default="auto")
+
+    p_eval = sub.add_parser("eval-chat", help="Evaluate a checkpoint on Classical Chat prompts")
+    p_eval.add_argument("--checkpoint", required=True)
+    p_eval.add_argument("--tokenizer-path", required=True)
+    p_eval.add_argument("--preset", default="inkcat-0.2-t4-500m", choices=sorted(MODEL_PRESETS))
+    p_eval.add_argument("--prompts-jsonl", default=None)
+    p_eval.add_argument("--output", default=None)
+    p_eval.add_argument("--max-new-tokens", type=int, default=64)
+    p_eval.add_argument("--temperature", type=float, default=0.7)
+    p_eval.add_argument("--top-k", type=int, default=40)
+    p_eval.add_argument("--top-p", type=float, default=0.9)
+    p_eval.add_argument("--repetition-penalty", type=float, default=1.15)
+    p_eval.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    p_eval.add_argument("--device", default="auto")
+
+    p_exp = sub.add_parser("export-fp16", help="Export FP16 model weights from a checkpoint")
+    p_exp.add_argument("--checkpoint", required=True)
+    p_exp.add_argument("--output", required=True)
+    p_exp.add_argument("--preset", default="inkcat-0.2-t4-500m", choices=sorted(MODEL_PRESETS))
+    p_exp.add_argument("--config-output", default=None)
 
     return parser
 
@@ -1292,6 +1570,33 @@ def main(argv: Optional[list[str]] = None) -> int:
                 keep_checkpoints=args.keep_checkpoints,
                 seed=args.seed,
                 device=args.device,
+            )
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        if command == "eval-chat":
+            result = run_eval_chat(
+                checkpoint=args.checkpoint,
+                tokenizer_path=args.tokenizer_path,
+                preset=args.preset,
+                prompts_jsonl=args.prompts_jsonl,
+                output=args.output,
+                max_new_tokens=args.max_new_tokens,
+                temperature=args.temperature,
+                top_k=args.top_k,
+                top_p=args.top_p,
+                repetition_penalty=args.repetition_penalty,
+                seed=args.seed,
+                device=args.device,
+            )
+            if not args.output:
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        if command == "export-fp16":
+            result = export_fp16_weights(
+                checkpoint=args.checkpoint,
+                output=args.output,
+                preset=args.preset,
+                config_output=args.config_output,
             )
             print(json.dumps(result, indent=2, ensure_ascii=False))
             return 0
