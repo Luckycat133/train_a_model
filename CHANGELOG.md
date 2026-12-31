@@ -14,6 +14,7 @@
   - 更新 `src/inkcat/config.py`、`src/inkcat/training.py` 与 `src/inkcat/cli.py`：支持 `adamw`/`adamw8bit`/`adafactor`/`sgd` 显存建模、`chunked_ce` 开关与 T4 自动 FP16 精度解析。
 - **优化器与规划口径校正**：Adafactor FP32 二阶矩恢复、极小梯度下溢保护、单矩阵 scratch 复用、明确优化器 fallback 与报告实现名；新 checkpoint 绑定优化器参数名顺序。重新按 FP32 持久参数/梯度与实际 moment 形状预算，校验模型实际输入上下文；张量预算非 CUDA 峰值实测。
 - **权重产物与文件对核验**：统一 export/eval/SFT 初始化的权重形状与声明身份验证，FP16 紧凑转换和有限值保护，源 checkpoint 快照与 ZIP mmap；配置/权重 staging、失败回滚与纯标准库 `verify-export` SHA-256 绑定核验，保留合法旧格式及明确来源限制。
+- **设备与精度运行契约**：固定 CUDA 真实索引、显式 FP32/FP16 AMP、生成单 autocast 作用域、跨设备 optimizer 派发恢复、legacy RMSNorm FP64 累积与 benchmark setup/warmup/timed 峰值与失败阶段，区分 CPU 未测和合成 CUDA 验证。
 - **双轨 CI 验证**：纯标准库 76 项回归在 Python 3.9/3.11/3.12 全绿；新增 `.github/workflows/ci.yml` `torch-cpu-kernels` 作业，在真实 PyTorch CPU 上验证分块 CE 梯度等价、融合算子前反向、KV Cache 一致性、Adafactor 与原子检查点恢复（恒保 `quality_passed=false`）。
 
 ## [inkcat-v0.1] - 2026-12-29（归档发布 · 基于 `v0.10.38`）

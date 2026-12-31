@@ -38,6 +38,10 @@ inkcat plan --model inkcat-0.2-t4-500m --hardware colab-t4-16g --seq-len 1024 --
 inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --batch-size 1 --optimizer adafactor --json
 ```
 
+## Runtime device and precision
+
+`pretrain`, `sft`, `benchmark`, and `eval-chat` accept `--device auto/cpu/cuda/cuda:N` and `--precision auto/fp16/fp32`. Auto resolves the current CUDA index (or CPU when no CUDA device is available); explicit unavailable CUDA is an error, not a silent fallback. CUDA defaults to FP16 autocast and CPU to FP32. Explicit FP32 disables ambient autocast. Optimizer routing, CUDA synchronization, and memory queries use the selected indexed GPU. Benchmark reports distinguish setup/warmup and timed allocator peaks (MiB), use the larger as `peak_vram_mb`, and require a successful warmup update. CPU memory is not reported as measured VRAM. Simulated CUDA-call tests do not establish real T4 performance.
+
 ## Weight export and verification
 
 ```bash

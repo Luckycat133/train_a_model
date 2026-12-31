@@ -8,7 +8,6 @@ Imports cleanly without torch; constructing/running the model requires torch.
 """
 from __future__ import annotations
 
-import contextlib
 import math
 from typing import Optional
 
@@ -29,6 +28,7 @@ _TORCH_MODULE = nn.Module if _HAS_TORCH else object  # type: ignore[assignment]
 _NO_GRAD = torch.no_grad if _HAS_TORCH else lambda func: func  # type: ignore[assignment]
 
 from .config import ModelSpec
+from .device_runtime import autocast_context
 from .evaluation import validate_generation_options
 from .kernels import (
     FusedGQAAttention,
@@ -223,6 +223,7 @@ class InkcatForCausalLM(_TORCH_MODULE):
         eos_token_id: Optional[int] = None,
         top_p: float = 1.0,
         repetition_penalty: float = 1.0,
+        use_amp: Optional[bool] = None,
     ):
         """KV-cached generation; rectangular batches fill finished rows with EOS."""
         if not _HAS_TORCH:
@@ -239,17 +240,17 @@ class InkcatForCausalLM(_TORCH_MODULE):
         self._validate_input_ids(input_ids)
         if input_ids.shape[1] + max_new_tokens > self.spec.max_position_embeddings:
             raise ValueError(f"prompt and generation budget exceed model context limit {self.spec.max_position_embeddings}")
+        if use_amp is not None and type(use_amp) is not bool:
+            raise ValueError("use_amp must be a bool or None")
+        amp_enabled = bool(input_ids.is_cuda) if use_amp is None else use_amp
+        if amp_enabled and not input_ids.is_cuda:
+            raise ValueError("FP16 AMP requires CUDA")
         input_ids = input_ids.clone()
         if max_new_tokens == 0:
             return input_ids
 
         past_key_values = None
         finished = torch.zeros(input_ids.size(0), dtype=torch.bool, device=input_ids.device)
-
-        def _cuda_amp_ctx(is_cuda: bool):
-            if is_cuda and torch.cuda.is_available():
-                return torch.amp.autocast("cuda", dtype=torch.float16)
-            return contextlib.nullcontext()
 
         def _require_sampleable(logits):
             # Negative infinity can be a deliberate mask; NaN, positive
@@ -261,8 +262,10 @@ class InkcatForCausalLM(_TORCH_MODULE):
         was_training = self.training
         self.eval()
         try:
-            for _ in range(max_new_tokens):
-                with _cuda_amp_ctx(bool(input_ids.is_cuda)):
+            # Hold one AMP scope across decoding so cached weight casts are
+            # not discarded and recreated for every generated token.
+            with autocast_context(torch, input_ids.device, use_amp=amp_enabled):
+                for _ in range(max_new_tokens):
                     if past_key_values is None:
                         logits, past_key_values = self.forward(input_ids, use_cache=True)
                     else:
@@ -271,58 +274,58 @@ class InkcatForCausalLM(_TORCH_MODULE):
                         )
                     next_logits = logits[:, -1, :].float()
 
-                # Finished rows remain in the cache for a rectangular tensor,
-                # but never draw more tokens or reveal content beyond EOS.
-                active = ~finished if eos_token_id is not None else None
-                active_logits = next_logits if active is None else next_logits[active]
-                active_ids = input_ids if active is None else input_ids[active]
-                if rep_penalty != 1.0:
-                    for row_idx in range(active_ids.size(0)):
-                        prev_tokens = torch.unique(active_ids[row_idx])
-                        prev_tokens = prev_tokens[
-                            (prev_tokens >= 0) & (prev_tokens < active_logits.size(-1))
-                        ]
-                        if prev_tokens.numel() > 0:
-                            row_logits = active_logits[row_idx, prev_tokens]
-                            penalized = torch.where(row_logits > 0, row_logits / rep_penalty, row_logits * rep_penalty)
-                            active_logits[row_idx, prev_tokens] = penalized
-                if temperature > 0:
-                    active_logits = active_logits / temperature
-                _require_sampleable(active_logits)
+                    # Finished rows remain in the cache for a rectangular tensor,
+                    # but never draw more tokens or reveal content beyond EOS.
+                    active = ~finished if eos_token_id is not None else None
+                    active_logits = next_logits if active is None else next_logits[active]
+                    active_ids = input_ids if active is None else input_ids[active]
+                    if rep_penalty != 1.0:
+                        for row_idx in range(active_ids.size(0)):
+                            prev_tokens = torch.unique(active_ids[row_idx])
+                            prev_tokens = prev_tokens[
+                                (prev_tokens >= 0) & (prev_tokens < active_logits.size(-1))
+                            ]
+                            if prev_tokens.numel() > 0:
+                                row_logits = active_logits[row_idx, prev_tokens]
+                                penalized = torch.where(row_logits > 0, row_logits / rep_penalty, row_logits * rep_penalty)
+                                active_logits[row_idx, prev_tokens] = penalized
+                    if temperature > 0:
+                        active_logits = active_logits / temperature
+                    _require_sampleable(active_logits)
 
-                if top_k > 0:
-                    k = min(top_k, active_logits.size(-1))
-                    topk_vals = torch.topk(active_logits, k, dim=-1).values[..., -1:]
-                    active_logits = torch.where(
-                        active_logits < topk_vals, torch.full_like(active_logits, float("-inf")), active_logits
-                    )
-                if top_p_val < 1.0:
-                    sorted_logits, sorted_indices = torch.sort(active_logits, descending=True, dim=-1)
-                    sorted_probs = F.softmax(sorted_logits, dim=-1)
-                    cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
-                    sorted_remove = cumulative_probs > top_p_val
-                    sorted_remove[..., 1:] = sorted_remove[..., :-1].clone()
-                    sorted_remove[..., 0] = False
-                    sorted_logits = sorted_logits.masked_fill(sorted_remove, float("-inf"))
-                    active_logits = torch.full_like(active_logits, float("-inf")).scatter(
-                        -1, sorted_indices, sorted_logits
-                    )
+                    if top_k > 0:
+                        k = min(top_k, active_logits.size(-1))
+                        topk_vals = torch.topk(active_logits, k, dim=-1).values[..., -1:]
+                        active_logits = torch.where(
+                            active_logits < topk_vals, torch.full_like(active_logits, float("-inf")), active_logits
+                        )
+                    if top_p_val < 1.0:
+                        sorted_logits, sorted_indices = torch.sort(active_logits, descending=True, dim=-1)
+                        sorted_probs = F.softmax(sorted_logits, dim=-1)
+                        cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+                        sorted_remove = cumulative_probs > top_p_val
+                        sorted_remove[..., 1:] = sorted_remove[..., :-1].clone()
+                        sorted_remove[..., 0] = False
+                        sorted_logits = sorted_logits.masked_fill(sorted_remove, float("-inf"))
+                        active_logits = torch.full_like(active_logits, float("-inf")).scatter(
+                            -1, sorted_indices, sorted_logits
+                        )
 
-                if temperature == 0:
-                    selected = torch.argmax(active_logits, dim=-1, keepdim=True)
-                else:
-                    selected = torch.multinomial(F.softmax(active_logits, dim=-1), num_samples=1)
-                if active is None:
-                    next_token = selected
-                else:
-                    next_token = torch.full((input_ids.size(0), 1), eos_token_id,
-                                            dtype=selected.dtype, device=input_ids.device)
-                    next_token[active] = selected
-                input_ids = torch.cat([input_ids, next_token], dim=1)
-                if eos_token_id is not None:
-                    finished = finished | (next_token.squeeze(-1) == eos_token_id)
-                    if bool(finished.all().item()):
-                        break
+                    if temperature == 0:
+                        selected = torch.argmax(active_logits, dim=-1, keepdim=True)
+                    else:
+                        selected = torch.multinomial(F.softmax(active_logits, dim=-1), num_samples=1)
+                    if active is None:
+                        next_token = selected
+                    else:
+                        next_token = torch.full((input_ids.size(0), 1), eos_token_id,
+                                                dtype=selected.dtype, device=input_ids.device)
+                        next_token[active] = selected
+                    input_ids = torch.cat([input_ids, next_token], dim=1)
+                    if eos_token_id is not None:
+                        finished = finished | (next_token.squeeze(-1) == eos_token_id)
+                        if bool(finished.all().item()):
+                            break
             return input_ids
         finally:
             self.train(was_training)

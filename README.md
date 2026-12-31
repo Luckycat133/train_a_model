@@ -65,6 +65,10 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 
 在 Colab T4（或带 PyTorch 环境）上运行完整算子与模型校验：`pip install -e ".[torch,dev]" && pytest -q`。
 
+## 运行设备与精度
+
+`pretrain`、`sft`、`benchmark` 和 `eval-chat` 统一接受 `--device auto/cpu/cuda/cuda:N` 与 `--precision auto/fp16/fp32`。`auto` 在 CUDA 可用时固定当前 GPU 编号，否则 CPU；明确指定不可用 CUDA 不静默降级。CPU 默认 FP32，CUDA 默认 FP16 AMP，显式 FP32 关闭 autocast（不受外部 AMP 上下文影响）。`cuda:N` 的 AMP、优化器、同步、显存统计与设备名统一绑定选定 GPU。报告区分实测 allocator 峰值与 CPU 未测；benchmark 同时提供初始化/预热与计时峰值，`peak_vram_mb` 取二者较大值（单位 MiB），预热须完成真实更新。离线模拟 CUDA 路由不能替代 T4 实机验证。
+
 ## 权重产物导出与核验
 
 ```bash

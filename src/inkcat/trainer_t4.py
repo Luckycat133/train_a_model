@@ -10,7 +10,7 @@ import os
 import re
 import tempfile
 import time
-from contextlib import nullcontext
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -27,6 +27,8 @@ from .checkpoints import CHECKPOINT_SCHEMA, optimizer_parameter_names, validate_
 from .config import MODEL_PRESETS, SUPPORTED_OPTIMIZERS, ModelSpec, model_spec_payload
 from .kernels import MemoryEfficientAdafactor, build_t4_optimizer
 from .weight_artifacts import validate_weight_tensors
+from .device_runtime import (autocast_context, is_cuda_device, optimizer_dispatch_groups, optimizer_state_for_device,
+                             peak_allocated_mib, resolve_device)
 
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
 # Only actual conversation turns; keep the rendered legacy tool-response role
@@ -86,6 +88,8 @@ class T4TrainConfig:
                 raise ValueError("model_spec must describe the configured model_preset")
         elif self.model_preset not in MODEL_PRESETS:
             raise KeyError(f"unknown model preset: {self.model_preset!r}")
+        if type(self.use_amp) is not bool:
+            raise ValueError("use_amp must be a bool")
         if self.stage not in ("pretrain", "sft"):
             raise ValueError(f"unsupported stage: {self.stage!r}")
         if self.optimizer not in SUPPORTED_OPTIMIZERS:
@@ -213,19 +217,33 @@ class T4Trainer:
         if config.model_spec is not None and isinstance(actual_spec, ModelSpec):
             if model_spec_payload(actual_spec) != model_spec_payload(config.model_spec):
                 raise ValueError("configured model_spec differs from actual model")
-        self.device = device
-        self.is_cuda = device == "cuda" and torch.cuda.is_available()
-        self.model = model.to(device) if hasattr(model, "to") else model
+        self.device = resolve_device(device, torch)
+        self.is_cuda = is_cuda_device(self.device)
+        self._initial_use_amp = config.use_amp
+        self.compute_precision = "fp16" if self.is_cuda and config.use_amp else "fp32"
+        self.model = model.to(self.device) if hasattr(model, "to") else model
         self.train_dataloader = train_dataloader
         if optimizer is None:
             optimizer = build_t4_optimizer(
-                model,
+                self.model,
                 optimizer_name=config.optimizer,
                 lr=config.lr,
                 weight_decay=0.1,
                 is_cuda=self.is_cuda,
             )
+        optimizer_parameter_names(self.model, optimizer)
         self.optimizer = optimizer
+        self._optimizer_dispatch_groups = optimizer_dispatch_groups(optimizer)
+        optim = getattr(torch, "optim", None)
+        builtin = tuple(kind for kind in (getattr(optim, "AdamW", None), getattr(optim, "SGD", None))
+                        if isinstance(kind, type))
+        if type(optimizer) in builtin or isinstance(optimizer, MemoryEfficientAdafactor):
+            for group in optimizer.param_groups:
+                for param in group["params"]:
+                    for key, value in optimizer.state.get(param, {}).items():
+                        if key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq", "momentum_buffer", "row", "col"):
+                            if getattr(value, "device", None) != param.device:
+                                raise ValueError(f"optimizer state {key} is on a different device than its model parameter")
         if self.is_cuda and config.use_amp:
             self.scaler = self._new_grad_scaler("cuda")
         else:
@@ -271,7 +289,10 @@ class T4Trainer:
         """Accumulate a true supervised-token mean; flush the final short window if requested."""
         self._require_healthy()
         try:
-            return self._train_micro_batch(batch, flush=flush)
+            # Backward/optimizer must also run outside any caller's ambient
+            # autocast; the selected AMP context is enabled only for forward.
+            with autocast_context(torch, self.device, use_amp=False):
+                return self._train_micro_batch(batch, flush=flush)
         except BaseException:
             # Backward or an optimizer may have partially mutated the graph
             # or weights. A clean checkpoint reload is the safe recovery.
@@ -284,6 +305,8 @@ class T4Trainer:
 
     def _train_micro_batch(self, batch: dict, *, flush: bool) -> dict:
         config = self.config
+        if type(config.use_amp) is not bool or config.use_amp != getattr(self, "_initial_use_amp", config.use_amp):
+            raise RuntimeError("AMP precision cannot change after trainer construction; create a new trainer")
         model = self.model
         model.train()
         input_ids = batch["input_ids"].to(self.device)
@@ -300,11 +323,7 @@ class T4Trainer:
         elif self._accumulation_shape != accumulation_shape:
             raise RuntimeError("cannot change accumulation configuration inside an unfinished window")
 
-        amp_ctx = (
-            torch.amp.autocast("cuda", dtype=torch.float16)
-            if (self.is_cuda and config.use_amp)
-            else nullcontext()
-        )
+        amp_ctx = autocast_context(torch, self.device, use_amp=self.is_cuda and config.use_amp)
         with amp_ctx:
             loss, _ = model(input_ids, labels=labels, chunk_size=config.chunk_size)
             micro_loss = float(loss.detach())
@@ -407,10 +426,11 @@ class T4Trainer:
             "lr": current_lr,
             "tokens": valid_tokens,
             "tok_s": self._running_tokens / max(elapsed, 1e-9),
-            "peak_vram_mb": (
-                torch.cuda.max_memory_allocated() / (1024 ** 2) if self.is_cuda else 0.0
-            ),
+            "peak_vram_mb": peak_allocated_mib(torch, self.device),
+            "peak_vram_measured": self.is_cuda,
+            "peak_vram_scope": "process_device_peak_allocated" if self.is_cuda else None,
             "device": self.device,
+            "compute_precision": "fp16" if self.is_cuda and config.use_amp else "fp32",
         }
 
     def save_checkpoint(self, path, *, step: Optional[int] = None, meta: Optional[dict] = None) -> Path:
@@ -446,6 +466,8 @@ class T4Trainer:
             },
             "meta": meta or {},
         }
+        if hasattr(self, "compute_precision"):
+            payload["config"].update(device=self.device, compute_precision=self.compute_precision)
         actual_spec = getattr(self.model, "spec", None)
         if isinstance(actual_spec, ModelSpec) and actual_spec.name == config.model_preset:
             if config.model_spec is not None and model_spec_payload(actual_spec) != model_spec_payload(config.model_spec):
@@ -492,11 +514,22 @@ class T4Trainer:
             validate_weight_tensors(payload["model_state_dict"], torch, target_state=self.model.state_dict())
         if isinstance(self.optimizer, MemoryEfficientAdafactor):
             self.optimizer.validate_state_dict(payload["optimizer_state_dict"])
+        saved_precision = payload["config"].get("compute_precision")
+        current_precision = getattr(self, "compute_precision", None)
+        if saved_precision is not None and saved_precision not in ("fp16", "fp32"):
+            raise ValueError("checkpoint compute_precision is invalid")
+        precision_changed = saved_precision is not None and current_precision is not None and saved_precision != current_precision
+        if precision_changed:
+            warnings.warn(f"resuming with compute precision {current_precision} instead of {saved_precision}",
+                          RuntimeWarning, stacklevel=2)
         # From this point a loader may have partially mutated state even if it
         # raises. Leave the trainer blocked unless every component restores.
         self._checkpoint_restore_failed = True
         self.model.load_state_dict(payload["model_state_dict"], strict=True)
-        self.optimizer.load_state_dict(payload["optimizer_state_dict"])
+        self.optimizer.load_state_dict(optimizer_state_for_device(
+            payload["optimizer_state_dict"], self.optimizer, torch,
+            dispatch_groups=getattr(self, "_optimizer_dispatch_groups", None),
+        ))
         if self.scaler is not None:
             # A failure between unscale_/step/update may leave private scaler
             # per-optimizer stages unusable. Recreate the public torch scaler
@@ -505,7 +538,7 @@ class T4Trainer:
                 self.scaler = self._new_grad_scaler("cuda")
             elif hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler") and isinstance(self.scaler, torch.amp.GradScaler):
                 self.scaler = self._new_grad_scaler("cpu")
-            if payload.get("scaler_state_dict"):
+            if payload.get("scaler_state_dict") and not precision_changed:
                 self.scaler.load_state_dict(payload["scaler_state_dict"])
         self._zero_grad()
         self.global_step = step

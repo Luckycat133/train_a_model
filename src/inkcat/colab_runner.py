@@ -42,6 +42,8 @@ from .checkpoints import (
     checkpoint_candidates, checkpoint_filename_step, resume_progress, validate_model_state,
 )
 from .config import ModelSpec, MODEL_PRESETS, SUPPORTED_OPTIMIZERS
+from .device_runtime import (autocast_context, is_cuda_device, peak_allocated_mib, reset_device_peak,
+                             resolve_compute_precision, resolve_device, runtime_metadata)
 from .evaluation import (
     compute_generation_metrics, finite_metric_or_none, generation_summary, generation_token_metrics,
     load_evaluation_panel, reject_report_input_alias, resume_token_accounting, validate_generation_options, validate_training_metrics,
@@ -98,18 +100,11 @@ def _require_torch() -> None:
 
 
 def _resolve_device(device: str = "auto") -> str:
-    device = str(device)
-    if device == "auto":
-        if _HAS_TORCH and torch.cuda.is_available():  # type: ignore[attr-defined]
-            return "cuda"
-        return "cpu"
-    return device
+    return resolve_device(device, torch if _HAS_TORCH else None)
 
 
-def _cuda_amp_ctx(device: str):
-    if device == "cuda" and _HAS_TORCH and torch.cuda.is_available():  # type: ignore[attr-defined]
-        return torch.amp.autocast("cuda", dtype=torch.float16)  # type: ignore[attr-defined]
-    return contextlib.nullcontext()
+def _cuda_amp_ctx(device: str, *, use_amp: Optional[bool] = None):
+    return autocast_context(torch, device, use_amp=is_cuda_device(device) if use_amp is None else use_amp)
 
 
 # ---------------------------------------------------------------------------
@@ -388,69 +383,89 @@ def _benchmark_one(
     grad_accum: int,
     chunk_size: int,
     device: str,
+    precision: str,
+    progress: Optional[dict] = None,
 ) -> dict[str, Any]:
     from .model import InkcatForCausalLM
     from .trainer_t4 import T4TrainConfig, T4Trainer
 
+    cuda = is_cuda_device(device)
+    progress = {} if progress is None else progress
+    progress["measurement_phase"] = "setup"
+    baseline_vram = torch.cuda.memory_allocated(device) / (1024 ** 2) if cuda else 0.0
+    progress["baseline_vram_mb"] = round(baseline_vram, 2)
     torch.manual_seed(137)
     model = InkcatForCausalLM(spec).to(device)
     param_count = sum(p.numel() for p in model.parameters())
+    progress["param_count"] = int(param_count)
     optimizer = build_t4_optimizer(
-        model,
-        optimizer_name=optimizer_name,
-        lr=3e-4,
-        weight_decay=0.1,
-        is_cuda=device == "cuda",
+        model, optimizer_name=optimizer_name, lr=3e-4, weight_decay=0.1, is_cuda=cuda,
     )
     config = T4TrainConfig(
-        model_preset=spec.name,
-        model_spec=spec,
-        stage="pretrain",
-        optimizer=optimizer_name,
-        lr=3e-4,
-        min_lr=1e-5,
-        warmup_steps=0,
-        max_steps=max(steps, 1),
-        micro_batch_size=micro_batch,
-        grad_accum_steps=grad_accum,
-        seq_len=seq_len,
-        chunk_size=chunk_size,
+        model_preset=spec.name, model_spec=spec, stage="pretrain", optimizer=optimizer_name,
+        lr=3e-4, min_lr=1e-5, warmup_steps=0, max_steps=max(steps, 1),
+        micro_batch_size=micro_batch, grad_accum_steps=grad_accum, seq_len=seq_len, chunk_size=chunk_size,
+        use_amp=precision == "fp16",
     )
     trainer = T4Trainer(config, model, optimizer=optimizer, device=device)
+    progress["optimizer_impl"] = type(optimizer).__name__
+    progress["optimizer_fused"] = all(group.get("fused", False) is True for group in optimizer.param_groups)
     input_ids = torch.randint(0, spec.vocab_size, (micro_batch, seq_len), device=device)
     labels = torch.randint(0, spec.vocab_size, (micro_batch, seq_len), device=device)
     batch = {"input_ids": input_ids, "labels": labels}
 
-    trainer.train_step(batch, flush=True)  # warmup is not part of a timed accumulation window
-    if device == "cuda":
-        torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
+    # A skipped warmup is not an optimizer-state allocation test. Complete
+    # one real update before timing, replaying bounded AMP overflow attempts.
+    warmup_attempts = 0
+    progress["measurement_phase"] = "warmup"
+    for _ in range(MAX_CONSECUTIVE_AMP_OVERFLOWS):
+        warmup_attempts += 1
+        progress["warmup_update_attempts"] = warmup_attempts
+        warmup = trainer.train_step(batch, flush=True)
+        if warmup["stepped"]:
+            break
+        progress["warmup_skipped_updates"] = warmup_attempts
+        if warmup.get("skip_reason") != "amp_overflow":
+            raise RuntimeError(f"benchmark warmup did not update: {warmup.get('skip_reason')}")
+    else:
+        raise RuntimeError("benchmark warmup exceeded consecutive AMP overflow limit")
+    if cuda:
+        torch.cuda.synchronize(device)
+    warmup_peak = peak_allocated_mib(torch, device)
+    progress.update(warmup_peak_vram_mb=round(warmup_peak, 2), peak_vram_mb=round(warmup_peak, 2),
+                    peak_vram_measured=cuda, warmup_skipped_updates=warmup_attempts - 1)
+    reset_device_peak(torch, device)
+    progress["measurement_phase"] = "timed"
 
     losses: list[float] = []
     supervised_tokens = 0
     initial_step = trainer.global_step
     skipped_windows = 0
     t0 = time.perf_counter()
-    for _ in range(max(steps, 1)):
+    for _ in range(steps):
         metrics = trainer.train_step(batch)
         losses.append(float(metrics["micro_loss"]))
         supervised_tokens += int(metrics["tokens"])
         skipped_windows += int(metrics["boundary"] and not metrics["stepped"])
-    if device == "cuda":
-        torch.cuda.synchronize()
-
+    if cuda:
+        torch.cuda.synchronize(device)
     dt = max(time.perf_counter() - t0, 1e-9)
-    peak_vram = (
-        torch.cuda.max_memory_allocated() / (1024 * 1024) if device == "cuda" else 0.0
-    )
+    timed_peak = peak_allocated_mib(torch, device)
     return {
+        "measurement_phase": "completed",
         "param_count": int(param_count),
         "optimizer_impl": type(optimizer).__name__,
         "optimizer_fused": all(group.get("fused", False) is True for group in optimizer.param_groups),
-        "peak_vram_mb": round(float(peak_vram), 2),
+        "baseline_vram_mb": round(baseline_vram, 2),
+        "warmup_peak_vram_mb": round(warmup_peak, 2),
+        "timed_peak_vram_mb": round(timed_peak, 2),
+        "peak_vram_mb": round(max(warmup_peak, timed_peak), 2),
+        "peak_vram_measured": cuda,
+        "warmup_update_attempts": warmup_attempts,
+        "warmup_skipped_updates": warmup_attempts - 1,
         "tok_s": round(float(micro_batch * seq_len * len(losses) / dt), 4),
         "supervised_tok_s": round(supervised_tokens / dt, 4),
-        "sec_per_step": round(dt / max(len(losses), 1), 6),
+        "sec_per_step": round(dt / len(losses), 6),
         "step_unit": "micro_batch",
         "measured_micro_batches": len(losses),
         "trainer_step_increments": trainer.global_step - initial_step,
@@ -461,7 +476,6 @@ def _benchmark_one(
         "final_loss": round(losses[-1], 6),
         "finite": bool(all(math.isfinite(v) for v in losses)),
         "oom": False,
-        "gpu_name": torch.cuda.get_device_name(0) if device == "cuda" else "cpu",
     }
 
 
@@ -473,12 +487,9 @@ def run_benchmark_entries(
     grad_accum: int = 4,
     chunk_size: int = 256,
     device: str = "auto",
+    precision: Optional[str] = None,
 ) -> dict:
-    """Benchmark one or more ``{"spec", "optimizer", "seq_len", "micro_batch"}``
-    entries.  Returns ``{"device", "num_entries", "results"}`` with per-entry
-    metrics (gpu_name, torch_version, cuda_version, preset, optimizer,
-    param_count, peak_vram_mb, tok_s, sec_per_step, initial_loss, final_loss,
-    finite, oom, error)."""
+    """Benchmark synthetic micro-batches, pinning device/precision and peak scope."""
     if type(steps) is not int or steps <= 0:
         raise ValueError("benchmark steps must be positive")
     if type(grad_accum) is not int or grad_accum <= 0 or type(chunk_size) is not int or chunk_size <= 0:
@@ -489,26 +500,32 @@ def run_benchmark_entries(
     import torch  # noqa: F401
 
     device = _resolve_device(device)
+    precision = resolve_compute_precision(precision, device)
+    info = runtime_metadata(torch, device, precision)
+    cuda = is_cuda_device(device)
     del train_bin  # reserved for future packed-file input
     results: list[dict[str, Any]] = []
     for entry in entries:
-        spec = entry["spec"]
-        optimizer_name = str(entry.get("optimizer", "adamw"))
-        seq_len = int(entry.get("seq_len", 1024))
-        micro_batch = int(entry.get("micro_batch", 1))
+        raw = entry if isinstance(entry, dict) else {}
+        spec = raw.get("spec")
+        optimizer_name = raw.get("optimizer", "adamw")
+        seq_len = raw.get("seq_len", 1024)
+        micro_batch = raw.get("micro_batch", 1)
         entry_result: dict[str, Any] = {
-            "preset": spec.name,
-            "optimizer": optimizer_name,
+            **info,
+            "preset": spec.name if isinstance(spec, ModelSpec) else None,
+            "optimizer": optimizer_name if isinstance(optimizer_name, str) else None,
             "optimizer_impl": None,
             "optimizer_fused": None,
-            "seq_len": seq_len,
-            "micro_batch": micro_batch,
-            "device": device,
-            "gpu_name": "cpu",
+            "seq_len": seq_len if type(seq_len) is int else None,
+            "micro_batch": micro_batch if type(micro_batch) is int else None,
             "torch_version": getattr(torch, "__version__", "unknown"),
             "cuda_version": getattr(getattr(torch, "version", None), "cuda", None),
             "param_count": None,
             "peak_vram_mb": 0.0,
+            "peak_vram_measured": False,
+            "warmup_peak_vram_mb": None,
+            "timed_peak_vram_mb": None,
             "tok_s": 0.0,
             "sec_per_step": 0.0,
             "initial_loss": None,
@@ -517,26 +534,25 @@ def run_benchmark_entries(
             "oom": False,
             "error": None,
         }
+        started = False
         try:
-            if seq_len < 2 or micro_batch <= 0:
-                raise ValueError("benchmark requires seq_len >= 2 and micro_batch > 0")
+            if not isinstance(spec, ModelSpec):
+                raise ValueError("benchmark entry requires a ModelSpec")
+            if type(seq_len) is not int or seq_len < 2 or type(micro_batch) is not int or micro_batch <= 0:
+                raise ValueError("benchmark requires integer seq_len >= 2 and micro_batch > 0")
             if seq_len > spec.max_position_embeddings:
                 raise ValueError(f"benchmark seq_len exceeds model context limit {spec.max_position_embeddings}")
             if optimizer_name not in SUPPORTED_OPTIMIZERS:
                 raise ValueError(f"unsupported benchmark optimizer: {optimizer_name!r}")
-            metrics = _benchmark_one(
-                spec=spec,
-                optimizer_name=optimizer_name,
-                seq_len=seq_len,
-                micro_batch=micro_batch,
-                steps=int(steps),
-                grad_accum=int(grad_accum),
-                chunk_size=int(chunk_size),
-                device=device,
-            )
+            reset_device_peak(torch, device)
+            started = True
+            metrics = _benchmark_one(spec=spec, optimizer_name=optimizer_name, seq_len=seq_len,
+                                     micro_batch=micro_batch, steps=steps, grad_accum=grad_accum,
+                                     chunk_size=chunk_size, device=device, precision=precision, progress=entry_result)
             entry_result.update(metrics)
             invalid = [
-                name for name in ("initial_loss", "final_loss", "tok_s", "supervised_tok_s", "sec_per_step", "peak_vram_mb")
+                name for name in ("initial_loss", "final_loss", "tok_s", "supervised_tok_s", "sec_per_step", "peak_vram_mb",
+                                  "warmup_peak_vram_mb", "timed_peak_vram_mb", "baseline_vram_mb")
                 if name in metrics and finite_metric_or_none(metrics[name]) is None
             ]
             for name in invalid:
@@ -544,25 +560,37 @@ def run_benchmark_entries(
             if invalid or not metrics.get("finite"):
                 entry_result["finite"] = False
                 entry_result["error"] = "non-finite or invalid benchmark metrics" + (f": {', '.join(invalid)}" if invalid else "")
-        except Exception as exc:  # keep benchmarking the remaining entries
-            msg = str(exc).lower()
+        except Exception as exc:
             oom_cls = getattr(torch.cuda, "OutOfMemoryError", None)
-            is_oom = (oom_cls is not None and isinstance(exc, oom_cls)) or (
-                "out of memory" in msg
-            )
-            entry_result["oom"] = bool(is_oom)
+            entry_result["oom"] = bool((oom_cls is not None and isinstance(exc, oom_cls)) or "out of memory" in str(exc).lower())
             entry_result["error"] = f"{type(exc).__name__}: {exc}"
+            if started and cuda:
+                try:
+                    observed = finite_metric_or_none(peak_allocated_mib(torch, device))
+                    if observed is not None:
+                        observed = round(observed, 2)
+                        phase = entry_result.get("measurement_phase")
+                        if phase == "timed":
+                            entry_result["timed_peak_vram_mb"] = observed
+                        else:
+                            entry_result["warmup_peak_vram_mb"] = observed
+                        entry_result["peak_vram_mb"] = max(observed, entry_result.get("warmup_peak_vram_mb") or 0.0)
+                        entry_result["peak_vram_measured"] = True
+                except Exception:
+                    pass  # the original failure remains the result
         finally:
             gc.collect()
-            if device == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            if started and cuda:
                 try:
-                    torch.cuda.reset_peak_memory_stats()
-                except Exception:
-                    pass
+                    with torch.cuda.device(device):
+                        torch.cuda.empty_cache()
+                except Exception as exc:
+                    entry_result["cleanup_error"] = f"{type(exc).__name__}: {exc}"
+                    entry_result["finite"] = False
+                    if entry_result["error"] is None:
+                        entry_result["error"] = "benchmark CUDA cleanup failed"
         results.append(entry_result)
-    return {"device": device, "num_entries": len(results),
-            "num_finite_entries": sum(bool(entry["finite"]) for entry in results),
+    return {**info, "num_entries": len(results), "num_finite_entries": sum(bool(entry["finite"]) for entry in results),
             "results": results, "quality_passed": False}
 
 
@@ -630,19 +658,19 @@ def _generated_suffix(out, prompt_ids: list[int], budget: int) -> list[int]:
 
 
 def _training_samples(model, tokenizer: UnicodeCharTokenizer, prompts: list[list[int]], *,
-                      max_new_tokens: int, context_limit: int, device: str) -> tuple[list[str], list[dict]]:
+                      max_new_tokens: int, context_limit: int, device: str, use_amp: bool) -> tuple[list[str], list[dict]]:
     texts, diagnostics = [], []
     special_ids = tokenizer.special_ids
     model.eval()
     try:
-        with torch.no_grad(), _cuda_amp_ctx(device):
+        with torch.no_grad(), _cuda_amp_ctx(device, use_amp=use_amp):
             for prompt_ids in prompts:
                 budget = min(max_new_tokens, context_limit - len(prompt_ids))
                 if budget <= 0:
                     raise ValueError("sample prompt leaves no model context for generation")
                 out = model.generate(
                     torch.tensor([prompt_ids], dtype=torch.long, device=device),
-                    max_new_tokens=budget, temperature=0.8, top_k=40, eos_token_id=tokenizer.eos_id,
+                    max_new_tokens=budget, temperature=0.8, top_k=40, eos_token_id=tokenizer.eos_id, use_amp=use_amp,
                 )
                 gen_ids = _generated_suffix(out, prompt_ids, budget)
                 metrics = generation_token_metrics(gen_ids, id_to_token=tokenizer.id_to_token,
@@ -697,6 +725,7 @@ def run_pretrain(
     keep_checkpoints: int = 2,
     seed: int = DEFAULT_SEED,
     device: str = "auto",
+    precision: Optional[str] = None,
 ) -> dict:
     """Run (or resume) a pretraining session on a packed ``train.bin`` file."""
     _validate_training_batch(micro_batch, grad_accum)
@@ -711,8 +740,12 @@ def run_pretrain(
 
     from .model import InkcatForCausalLM
 
-    torch.manual_seed(int(seed))
     device = _resolve_device(device)
+    precision = resolve_compute_precision(precision, device)
+    execution_info = runtime_metadata(torch, device, precision)
+    use_amp = precision == "fp16"
+    reset_device_peak(torch, device)
+    torch.manual_seed(int(seed))
     checkpoint_dir = Path(checkpoint_dir)
     status_file = Path(status_file)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -732,7 +765,7 @@ def run_pretrain(
         optimizer_name=optimizer,
         lr=lr,
         weight_decay=0.1,
-        is_cuda=device == "cuda",
+        is_cuda=is_cuda_device(device),
     )
     config = T4TrainConfig(
         model_preset=spec.name,
@@ -747,6 +780,7 @@ def run_pretrain(
         grad_accum_steps=grad_accum,
         seq_len=seq_len,
         chunk_size=chunk_size,
+        use_amp=use_amp,
     )
     trainer = T4Trainer(config, model, optimizer=optim, device=device)
 
@@ -801,7 +835,7 @@ def run_pretrain(
         if index.num_val_windows:
             model.eval()
             try:
-                with torch.no_grad(), _cuda_amp_ctx(device):
+                with torch.no_grad(), _cuda_amp_ctx(device, use_amp=use_amp):
                     for vi in range(index.num_val_windows):
                         x, y = index.read_window(index.val_window_id(vi))
                         full = x + [y[-1]]
@@ -822,7 +856,7 @@ def run_pretrain(
         prompts = ["春風又綠江南岸，", "月落烏啼霜滿天，", "子曰：學而時習之，"]
         samples, samples_metrics = _training_samples(
             model, tokenizer, [tokenizer.encode(prompt) for prompt in prompts],
-            max_new_tokens=32, context_limit=spec.max_position_embeddings, device=device,
+            max_new_tokens=32, context_limit=spec.max_position_embeddings, device=device, use_amp=use_amp,
         )
         samples_step = step
 
@@ -854,6 +888,8 @@ def run_pretrain(
             tok_s = finite_metric_or_none(last_metrics.get("tok_s"))
             peak_vram_mb = finite_metric_or_none(last_metrics.get("peak_vram_mb"))
         payload = {
+            **execution_info,
+            "peak_vram_measured": bool(is_cuda_device(device) and last_metrics is not None),
             "state": state,
             "preset": spec.name,
             "optimizer": optimizer,
@@ -950,6 +986,8 @@ def run_pretrain(
 
         write_status("completed")
     return {
+        **execution_info,
+        "peak_vram_measured": bool(is_cuda_device(device) and last_metrics is not None),
         "state": "completed",
         "step": step,
         "window_cursor": window_cursor,
@@ -1011,6 +1049,7 @@ def run_sft(
     keep_checkpoints: int = 2,
     seed: int = DEFAULT_SEED,
     device: str = "auto",
+    precision: Optional[str] = None,
 ) -> dict:
     """Run (or resume) a Classical Chinese SFT session on JSONL chat data."""
     _validate_training_batch(micro_batch, grad_accum)
@@ -1030,8 +1069,12 @@ def run_sft(
 
     from .model import InkcatForCausalLM
 
-    torch.manual_seed(int(seed))
     device = _resolve_device(device)
+    precision = resolve_compute_precision(precision, device)
+    execution_info = runtime_metadata(torch, device, precision)
+    use_amp = precision == "fp16"
+    reset_device_peak(torch, device)
+    torch.manual_seed(int(seed))
     init_checkpoint = Path(init_checkpoint) if init_checkpoint is not None else None
     checkpoint_dir = Path(checkpoint_dir)
     status_file = Path(status_file)
@@ -1066,7 +1109,7 @@ def run_sft(
         optimizer_name=optimizer,
         lr=lr,
         weight_decay=0.1,
-        is_cuda=device == "cuda",
+        is_cuda=is_cuda_device(device),
     )
     config = T4TrainConfig(
         model_preset=spec.name,
@@ -1081,6 +1124,7 @@ def run_sft(
         grad_accum_steps=grad_accum,
         seq_len=seq_len,
         chunk_size=chunk_size,
+        use_amp=use_amp,
     )
     trainer = T4Trainer(config, model, optimizer=optim, device=device)
 
@@ -1137,7 +1181,7 @@ def run_sft(
         if val_features:
             model.eval()
             try:
-                with torch.no_grad(), _cuda_amp_ctx(device):
+                with torch.no_grad(), _cuda_amp_ctx(device, use_amp=use_amp):
                     for feat in val_features:
                         target_count = sum(t != -100 for t in feat["labels"][1:])
                         if not target_count:
@@ -1160,7 +1204,7 @@ def run_sft(
         ]
         samples, samples_metrics = _training_samples(
             model, tokenizer, prompts, max_new_tokens=48,
-            context_limit=spec.max_position_embeddings, device=device,
+            context_limit=spec.max_position_embeddings, device=device, use_amp=use_amp,
         )
         samples_step = step
 
@@ -1192,6 +1236,8 @@ def run_sft(
             tok_s = finite_metric_or_none(last_metrics.get("tok_s"))
             peak_vram_mb = finite_metric_or_none(last_metrics.get("peak_vram_mb"))
         payload = {
+            **execution_info,
+            "peak_vram_measured": bool(is_cuda_device(device) and last_metrics is not None),
             "state": state,
             "preset": spec.name,
             "optimizer": optimizer,
@@ -1281,6 +1327,8 @@ def run_sft(
 
         write_status("completed")
     return {
+        **execution_info,
+        "peak_vram_measured": bool(is_cuda_device(device) and last_metrics is not None),
         "state": "completed",
         "step": step,
         "window_cursor": example_cursor,
@@ -1325,6 +1373,7 @@ def run_eval_chat(
     repetition_penalty: float = 1.15,
     seed: int = DEFAULT_SEED,
     device: str = "auto",
+    precision: Optional[str] = None,
 ) -> dict[str, Any]:
     """Evaluate full model weights on a validated, nonempty Classical Chat panel."""
     if preset not in MODEL_PRESETS:
@@ -1354,6 +1403,9 @@ def run_eval_chat(
     from .model import InkcatForCausalLM
 
     resolved_device = _resolve_device(device)
+    precision = resolve_compute_precision(precision, resolved_device)
+    execution_info = runtime_metadata(torch, resolved_device, precision)
+    use_amp = precision == "fp16"
     artifact = load_weight_artifact(checkpoint, spec, torch)
     validate_weight_tensors(artifact.state, torch)
     tokenizer_hash = tokenizer_data_report(tokenizer)["tokenizer_sha256"]
@@ -1369,7 +1421,7 @@ def run_eval_chat(
     items: list[dict[str, Any]] = []
     id_to_token = tokenizer.id_to_token
     special_ids = tokenizer.special_ids
-    with torch.no_grad(), _cuda_amp_ctx(resolved_device):
+    with torch.no_grad(), _cuda_amp_ctx(resolved_device, use_amp=use_amp):
         for item, prompt_ids in encoded_panel:
             input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=resolved_device)
             out = model.generate(
@@ -1380,6 +1432,7 @@ def run_eval_chat(
                 top_p=top_p,
                 repetition_penalty=repetition_penalty,
                 eos_token_id=tokenizer.eos_id,
+                use_amp=use_amp,
             )
             gen_ids = _generated_suffix(out, prompt_ids, max_new_tokens)
             token_metrics = generation_token_metrics(
@@ -1398,6 +1451,7 @@ def run_eval_chat(
 
     categories = sorted({item["category"] for item in items})
     report: dict[str, Any] = {
+        **execution_info,
         "preset": preset,
         "checkpoint": str(checkpoint),
         "checkpoint_step": artifact.step,
@@ -1478,6 +1532,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--chunk-size", type=int, default=256)
     p_bench.add_argument("--optimizer", default="adamw", choices=_OPTIMIZER_CHOICES)
     p_bench.add_argument("--device", default="auto")
+    p_bench.add_argument("--precision", choices=("auto", "fp16", "fp32"), default="auto")
     p_bench.add_argument("--output", default=None, help="Write result JSON to this path atomically")
 
     p_pre = sub.add_parser("pretrain", help="Run a pretraining session on a packed train.bin")
@@ -1503,6 +1558,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--keep-checkpoints", type=int, default=2)
     p_pre.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p_pre.add_argument("--device", default="auto")
+    p_pre.add_argument("--precision", choices=("auto", "fp16", "fp32"), default="auto")
 
     p_sft = sub.add_parser("sft", help="Run a Classical Chinese SFT session on JSONL chat data")
     p_sft.add_argument("--train-jsonl", required=True)
@@ -1528,6 +1584,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sft.add_argument("--keep-checkpoints", type=int, default=2)
     p_sft.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p_sft.add_argument("--device", default="auto")
+    p_sft.add_argument("--precision", choices=("auto", "fp16", "fp32"), default="auto")
 
     p_eval = sub.add_parser("eval-chat", help="Evaluate a checkpoint on Classical Chat prompts")
     p_eval.add_argument("--checkpoint", required=True)
@@ -1542,6 +1599,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--repetition-penalty", type=float, default=1.15)
     p_eval.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p_eval.add_argument("--device", default="auto")
+    p_eval.add_argument("--precision", choices=("auto", "fp16", "fp32"), default="auto")
 
     p_exp = sub.add_parser("export-fp16", help="Export FP16 model weights from a checkpoint")
     p_exp.add_argument("--checkpoint", required=True)
@@ -1633,7 +1691,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 steps=args.steps,
                 grad_accum=args.grad_accum,
                 chunk_size=args.chunk_size,
-                device=args.device,
+                device=args.device, precision=args.precision,
             )
             result_json = json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False)
             if args.output:
@@ -1665,7 +1723,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 val_windows=args.val_windows,
                 keep_checkpoints=args.keep_checkpoints,
                 seed=args.seed,
-                device=args.device,
+                device=args.device, precision=args.precision,
             )
             print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
             return 0
@@ -1694,7 +1752,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 eval_every_steps=args.eval_every_steps,
                 keep_checkpoints=args.keep_checkpoints,
                 seed=args.seed,
-                device=args.device,
+                device=args.device, precision=args.precision,
             )
             print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
             return 0
@@ -1711,7 +1769,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 top_p=args.top_p,
                 repetition_penalty=args.repetition_penalty,
                 seed=args.seed,
-                device=args.device,
+                device=args.device, precision=args.precision,
             )
             if not args.output:
                 print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))

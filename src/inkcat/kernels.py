@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import re
 import warnings
 from typing import Optional
 
@@ -33,21 +34,19 @@ from .config import SUPPORTED_OPTIMIZERS
 
 
 def _parse_compute_capability(value) -> Optional[tuple[int, int]]:
-    """Parse a compute capability like ``"7.5"``, ``(7, 5)`` or ``7.5``."""
+    """Accept only a nonnegative major and single decimal minor, without rounding."""
     if value is None:
         return None
-    if isinstance(value, tuple):
-        return (int(value[0]), int(value[1]))
-    if isinstance(value, str):
-        parts = value.split(".")
-        major = int(parts[0])
-        minor = int(parts[1]) if len(parts) > 1 else 0
-        return (major, minor)
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        major = int(value)
-        minor = int(round((float(value) - major) * 10))
-        return (major, minor)
-    return None
+    if isinstance(value, (tuple, list)):
+        if len(value) == 2 and all(type(part) is int for part in value):
+            major, minor = value
+            if major > 0 and 0 <= minor <= 9:
+                return (major, minor)
+    elif type(value) in (str, int, float):
+        match = re.fullmatch(r"([0-9]+)(?:\.([0-9]))?", str(value))
+        if match and int(match.group(1)) > 0:
+            return (int(match.group(1)), int(match.group(2) or 0))
+    raise ValueError(f"invalid compute capability: {value!r}")
 
 
 def detect_t4_kernel_policy(device_name: str, compute_capability=None) -> dict:
@@ -58,10 +57,11 @@ def detect_t4_kernel_policy(device_name: str, compute_capability=None) -> dict:
     cross-entropy chunk size to use.
     """
     name = str(device_name or "").lower()
-    is_t4 = "t4" in name
+    is_t4 = re.search(r"(?<![a-z0-9])t4(?![a-z0-9])", name) is not None
     sm = _parse_compute_capability(compute_capability)
     sm_75 = sm == (7, 5)
-    turing_plus = sm is not None and sm >= (7, 0)
+    tensor_core_class = sm is not None and sm >= (7, 0)
+    turing_plus = sm is not None and sm >= (7, 5)
     is_cuda_t4 = is_t4 and sm_75
     return {
         "device_name": device_name,
@@ -69,9 +69,9 @@ def detect_t4_kernel_policy(device_name: str, compute_capability=None) -> dict:
         "is_t4": is_t4,
         "is_sm_75": sm_75,
         "is_turing_or_later": turing_plus,
-        "supports_fp16": turing_plus,
+        "supports_fp16": tensor_core_class,
         "supports_bf16": sm is not None and sm >= (8, 0),
-        "recommended_precision": "fp16" if turing_plus else "fp32",
+        "recommended_precision": "fp16" if tensor_core_class else "fp32",
         "preferred_sdpa_backend": "efficient_attention" if is_cuda_t4 else None,
         "recommended_chunk_size": 256,
         "kv_cache_recommended": True,
@@ -95,9 +95,13 @@ class FusedRMSNorm(_TORCH_MODULE):
         if hasattr(F, "rms_norm"):
             return F.rms_norm(hidden_states, self.weight.shape, self.weight, self.eps)
         input_dtype = hidden_states.dtype
-        variance = hidden_states.to(torch.float32).pow(2).mean(dim=-1, keepdim=True)
-        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
-        return (self.weight * hidden_states).to(input_dtype)
+        # Preserve double precision on legacy Torch; half/bfloat inputs use
+        # FP32 accumulation and return the input dtype, like the native path.
+        accumulation_dtype = torch.float64 if input_dtype == torch.float64 else torch.float32
+        values = hidden_states.to(accumulation_dtype)
+        variance = values.square().mean(dim=-1, keepdim=True)
+        normalized = values * torch.rsqrt(variance + self.eps)
+        return (self.weight * normalized).to(input_dtype)
 
 
 class RotaryEmbedding(_TORCH_MODULE):
