@@ -7,7 +7,7 @@ import math
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, BinaryIO, Iterator, List, Optional
 
 SUPPORTED_DOMAINS: tuple[str, ...] = (
     "classical",
@@ -41,20 +41,61 @@ def validate_record(rec: dict) -> List[str]:
     return errors
 
 
-def _finite_object_hook(pairs: list) -> dict:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if isinstance(value, float) and not math.isfinite(value):
-            raise ValueError(f"non-finite JSON number for key {key!r}: {value}")
-        result[key] = value
-    return result
+def _reject_non_finite_constant(value: str) -> Any:
+    raise ValueError(f"non-finite JSON number: {value}")
 
 
-def _parse_line(line: str, lineno: int) -> dict:
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"non-finite JSON number: {value}")
+    return number
+
+
+def _parse_line(line: str, lineno: int) -> Any:
     try:
-        return json.loads(line, object_pairs_hook=_finite_object_hook)
+        return json.loads(
+            line, parse_constant=_reject_non_finite_constant, parse_float=_finite_float
+        )
     except json.JSONDecodeError as exc:
         raise ValueError(f"line {lineno}: invalid JSON: {exc}") from exc
+    except ValueError as exc:
+        raise ValueError(f"line {lineno}: {exc}") from exc
+
+
+def _reject_input_output_alias(
+    input_path: Path, out_path: Path, source_stat: os.stat_result
+) -> None:
+    if input_path.resolve() == out_path.resolve():
+        raise ValueError("audit input and output refer to the same file")
+    try:
+        output_stat = out_path.stat()
+    except FileNotFoundError:
+        return
+    if os.path.samestat(source_stat, output_stat):
+        raise ValueError("audit input and output refer to the same file")
+
+
+def _same_snapshot(original: os.stat_result, current: os.stat_result) -> bool:
+    return (
+        os.path.samestat(original, current)
+        and original.st_size == current.st_size
+        and original.st_mtime_ns == current.st_mtime_ns
+        and original.st_ctime_ns == current.st_ctime_ns
+    )
+
+
+def _require_unchanged_source(input_path: Path, source_stat: os.stat_result) -> None:
+    if input_path.is_symlink() or not _same_snapshot(source_stat, input_path.stat()):
+        raise ValueError("input changed during dataset audit")
+
+
+def _hashing_lines(handle: BinaryIO, digest: Any) -> Iterator[str]:
+    """Hash exact bytes and decode universal CR/LF lines from one open stream."""
+    for chunk in handle:
+        digest.update(chunk)
+        for line in chunk.splitlines():
+            yield line.decode("utf-8")
 
 
 def audit_jsonl_dataset(
@@ -63,8 +104,9 @@ def audit_jsonl_dataset(
 ) -> dict:
     """Audit a JSONL dataset and return a report dict.
 
-    Rejects symlink inputs and non-finite JSON numbers.  Computes SHA-256,
-    domain counts, and vision/thinking/tool statistics.  Always sets
+    Rejects symlink inputs, aliased outputs and non-finite JSON numbers.
+    Computes SHA-256, domain counts, and vision/thinking/tool statistics from
+    one input stream. Refuses a changed input before publishing. Always sets
     ``schema_version="inkcat-dataset-audit-v2"`` and ``quality_passed=False``.
     Writes atomically to ``out_path`` when provided.
     """
@@ -74,8 +116,11 @@ def audit_jsonl_dataset(
     if not input_path.exists():
         raise FileNotFoundError(f"input not found: {input_path}")
 
-    raw_bytes = input_path.read_bytes()
-    digest = hashlib.sha256(raw_bytes).hexdigest()
+    source_stat = input_path.stat()
+    out_path = Path(out_path) if out_path is not None else None
+    if out_path is not None:
+        _reject_input_output_alias(input_path, out_path, source_stat)
+    digest = hashlib.sha256()
 
     domain_counts: dict[str, int] = {domain: 0 for domain in SUPPORTED_DOMAINS}
     total_records = 0
@@ -86,8 +131,10 @@ def audit_jsonl_dataset(
     tool_records = 0
     errors: List[str] = []
 
-    with input_path.open("r", encoding="utf-8") as handle:
-        for lineno, line in enumerate(handle, start=1):
+    with input_path.open("rb") as handle:
+        if not _same_snapshot(source_stat, os.fstat(handle.fileno())):
+            raise ValueError("input changed during dataset audit")
+        for lineno, line in enumerate(_hashing_lines(handle, digest), start=1):
             stripped = line.strip()
             if not stripped:
                 continue
@@ -114,12 +161,15 @@ def audit_jsonl_dataset(
                 thinking_records += 1
             if "<|tool_call|>" in content or "<|/tool_call|>" in content:
                 tool_records += 1
+        if not _same_snapshot(source_stat, os.fstat(handle.fileno())):
+            raise ValueError("input changed during dataset audit")
+    _require_unchanged_source(input_path, source_stat)
 
     report: dict[str, Any] = {
         "schema_version": "inkcat-dataset-audit-v2",
         "quality_passed": False,
         "input_path": str(input_path),
-        "sha256": digest,
+        "sha256": digest.hexdigest(),
         "total_records": total_records,
         "valid_records": valid_records,
         "error_records": error_records,
@@ -131,13 +181,15 @@ def audit_jsonl_dataset(
     }
 
     if out_path is not None:
-        out_path = Path(out_path)
+        _reject_input_output_alias(input_path, out_path, source_stat)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         payload = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as tmp:
                 tmp.write(payload)
+            _require_unchanged_source(input_path, source_stat)
+            _reject_input_output_alias(input_path, out_path, source_stat)
             os.replace(tmp_name, out_path)
         except BaseException:
             try:

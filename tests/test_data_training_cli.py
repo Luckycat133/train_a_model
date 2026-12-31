@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
+
+import pytest
 
 from inkcat.cli import main
 from inkcat.data import SUPPORTED_DOMAINS, audit_jsonl_dataset, validate_record
@@ -125,6 +128,97 @@ def test_audit_atomic_write(tmp_path) -> None:
     written = json.loads(out_file.read_text())
     assert written["schema_version"] == "inkcat-dataset-audit-v2"
     assert written == report
+
+
+@pytest.mark.parametrize("alias", ["same", "symlink", "hardlink", "parent-symlink"])
+def test_audit_output_cannot_alias_training_source(tmp_path, alias) -> None:
+    data_dir = tmp_path / "dataset"
+    data_dir.mkdir()
+    source = data_dir / "train.jsonl"
+    payload = b'{"id":1,"domain":"classical","content":"poem"}\n'
+    source.write_bytes(payload)
+    if alias == "same":
+        output = source
+    elif alias == "symlink":
+        output = tmp_path / "report.json"
+        output.symlink_to(source)
+    elif alias == "hardlink":
+        output = tmp_path / "report.json"
+        os.link(source, output)
+    else:
+        linked_parent = tmp_path / "linked"
+        linked_parent.symlink_to(data_dir, target_is_directory=True)
+        output = linked_parent / source.name
+    before = source.stat()
+
+    with pytest.raises(ValueError, match="same file"):
+        audit_jsonl_dataset(source, output)
+    assert source.read_bytes() == payload
+    assert os.path.samestat(before, source.stat())
+    assert output.samefile(source)
+
+
+def test_cli_audit_cannot_replace_its_training_input(tmp_path) -> None:
+    source = tmp_path / "train.jsonl"
+    payload = b'{"id":1,"domain":"classical","content":"poem"}\n'
+    source.write_bytes(payload)
+    with pytest.raises(ValueError, match="same file"):
+        main(["audit-data", "--input", str(source), "--out", str(source), "--json"])
+    assert source.read_bytes() == payload
+
+
+@pytest.mark.parametrize("metadata", ["[NaN]", "[[Infinity]]", '{"scores":[-Infinity]}', "[1e999]"])
+def test_audit_rejects_non_finite_numbers_at_every_depth(tmp_path, metadata) -> None:
+    source = tmp_path / "train.jsonl"
+    source.write_text(
+        '{"id":1,"domain":"classical","content":"bad","metadata":' + metadata + '}\n'
+        '{"id":2,"domain":"classical","content":"ok","metadata":[1.25,2]}\n',
+        encoding="utf-8",
+    )
+    report = audit_jsonl_dataset(source)
+    assert (report["total_records"], report["valid_records"], report["error_records"]) == (2, 1, 1)
+    assert "non-finite" in report["errors"][0]
+    assert "line 1" in report["errors"][0]
+
+
+def test_audit_hashes_the_same_stream_it_validates(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "train.jsonl"
+    payload = (
+        '{"id":1,"domain":"classical","content":"床前"}\r\n'
+        '\r\n{"id":2,"domain":"classical","content":"月光"}\r'
+        '{"id":3,"domain":"classical","content":"写诗"}'
+    ).encode("utf-8")
+    source.write_bytes(payload)
+
+    def no_eager_read(self):
+        raise AssertionError("audit must not eagerly read the whole dataset")
+
+    monkeypatch.setattr(Path, "read_bytes", no_eager_read)
+    report = audit_jsonl_dataset(source)
+    assert report["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert report["total_records"] == report["valid_records"] == 3
+    assert report["quality_passed"] is False
+
+
+def test_audit_changed_input_does_not_replace_existing_report(tmp_path, monkeypatch) -> None:
+    import inkcat.data as data_module
+
+    source = tmp_path / "train.jsonl"
+    source.write_text('{"id":1,"domain":"classical","content":"old"}\n', encoding="utf-8")
+    report_path = tmp_path / "report.json"
+    report_path.write_text("existing report", encoding="utf-8")
+    original_mkstemp = data_module.tempfile.mkstemp
+
+    def mkstemp_with_source_change(*args, **kwargs):
+        fd, temp_name = original_mkstemp(*args, **kwargs)
+        source.write_text('{"id":2,"domain":"classical","content":"new training sample"}\n', encoding="utf-8")
+        return fd, temp_name
+
+    monkeypatch.setattr(data_module.tempfile, "mkstemp", mkstemp_with_source_change)
+    with pytest.raises(ValueError, match="input changed"):
+        audit_jsonl_dataset(source, report_path)
+    assert report_path.read_text(encoding="utf-8") == "existing report"
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_training_stages() -> None:
