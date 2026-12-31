@@ -511,6 +511,8 @@ def run_benchmark_entries(
         try:
             if seq_len < 2 or micro_batch <= 0:
                 raise ValueError("benchmark requires seq_len >= 2 and micro_batch > 0")
+            if seq_len > spec.max_position_embeddings:
+                raise ValueError(f"benchmark seq_len exceeds model context limit {spec.max_position_embeddings}")
             if optimizer_name not in ("adamw", "adamw8bit", "adafactor", "sgd"):
                 raise ValueError(f"unsupported benchmark optimizer: {optimizer_name!r}")
             metrics = _benchmark_one(
@@ -647,6 +649,8 @@ def _training_samples(model, tokenizer: UnicodeCharTokenizer, prompts: list[list
 
 def _prepare_packed_data(spec: ModelSpec, train_bin: Path | str, seq_len: int, val_windows: int,
                          seed: int, tokenizer_path: Optional[Path | str]):
+    if seq_len + 1 > spec.max_position_embeddings:
+        raise ValueError(f"packed seq_len + 1 must fit model context limit {spec.max_position_embeddings}")
     index = PackedTokenWindowIndex(train_bin, seq_len=seq_len, val_windows=val_windows,
                                    seed=int(seed), vocab_size=spec.vocab_size)
     if not index.num_train_windows:
@@ -1000,6 +1004,8 @@ def run_sft(
     reject_report_input_alias(status_file, train_jsonl, val_jsonl, tokenizer_path, init_checkpoint)
     if seq_len < 2:
         raise ValueError("--seq-len must be at least 2 for next-token SFT")
+    if seq_len > spec.max_position_embeddings:
+        raise ValueError(f"SFT seq_len exceeds model context limit {spec.max_position_embeddings}")
     tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path, target_vocab_size=spec.vocab_size)
     train_features, val_features, data_report = prepare_sft_partitions(train_jsonl, val_jsonl, tokenizer, seq_len)
 
@@ -1609,6 +1615,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     raise ValueError("--val-windows is only supported for packed preflight")
                 if args.tokenizer_path is None:
                     raise ValueError("--tokenizer-path is required for SFT preflight")
+                if args.seq_len > spec.max_position_embeddings:
+                    raise ValueError(f"SFT seq_len exceeds model context limit {spec.max_position_embeddings}")
                 tokenizer = UnicodeCharTokenizer.from_file(args.tokenizer_path, target_vocab_size=spec.vocab_size)
                 _, _, report = prepare_sft_partitions(args.train_jsonl, args.val_jsonl, tokenizer, args.seq_len)
             if args.output:

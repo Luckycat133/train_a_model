@@ -29,11 +29,13 @@ _TORCH_MODULE = nn.Module if _HAS_TORCH else object  # type: ignore[assignment]
 _NO_GRAD = torch.no_grad if _HAS_TORCH else lambda func: func  # type: ignore[assignment]
 
 from .config import ModelSpec
+from .evaluation import validate_generation_options
 from .kernels import (
     FusedGQAAttention,
     FusedRMSNorm,
     FusedSwiGLU,
     chunked_cross_entropy,
+    validate_kv_cache,
 )
 
 
@@ -45,7 +47,8 @@ class InkcatBlock(_TORCH_MODULE):
         self.layer_idx = layer_idx
         self.input_layernorm = FusedRMSNorm(spec.hidden_size, eps=1e-6)
         self.self_attn = FusedGQAAttention(
-            spec.hidden_size, spec.num_attention_heads, spec.num_key_value_heads
+            spec.hidden_size, spec.num_attention_heads, spec.num_key_value_heads,
+            max_seq_len=spec.max_position_embeddings,
         )
         self.post_attention_layernorm = FusedRMSNorm(spec.hidden_size, eps=1e-6)
         self.mlp = FusedSwiGLU(spec.hidden_size, spec.intermediate_size)
@@ -74,7 +77,18 @@ class InkcatForCausalLM(_TORCH_MODULE):
     """
 
     def __init__(self, spec: ModelSpec) -> None:
+        if not _HAS_TORCH:
+            raise RuntimeError("torch is required for InkcatForCausalLM")
         super().__init__()
+        for name in ("vocab_size", "hidden_size", "num_layers", "num_attention_heads", "num_key_value_heads",
+                     "intermediate_size", "max_position_embeddings"):
+            value = getattr(spec, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        if spec.hidden_size % spec.num_attention_heads or spec.num_attention_heads % spec.num_key_value_heads:
+            raise ValueError("model attention dimensions/head counts are not divisible")
+        if (spec.hidden_size // spec.num_attention_heads) % 2:
+            raise ValueError("model head dimension must be even for RoPE")
         self.spec = spec
         self.embed_tokens = nn.Embedding(spec.vocab_size, spec.hidden_size)
         self.layers = nn.ModuleList(
@@ -123,6 +137,28 @@ class InkcatForCausalLM(_TORCH_MODULE):
     def gradient_checkpointing_disable(self) -> None:
         self.gradient_checkpointing = False
 
+    def _validate_input_ids(self, input_ids) -> None:
+        if (not isinstance(input_ids, torch.Tensor) or input_ids.ndim != 2
+                or not input_ids.shape[0] or not input_ids.shape[1]):
+            raise ValueError("input_ids must be a nonempty [batch, sequence] tensor")
+        if input_ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("input_ids must contain integer token IDs")
+
+    def _past_length(self, input_ids, past_key_values) -> int:
+        if past_key_values is None:
+            return 0
+        if not isinstance(past_key_values, (tuple, list)) or len(past_key_values) != len(self.layers):
+            raise ValueError("KV cache must contain exactly the model's attention layers")
+        lengths = [
+            validate_kv_cache(pair, batch=input_ids.shape[0], num_kv_heads=self.spec.num_key_value_heads,
+                              head_dim=self.spec.hidden_size // self.spec.num_attention_heads,
+                              device=input_ids.device)
+            for pair in past_key_values
+        ]
+        if len(set(lengths)) != 1:
+            raise ValueError("KV cache sequence length must agree across all attention layers")
+        return lengths[0]
+
     def forward(
         self,
         input_ids,
@@ -133,8 +169,17 @@ class InkcatForCausalLM(_TORCH_MODULE):
     ):
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for InkcatForCausalLM")
-        if labels is not None and past_key_values is not None:
+        self._validate_input_ids(input_ids)
+        if labels is not None and (past_key_values is not None or use_cache):
             raise ValueError("labels training with a KV cache is not supported")
+        if labels is not None:
+            if not isinstance(labels, torch.Tensor) or labels.shape != input_ids.shape:
+                raise ValueError("labels shape must match input_ids")
+            if labels.dtype != torch.long:
+                raise ValueError("labels must have torch.long dtype")
+        past_len = self._past_length(input_ids, past_key_values)
+        if past_len + input_ids.shape[1] > self.spec.max_position_embeddings:
+            raise ValueError(f"sequence and cache exceed model context limit {self.spec.max_position_embeddings}")
         hidden_states = self.embed_tokens(input_ids)
         layer_presents = []
         for i, layer in enumerate(self.layers):
@@ -179,86 +224,105 @@ class InkcatForCausalLM(_TORCH_MODULE):
         top_p: float = 1.0,
         repetition_penalty: float = 1.0,
     ):
-        """KV-cached autoregressive generation."""
+        """KV-cached generation; rectangular batches fill finished rows with EOS."""
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for InkcatForCausalLM.generate")
-        if not (0.0 < float(top_p) <= 1.0):
-            raise ValueError(f"top_p must be in (0.0, 1.0], got {top_p!r}")
-        if float(repetition_penalty) < 1.0:
-            raise ValueError(
-                f"repetition_penalty must be >= 1.0, got {repetition_penalty!r}"
-            )
-        self.eval()
+        if type(max_new_tokens) is not int or max_new_tokens < 0:
+            raise ValueError("max_new_tokens must be a non-negative integer")
+        temperature = 1.0 if temperature is None else temperature
+        top_k = 0 if top_k is None else top_k
+        validate_generation_options(max_new_tokens=max(1, max_new_tokens), temperature=temperature, top_k=top_k,
+                                    top_p=top_p, repetition_penalty=repetition_penalty)
+        temperature, top_p_val, rep_penalty = float(temperature), float(top_p), float(repetition_penalty)
+        if eos_token_id is not None and (type(eos_token_id) is not int or not 0 <= eos_token_id < self.spec.vocab_size):
+            raise ValueError("eos_token_id must be an integer in the model vocabulary")
+        self._validate_input_ids(input_ids)
+        if input_ids.shape[1] + max_new_tokens > self.spec.max_position_embeddings:
+            raise ValueError(f"prompt and generation budget exceed model context limit {self.spec.max_position_embeddings}")
         input_ids = input_ids.clone()
+        if max_new_tokens == 0:
+            return input_ids
+
         past_key_values = None
-        finished = torch.zeros(
-            input_ids.size(0), dtype=torch.bool, device=input_ids.device
-        )
+        finished = torch.zeros(input_ids.size(0), dtype=torch.bool, device=input_ids.device)
+
         def _cuda_amp_ctx(is_cuda: bool):
             if is_cuda and torch.cuda.is_available():
                 return torch.amp.autocast("cuda", dtype=torch.float16)
             return contextlib.nullcontext()
 
-        rep_penalty = float(repetition_penalty)
-        top_p_val = float(top_p)
-        for _ in range(int(max_new_tokens)):
-            with _cuda_amp_ctx(bool(input_ids.is_cuda)):
-                if past_key_values is None:
-                    logits, past_key_values = self.forward(input_ids, use_cache=True)
-                    next_logits = logits[:, -1, :]
-                else:
-                    logits, past_key_values = self.forward(
-                        input_ids[:, -1:], past_key_values=past_key_values, use_cache=True
-                    )
-                    next_logits = logits[:, -1, :]
-            next_logits = next_logits.float()
-            if rep_penalty != 1.0:
-                for row_idx in range(input_ids.size(0)):
-                    prev_tokens = torch.unique(input_ids[row_idx])
-                    prev_tokens = prev_tokens[
-                        (prev_tokens >= 0) & (prev_tokens < next_logits.size(-1))
-                    ]
-                    if prev_tokens.numel() > 0:
-                        row_logits = next_logits[row_idx, prev_tokens]
-                        penalized = torch.where(
-                            row_logits > 0,
-                            row_logits / rep_penalty,
-                            row_logits * rep_penalty,
+        def _require_sampleable(logits):
+            # Negative infinity can be a deliberate mask; NaN, positive
+            # infinity or an entirely masked candidate row cannot be sampled.
+            invalid = (torch.isnan(logits) | torch.isposinf(logits)).any() | (~torch.isfinite(logits).any(dim=-1)).any()
+            if bool(invalid.item()):
+                raise RuntimeError("non-finite or entirely masked generation logits")
+
+        was_training = self.training
+        self.eval()
+        try:
+            for _ in range(max_new_tokens):
+                with _cuda_amp_ctx(bool(input_ids.is_cuda)):
+                    if past_key_values is None:
+                        logits, past_key_values = self.forward(input_ids, use_cache=True)
+                    else:
+                        logits, past_key_values = self.forward(
+                            input_ids[:, -1:], past_key_values=past_key_values, use_cache=True
                         )
-                        next_logits[row_idx, prev_tokens] = penalized
-            if temperature is not None and temperature > 0:
-                next_logits = next_logits / float(temperature)
-            if top_k is not None and top_k > 0:
-                k = min(int(top_k), next_logits.size(-1))
-                topk_vals = torch.topk(next_logits, k, dim=-1).values[..., -1:]
-                next_logits = torch.where(
-                    next_logits < topk_vals,
-                    torch.full_like(next_logits, float("-inf")),
-                    next_logits,
-                )
-            if top_p_val < 1.0:
-                sorted_logits, sorted_indices = torch.sort(
-                    next_logits, descending=True, dim=-1
-                )
-                sorted_probs = F.softmax(sorted_logits, dim=-1)
-                cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
-                sorted_remove = cumulative_probs > top_p_val
-                sorted_remove[..., 1:] = sorted_remove[..., :-1].clone()
-                sorted_remove[..., 0] = False
-                sorted_logits = sorted_logits.masked_fill(
-                    sorted_remove, float("-inf")
-                )
-                next_logits = torch.full_like(next_logits, float("-inf")).scatter(
-                    -1, sorted_indices, sorted_logits
-                )
-            if temperature is not None and temperature == 0:
-                next_token = torch.argmax(next_logits, dim=-1, keepdim=True)
-            else:
-                probs = F.softmax(next_logits, dim=-1)
-                next_token = torch.multinomial(probs, num_samples=1)
-            input_ids = torch.cat([input_ids, next_token], dim=1)
-            if eos_token_id is not None:
-                finished = finished | (next_token.squeeze(-1) == int(eos_token_id))
-                if bool(finished.all().item()):
-                    break
-        return input_ids
+                    next_logits = logits[:, -1, :].float()
+
+                # Finished rows remain in the cache for a rectangular tensor,
+                # but never draw more tokens or reveal content beyond EOS.
+                active = ~finished if eos_token_id is not None else None
+                active_logits = next_logits if active is None else next_logits[active]
+                active_ids = input_ids if active is None else input_ids[active]
+                if rep_penalty != 1.0:
+                    for row_idx in range(active_ids.size(0)):
+                        prev_tokens = torch.unique(active_ids[row_idx])
+                        prev_tokens = prev_tokens[
+                            (prev_tokens >= 0) & (prev_tokens < active_logits.size(-1))
+                        ]
+                        if prev_tokens.numel() > 0:
+                            row_logits = active_logits[row_idx, prev_tokens]
+                            penalized = torch.where(row_logits > 0, row_logits / rep_penalty, row_logits * rep_penalty)
+                            active_logits[row_idx, prev_tokens] = penalized
+                if temperature > 0:
+                    active_logits = active_logits / temperature
+                _require_sampleable(active_logits)
+
+                if top_k > 0:
+                    k = min(top_k, active_logits.size(-1))
+                    topk_vals = torch.topk(active_logits, k, dim=-1).values[..., -1:]
+                    active_logits = torch.where(
+                        active_logits < topk_vals, torch.full_like(active_logits, float("-inf")), active_logits
+                    )
+                if top_p_val < 1.0:
+                    sorted_logits, sorted_indices = torch.sort(active_logits, descending=True, dim=-1)
+                    sorted_probs = F.softmax(sorted_logits, dim=-1)
+                    cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+                    sorted_remove = cumulative_probs > top_p_val
+                    sorted_remove[..., 1:] = sorted_remove[..., :-1].clone()
+                    sorted_remove[..., 0] = False
+                    sorted_logits = sorted_logits.masked_fill(sorted_remove, float("-inf"))
+                    active_logits = torch.full_like(active_logits, float("-inf")).scatter(
+                        -1, sorted_indices, sorted_logits
+                    )
+
+                if temperature == 0:
+                    selected = torch.argmax(active_logits, dim=-1, keepdim=True)
+                else:
+                    selected = torch.multinomial(F.softmax(active_logits, dim=-1), num_samples=1)
+                if active is None:
+                    next_token = selected
+                else:
+                    next_token = torch.full((input_ids.size(0), 1), eos_token_id,
+                                            dtype=selected.dtype, device=input_ids.device)
+                    next_token[active] = selected
+                input_ids = torch.cat([input_ids, next_token], dim=1)
+                if eos_token_id is not None:
+                    finished = finished | (next_token.squeeze(-1) == eos_token_id)
+                    if bool(finished.all().item()):
+                        break
+            return input_ids
+        finally:
+            self.train(was_training)

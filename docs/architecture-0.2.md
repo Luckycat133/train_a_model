@@ -12,10 +12,10 @@
 
 ## 2. Tesla T4 (`sm_75`) 无损算子优化（`src/inkcat/kernels.py` & `model.py`）
 
-1. **分块交叉熵（`chunked_cross_entropy`）**：传统实现会一次性生成 `[B, L, V]` FP32 Logits，成为单卡 16 GB T4 的主要显存瓶颈。分块实现将序列切成 `chunk_size=256` 小块逐块做 LM Head 线性投影与交叉熵，按全局有效非 `-100` token 数精确加权，将 Logits 显存压低约 **8×** 且与全量 CE 保持 `< 1e-5` 数学等价（含全掩码安全零损失护栏）。
-2. **融合 QKV + GQA + MemEff SDPA（`FusedGQAAttention`）**：将 Q/K/V 合并为单次 GEMM；在 T4 `sm_75` 上优先路由至 `SDPBackend.EFFICIENT_ATTENTION`（避免 `sm_80+` FlashAttention-2 缺失回退慢路径），推理阶段支持增量 KV Cache。
+1. **分块交叉熵（`chunked_cross_entropy`）**：将序列切成 `chunk_size=256` 小块逐块做 LM Head 投影与交叉熵，反向逐块重算，避免原先 autograd 将所有 vocabulary 激活保留到 backward。按全局有效非 `-100` token 数归一化；全掩码时 hidden 与 LM head 均有精确零梯度。单 logits 缓冲区理论尺寸在 `seq=1024` 为全量的 1/4（2048 为 1/8）；真实 CPU saved-tensor、损失及梯度对照验证该契约，非 CUDA 峰值显存实测。
+2. **融合 QKV + GQA + MemEff SDPA（`FusedGQAAttention`）**：将 Q/K/V 合并为单次 GEMM；T4 `sm_75` 允许 Efficient Attention 及必要的 Math fallback，其他设备沿用 PyTorch 默认路由。推理缓存仅保存压缩 KV 头，核对每层形状/设备/精度及跨层位置长度；训练未请求缓存时不返回它。Math fallback 的峰值 VRAM 未在 T4 实测。
 3. **融合 SwiGLU（`FusedSwiGLU`）与原生 RMSNorm（`FusedRMSNorm`）**：单次 `w_gate_up` 投影输出 `2 × intermediate_size`，`PyTorch >= 2.4` 自动走 `F.rms_norm`。
-4. **预缓存 RoPE（`RotaryEmbedding`）**：按需自动扩容的连续 `cos/sin` 缓存，避免每步重复计算。
+4. **预缓存 RoPE（`RotaryEmbedding`）**：保留 FP32 CPU 原始角度，按需自动扩容；重复调用复用当前设备/精度的非持久化缓冲区，不增加 checkpoint 键。缓存不在 inference_mode 下创建不可反向保存的 tensor。模型核对偶数 head dim、上下文长度和 labels 形状；packed 预训练需 `seq_len+1 <= max_position_embeddings`，SFT/benchmark 需 `seq_len <= max_position_embeddings`。批生成已结束的行仅用 EOS 填充并停止抽样，非法参数/无效 logits 明确拒绝，生成结束或失败均恢复调用前 train/eval 模式。
 5. **内置 `MemoryEfficientAdafactor` 与 CUDA `AdamW(fused=True)`**：在零外部 `bitsandbytes` 依赖下，支持 `513M` 无损 Fused AdamW 与 `1.07B` 低显存 Adafactor 全参训练；自动分离 `decay` / `no_decay` 参数组（不对 1D 归一化与偏置施加权重衰减）。
 
 ## 3. Colab T4 训练与古文聊天 SFT 引擎（`src/inkcat/trainer_t4.py`）

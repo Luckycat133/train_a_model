@@ -6,17 +6,21 @@ test suite keep running on Python 3.9-3.12 without torch installed.
 """
 from __future__ import annotations
 
+import contextlib
+import math
 from typing import Optional
 
 try:
     import torch
     from torch import nn
     import torch.nn.functional as F
+    from torch.utils.checkpoint import checkpoint
     _HAS_TORCH = True
 except Exception:  # torch not installed (CPU-only / stdlib environments)
     torch = None  # type: ignore[assignment]
     nn = None  # type: ignore[assignment]
     F = None  # type: ignore[assignment]
+    checkpoint = None  # type: ignore[assignment]
     _HAS_TORCH = False
 
 _TORCH_MODULE = nn.Module if _HAS_TORCH else object  # type: ignore[assignment]
@@ -75,6 +79,8 @@ class FusedRMSNorm(_TORCH_MODULE):
     FP32-upcast fast path on older releases."""
 
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        if not _HAS_TORCH:
+            raise RuntimeError("torch is required for FusedRMSNorm")
         super().__init__()
         self.eps = float(eps)
         self.weight = nn.Parameter(torch.ones(dim))
@@ -90,7 +96,7 @@ class FusedRMSNorm(_TORCH_MODULE):
         return (self.weight * hidden_states).to(input_dtype)
 
 
-class RotaryEmbedding:
+class RotaryEmbedding(_TORCH_MODULE):
     """Pre-computed contiguous cos/sin RoPE buffers.
 
     Buffers are auto-extended only when ``seq_len`` exceeds the cache, so
@@ -98,51 +104,87 @@ class RotaryEmbedding:
     """
 
     def __init__(self, head_dim: int, max_seq_len: int = 4096, base: float = 10000.0) -> None:
-        self.head_dim = int(head_dim)
-        self.max_seq_len = int(max_seq_len)
+        super().__init__()
+        if type(head_dim) is not int or head_dim <= 0 or head_dim % 2:
+            raise ValueError("RoPE head_dim must be a positive even integer")
+        if type(max_seq_len) is not int or max_seq_len <= 0:
+            raise ValueError("RoPE max_seq_len must be a positive integer")
+        if not math.isfinite(base) or base <= 0:
+            raise ValueError("RoPE base must be finite and positive")
+        self.head_dim = head_dim
+        self.max_seq_len = max_seq_len
         self.base = float(base)
         self.cos = None
         self.sin = None
         self._cached_len = 0
+        self._active_key = None
         if _HAS_TORCH:
+            # The CPU FP32 master preserves the original angle calculation;
+            # a single nonpersistent typed/device view moves with the model.
+            self.register_buffer("_active_cos", None, persistent=False)
+            self.register_buffer("_active_sin", None, persistent=False)
             self._build_cached(self.max_seq_len)
 
     def _build_cached(self, seq_len: int) -> None:
-        inv_freq = 1.0 / (
-            self.base
-            ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim)
-        )
-        t = torch.arange(seq_len, dtype=torch.float32)
-        freqs = torch.outer(t, inv_freq)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        self.cos = emb.cos().contiguous()
-        self.sin = emb.sin().contiguous()
+        # Inference-mode tensors cannot subsequently be saved by autograd.
+        # Cache values must work for eval -> train transitions on the same model.
+        with torch.inference_mode(False), torch.no_grad(), torch.autocast("cpu", enabled=False):
+            inv_freq = 1.0 / (
+                self.base
+                ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32, device="cpu") / self.head_dim)
+            )
+            t = torch.arange(seq_len, dtype=torch.float32, device="cpu")
+            freqs = torch.outer(t, inv_freq)
+            emb = torch.cat((freqs, freqs), dim=-1)
+            self.cos = emb.cos().contiguous()
+            self.sin = emb.sin().contiguous()
         self._cached_len = seq_len
+        self._active_cos = self._active_sin = None
+        self._active_key = None
 
     def get_cos_sin(self, seq_len: int, device=None, dtype=None) -> tuple:
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for RotaryEmbedding")
+        if type(seq_len) is not int or seq_len < 0:
+            raise ValueError("RoPE sequence length must be a non-negative integer")
         if dtype is None:
             dtype = torch.float32
-        target = max(int(seq_len), self._cached_len or self.max_seq_len)
+        if not dtype.is_floating_point:
+            raise ValueError("RoPE dtype must be floating point")
+        device = torch.device("cpu" if device is None else device)
+        if device.type == "cpu":
+            device = torch.device("cpu")
+        elif device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        target = max(seq_len, self._cached_len or self.max_seq_len)
         if self.cos is None or target > self._cached_len:
             self._build_cached(target)
-        cos = self.cos[: int(seq_len)]
-        sin = self.sin[: int(seq_len)]
-        if device is not None:
-            cos = cos.to(device=device)
-            sin = sin.to(device=device)
-        return cos.to(dtype=dtype), sin.to(dtype=dtype)
+        if device.type == "cpu" and dtype == torch.float32:
+            self._active_cos = self._active_sin = None
+            self._active_key = None
+            return self.cos[:seq_len], self.sin[:seq_len]
+        key = (device, dtype, self._cached_len)
+        if (self._active_key != key or self._active_cos is None
+                or self._active_cos.device != device or self._active_cos.dtype != dtype
+                or self._active_cos.is_inference() or self._active_sin.is_inference()):
+            with torch.inference_mode(False), torch.no_grad():
+                self._active_cos = self.cos.to(device=device, dtype=dtype)
+                self._active_sin = self.sin.to(device=device, dtype=dtype)
+            self._active_key = key
+        return self._active_cos[:seq_len], self._active_sin[:seq_len]
 
 
 def apply_rotary_emb(q, k, cos, sin):
     """Apply RoPE to queries/keys.
 
     ``q``/``k``: ``[B, H, T, D]``; ``cos``/``sin``: ``[T, D]`` full-dim
-    interleaved (matches :class:`RotaryEmbedding` buffers).
+    duplicated half frequencies (matches :class:`RotaryEmbedding` buffers).
     """
     if not _HAS_TORCH:
         raise RuntimeError("torch is required for apply_rotary_emb")
+    if (q.ndim != 4 or k.ndim != 4 or q.shape[0] != k.shape[0] or q.shape[2:] != k.shape[2:]
+            or q.shape[-1] % 2 or cos.shape != q.shape[2:] or sin.shape != cos.shape):
+        raise ValueError("RoPE query/key/frequency shapes must agree with an even head dimension")
     cos = cos.view(1, 1, cos.shape[0], cos.shape[1]).to(device=q.device, dtype=q.dtype)
     sin = sin.view(1, 1, sin.shape[0], sin.shape[1]).to(device=q.device, dtype=q.dtype)
 
@@ -163,6 +205,8 @@ class FusedSwiGLU(_TORCH_MODULE):
     """
 
     def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+        if not _HAS_TORCH:
+            raise RuntimeError("torch is required for FusedSwiGLU")
         super().__init__()
         self.w_gate_up = nn.Linear(hidden_size, 2 * intermediate_size, bias=False)
         self.w_down = nn.Linear(intermediate_size, hidden_size, bias=False)
@@ -175,6 +219,27 @@ class FusedSwiGLU(_TORCH_MODULE):
         return self.w_down(F.silu(gate) * up)
 
 
+def validate_kv_cache(past_key_values, *, batch: int, num_kv_heads: int, head_dim: int,
+                      device=None, dtype=None) -> int:
+    """Validate a compressed per-layer KV cache before using its positions."""
+    if past_key_values is None:
+        return 0
+    if not _HAS_TORCH:
+        raise RuntimeError("torch is required for KV cache validation")
+    if not isinstance(past_key_values, (tuple, list)) or len(past_key_values) != 2:
+        raise ValueError("KV cache must contain exactly one key and one value tensor")
+    key, value = past_key_values
+    if (not isinstance(key, torch.Tensor) or not isinstance(value, torch.Tensor)
+            or key.ndim != 4 or key.shape != value.shape or key.shape[0] != batch
+            or key.shape[1] != num_kv_heads or key.shape[-1] != head_dim):
+        raise ValueError("KV cache shape must be [batch, num_kv_heads, sequence, head_dim] for matching keys/values")
+    if key.device != value.device or (device is not None and key.device != device):
+        raise ValueError("KV cache device differs from its key/value or input device")
+    if key.dtype != value.dtype or (dtype is not None and key.dtype != dtype):
+        raise ValueError("KV cache dtype differs from its key/value or current projection dtype")
+    return key.shape[2]
+
+
 class FusedGQAAttention(_TORCH_MODULE):
     """Fused GQA attention: single QKV GEMM + RoPE + GQA KV expansion +
     ``F.scaled_dot_product_attention`` with ``SDPBackend.EFFICIENT_ATTENTION``
@@ -183,8 +248,13 @@ class FusedGQAAttention(_TORCH_MODULE):
     Optional KV cache for fast chat generation.
     """
 
-    def __init__(self, hidden_size: int, num_heads: int, num_kv_heads: int, dropout: float = 0.0) -> None:
+    def __init__(self, hidden_size: int, num_heads: int, num_kv_heads: int, dropout: float = 0.0,
+                 *, max_seq_len: int = 4096) -> None:
+        if not _HAS_TORCH:
+            raise RuntimeError("torch is required for FusedGQAAttention")
         super().__init__()
+        if any(type(value) is not int or value <= 0 for value in (hidden_size, num_heads, num_kv_heads)):
+            raise ValueError("attention dimensions/head counts must be positive integers")
         if hidden_size % num_heads != 0:
             raise ValueError("hidden_size must be divisible by num_heads")
         if num_heads % num_kv_heads != 0:
@@ -193,32 +263,42 @@ class FusedGQAAttention(_TORCH_MODULE):
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.head_dim = hidden_size // num_heads
+        if self.head_dim % 2:
+            raise ValueError("attention head dimension must be even for RoPE")
+        if not math.isfinite(dropout) or not 0 <= dropout <= 1:
+            raise ValueError("attention dropout must be finite and in [0, 1]")
         self.dropout = float(dropout)
         self.w_qkv = nn.Linear(
             hidden_size, (num_heads + 2 * num_kv_heads) * self.head_dim, bias=False
         )
         self.o_proj = nn.Linear(hidden_size, hidden_size, bias=False)
-        self.rotary = RotaryEmbedding(self.head_dim)
-        self._sdpa_backend = None
+        self.rotary = RotaryEmbedding(self.head_dim, max_seq_len=max_seq_len)
+        self._sdpa_backends = None
         self._sdpa_kernel_fn = None
-        if _HAS_TORCH:
-            try:
-                # PyTorch >= 2.14 moved ``sdpa_kernel``/``SDPBackend`` out of
-                # ``torch.backends.cuda`` into ``torch.nn.attention``.
-                from torch.nn.attention import SDPBackend, sdpa_kernel  # noqa: WPS440
-            except Exception:
-                try:
-                    from torch.backends.cuda import SDPBackend, sdpa_kernel  # noqa: WPS440
-                except Exception:
-                    SDPBackend = None  # type: ignore[assignment]
-                    sdpa_kernel = None  # type: ignore[assignment]
-            if SDPBackend is not None and sdpa_kernel is not None:
-                self._sdpa_backend = SDPBackend.EFFICIENT_ATTENTION
-                self._sdpa_kernel_fn = sdpa_kernel
+        self._legacy_sdpa_kernel = None
+        try:
+            from torch.nn.attention import SDPBackend, sdpa_kernel
+        except ImportError:
+            # PyTorch 2.1 exposed the older plural-flag context manager.
+            self._legacy_sdpa_kernel = getattr(torch.backends.cuda, "sdp_kernel", None)
+        else:
+            self._sdpa_backends = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+            self._sdpa_kernel_fn = sdpa_kernel
+
+    def _attention_context(self, query):
+        if not query.is_cuda or torch.cuda.get_device_capability(query.device) != (7, 5):
+            return contextlib.nullcontext()
+        if self._sdpa_kernel_fn is not None:
+            return self._sdpa_kernel_fn(self._sdpa_backends)
+        if self._legacy_sdpa_kernel is not None:
+            return self._legacy_sdpa_kernel(enable_flash=False, enable_math=True, enable_mem_efficient=True)
+        return contextlib.nullcontext()
 
     def forward(self, hidden_states, causal: bool = True, past_key_values=None, use_cache: bool = False):
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for FusedGQAAttention")
+        if hidden_states.ndim != 3 or hidden_states.shape[-1] != self.hidden_size:
+            raise ValueError("attention hidden states must have shape [batch, sequence, hidden_size]")
         bsz, tgt_len, _ = hidden_states.shape
         qkv = self.w_qkv(hidden_states)
         q_len = self.num_heads * self.head_dim
@@ -228,9 +308,10 @@ class FusedGQAAttention(_TORCH_MODULE):
         k = k.view(bsz, tgt_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
         v = v.view(bsz, tgt_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
-        past_len = past_key_values[0].shape[2] if past_key_values is not None else 0
+        past_len = validate_kv_cache(past_key_values, batch=bsz, num_kv_heads=self.num_kv_heads,
+                                     head_dim=self.head_dim, device=k.device, dtype=k.dtype)
         total_len = past_len + tgt_len
-        cos, sin = self.rotary.get_cos_sin(total_len, device=q.device, dtype=torch.float32)
+        cos, sin = self.rotary.get_cos_sin(total_len, device=q.device, dtype=q.dtype)
         pos_cos = cos[past_len:total_len]
         pos_sin = sin[past_len:total_len]
         q, k = apply_rotary_emb(q, k, pos_cos, pos_sin)
@@ -238,7 +319,7 @@ class FusedGQAAttention(_TORCH_MODULE):
         if past_key_values is not None:
             k = torch.cat([past_key_values[0], k], dim=2)
             v = torch.cat([past_key_values[1], v], dim=2)
-        present_key_values = (k, v)
+        present_key_values = (k, v) if use_cache else None
 
         if self.num_kv_heads != self.num_heads:
             expand = self.num_heads // self.num_kv_heads
@@ -263,21 +344,7 @@ class FusedGQAAttention(_TORCH_MODULE):
             attn_mask = key_pos[None, :] <= past_len + query_pos[:, None]
             use_is_causal = False
 
-        if (
-            q.is_cuda
-            and self._sdpa_backend is not None
-            and self._sdpa_kernel_fn is not None
-        ):
-            with self._sdpa_kernel_fn(self._sdpa_backend):
-                attn_out = F.scaled_dot_product_attention(
-                    q,
-                    k,
-                    v,
-                    attn_mask=attn_mask,
-                    dropout_p=dropout_p,
-                    is_causal=use_is_causal,
-                )
-        else:
+        with self._attention_context(q):
             attn_out = F.scaled_dot_product_attention(
                 q,
                 k,
@@ -291,6 +358,12 @@ class FusedGQAAttention(_TORCH_MODULE):
         return attn_out, present_key_values
 
 
+def _projected_ce_sum(hidden, weight, targets, ignore_index: int):
+    logits = hidden @ weight.T
+    return F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets,
+                           reduction="sum", ignore_index=ignore_index)
+
+
 def chunked_cross_entropy(hidden_states, lm_head_weight, labels, *, chunk_size: int = 256, ignore_index: int = -100):
     """Lossless sequence-chunked LM-head cross-entropy.
 
@@ -299,34 +372,44 @@ def chunked_cross_entropy(hidden_states, lm_head_weight, labels, *, chunk_size: 
     ``F.cross_entropy(lm_head(hidden_states[:, :-1]), labels[:, 1:])`` to
     well under 1e-5 in both value and gradients while never materializing the
     full ``[B, L, V]`` logits buffer (only ``[B, chunk_size, V]`` at a time).
+    Under autograd each projection+CE chunk is rematerialized during backward:
+    a Python chunk loop alone would retain every log-softmax activation until
+    backward, defeating the intended memory bound.
 
     An all-ignored batch returns a ``0.0`` tensor attached to the graph
     (finite, no ``NaN``).
     """
     if not _HAS_TORCH:
         raise RuntimeError("torch is required for chunked_cross_entropy")
+    if hidden_states.ndim != 3 or lm_head_weight.ndim != 2 or hidden_states.shape[-1] != lm_head_weight.shape[-1]:
+        raise ValueError("cross-entropy hidden states and LM-head weight shapes are incompatible")
+    if labels.ndim != 2 or labels.shape != hidden_states.shape[:2]:
+        raise ValueError("cross-entropy labels shape must match hidden batch/sequence dimensions")
+    if labels.dtype != torch.long:
+        raise ValueError("cross-entropy labels must have torch.long dtype")
+    if type(chunk_size) is not int or chunk_size <= 0:
+        raise ValueError("chunk_size must be a positive integer")
+    if type(ignore_index) is not int:
+        raise ValueError("ignore_index must be an integer")
     shifted_hidden = hidden_states[:, :-1, :].contiguous()
     shifted_labels = labels[:, 1:].contiguous()
     _batch_size, seq_len, _dim = shifted_hidden.shape
-    chunk_size = max(1, int(chunk_size))
+    total_valid = int((shifted_labels != ignore_index).sum().item())
+    if total_valid == 0:
+        # Empty slices produce a graph-connected exact zero for both inputs,
+        # without scanning/adding the entire vocabulary matrix.
+        return shifted_hidden[:, :0, :].sum() + lm_head_weight[:0, :].sum()
+    rematerialize = torch.is_grad_enabled() and (hidden_states.requires_grad or lm_head_weight.requires_grad)
     total_sum = None
-    total_valid = 0
     for start in range(0, seq_len, chunk_size):
         h_chunk = shifted_hidden[:, start:start + chunk_size, :]
         l_chunk = shifted_labels[:, start:start + chunk_size].reshape(-1)
-        logits = h_chunk @ lm_head_weight.T
-        chunk_loss = F.cross_entropy(
-            logits.reshape(-1, logits.shape[-1]),
-            l_chunk,
-            reduction="none",
-            ignore_index=ignore_index,
-        )
-        valid = int((l_chunk != ignore_index).sum().item())
-        total_valid += valid
-        chunk_sum = chunk_loss.sum()
+        if rematerialize:
+            chunk_sum = checkpoint(_projected_ce_sum, h_chunk, lm_head_weight, l_chunk, ignore_index,
+                                   use_reentrant=False, preserve_rng_state=False)
+        else:
+            chunk_sum = _projected_ce_sum(h_chunk, lm_head_weight, l_chunk, ignore_index)
         total_sum = chunk_sum if total_sum is None else total_sum + chunk_sum
-    if total_valid == 0:
-        return shifted_hidden.sum() * 0.0
     return total_sum / total_valid
 
 

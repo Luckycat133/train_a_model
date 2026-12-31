@@ -26,7 +26,7 @@
 
 `src/inkcat/kernels.py`、`src/inkcat/model.py` 与 `src/inkcat/trainer_t4.py` 针对 T4（无 BF16、无 FlashAttention-2 `sm_80+`、15 GiB 有效显存）落地了全套无损优化，同时通过延迟导入 `torch` 保持 CLI 与纯标准库测试零第三方依赖：
 
-1. **分块交叉熵（`chunked_cross_entropy`）**：按序列分块（默认 `chunk_size=256`）计算 LM Head 投影与交叉熵，绝不物化完整 `[B, L, V]` FP32 Logits，将 Logits 峰值显存压低约 **8×**，且损失与梯度与全量 CE 数学等价（CI 实测 `< 1e-5`）。
+1. **分块交叉熵（`chunked_cross_entropy`）**：按序列分块（默认 `chunk_size=256`）计算 LM Head 投影与交叉熵，反向传播逐块重算，不让所有 vocabulary 激活同时保留到 backward。单 logits 缓冲区的理论尺寸在 `seq=1024` 为全量的 **1/4**（`seq=2048` 为 **1/8**）；损失与梯度等价通过真实 CPU PyTorch 验证，CUDA 峰值显存仍需实测。
 2. **融合 QKV + GQA + MemEff SDPA（`FusedGQAAttention`）**：单次 `w_qkv` GEMM 提升 `sm_75` Tensor Core 利用率，搭配 6:1 / 8:1 GQA 与 `SDPBackend.EFFICIENT_ATTENTION` 避免 `O(L²)` 注意力矩阵落显存，并支持增量 KV Cache 聊天解码。
 3. **融合 SwiGLU（`FusedSwiGLU`）与原生 RMSNorm（`FusedRMSNorm`）**：合并 `gate`/`up` 投影为单次 GEMM，PyTorch ≥ 2.4 自动走 `F.rms_norm`，全维度按 64/128/256 对齐。
 4. **预缓存 RoPE（`RotaryEmbedding`）**：复用连续 `cos/sin` 缓存，消除每步三角函数重算。

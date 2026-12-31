@@ -169,9 +169,8 @@ _OPTIMIZER_STATE_BYTES = {"adamw": 8, "adamw8bit": 2, "adafactor": 1, "sgd": 4}
 # Optimizers that additionally keep a FP32 master copy under fp16/bf16.
 _FP16_MASTER_OPTIMIZERS = {"adamw", "adamw8bit", "adafactor"}
 _BYTES_PER_GB = 1024 ** 3
-# Sequence-chunked cross-entropy never materializes logits beyond this many
-# sequence positions per chunk on Tesla T4 (8x logits-VRAM reduction at
-# seq_len=1024 vs the full logits buffer).
+# Sequence-chunked CE uses one rematerialized logits chunk at a time:
+# the theoretical single-buffer ratio at seq_len=1024 is 4x, not 8x.
 _CHUNKED_CE_CHUNK_SEQ_LEN = 256
 
 
@@ -208,8 +207,9 @@ def estimate_training_memory_gb(
 
     When ``chunked_ce`` is true the LM-head logits buffer is
     ``batch_size * min(seq_len, 256) * vocab_size * 4`` instead of the full
-    ``batch_size * seq_len * vocab_size * 4`` (an 8x logits VRAM reduction at
-    ``seq_len=1024`` on T4).
+    ``batch_size * seq_len * vocab_size * 4`` (a theoretical 4x single-logits-
+    buffer ratio at ``seq_len=1024``, 8x at 2048). These are shape estimates,
+    not measured peak CUDA allocation.
     """
     if not isinstance(spec, ModelSpec):
         raise TypeError("spec must be a ModelSpec instance")

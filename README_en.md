@@ -14,7 +14,7 @@
 
 ## Targeted Tesla T4 (`sm_75`) Optimizations
 
-- **Lossless Chunked Cross-Entropy (`chunked_cross_entropy`)**: avoids materializing full `[B, L, V]` FP32 logits (~8× logits VRAM savings, `< 1e-5` loss & gradient equivalence verified in PyTorch CPU CI).
+- **Lossless Chunked Cross-Entropy (`chunked_cross_entropy`)**: rematerializes each projection/CE chunk during backward instead of retaining every vocabulary activation. A 256-position chunk gives a theoretical 4× single-logits-buffer ratio at sequence length 1024 (8× at 2048); loss/gradient equivalence is tested on real CPU PyTorch, not a measured CUDA peak-VRAM claim.
 - **Fused QKV + GQA + MemEff SDPA (`FusedGQAAttention`)**: single QKV GEMM, 6:1/8:1 GQA, `SDPBackend.EFFICIENT_ATTENTION` preference on `sm_75`, and KV-cached chat decoding.
 - **Fused SwiGLU (`FusedSwiGLU`), Fused RMSNorm (`FusedRMSNorm`), and Cached RoPE (`RotaryEmbedding`)**: 64/128/256-aligned dimensions for Turing Tensor Cores.
 - **Memory-Efficient Optimizers (`build_t4_optimizer`)**: CUDA `AdamW(fused=True)` for `513M` (~`7.91 GB` peak VRAM on T4) and built-in zero-dependency `MemoryEfficientAdafactor` for `1.07B` (~`9.19 GB` peak VRAM on T4).
