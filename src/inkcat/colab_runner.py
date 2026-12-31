@@ -28,7 +28,7 @@ import tempfile
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 try:
     import torch  # type: ignore[import-not-found]
@@ -58,7 +58,7 @@ _ALIAS_SOURCES = {
 }
 
 # Special tokens (from inkcat.chat_template, plus <|system|>) registered into
-# free ids starting at len(base_vocab), in this deterministic order.
+# free ids starting at the number of distinct base IDs, in this order.
 _REGISTER_TOKENS = (
     "<|user|>",
     "<|assistant|>",
@@ -101,6 +101,18 @@ def _cuda_amp_ctx(device: str):
 # Pure-stdlib layer
 # ---------------------------------------------------------------------------
 
+def _unique_vocab_entries(pairs: Iterable[tuple[str, Any]]) -> dict[str, Any]:
+    """Keep duplicate JSON object keys and list tokens from silently replacing IDs."""
+    entries: dict[str, Any] = {}
+    for token, value in pairs:
+        if not isinstance(token, str) or not token:
+            raise ValueError("vocab token must be a nonempty string")
+        if token in entries:
+            raise ValueError(f"duplicate vocab token or key: {token!r}")
+        entries[token] = value
+    return entries
+
+
 class UnicodeCharTokenizer:
     """Character-level tokenizer with a Unicode NFC vocabulary.
 
@@ -109,11 +121,11 @@ class UnicodeCharTokenizer:
         {"type": "unicode_character", "vocab": {token: id} | [token, ...],
          "normalization": "NFC"}
 
-    Base ids (``<pad>``, ``<|unk|>``, ``<bos>``, ``<eos>``) are preserved from
-    the file; ``<|pad|>``/``<|unk|>``/``<|bos|>``/``<|eos|>`` alias them.
+    Base ids (``<pad>``, ``<unk>``, ``<bos>``, ``<eos>``) are required and preserved
+    from the file. Their ``<|...|>`` aliases are also accepted as input.
     Remaining special tokens from :data:`inkcat.chat_template.SPECIAL_TOKENS`
-    (plus ``<|system|>``) are registered into free ids starting at
-    ``len(base_vocab)``.
+    (plus ``<|system|>``) are registered into free ids starting at the number
+    of distinct base IDs.
     """
 
     def __init__(
@@ -128,6 +140,10 @@ class UnicodeCharTokenizer:
     ) -> None:
         self._vocab = dict(vocab)
         self._id_to_token = {tid: token for token, tid in self._vocab.items()}
+        # Keep decode deterministic when a file includes both spellings.
+        for alias in _ALIAS_SOURCES:
+            if alias in self._vocab:
+                self._id_to_token[self._vocab[alias]] = alias
         self.unk_id = int(unk_id)
         self.pad_id = int(pad_id)
         self.bos_id = int(bos_id)
@@ -151,66 +167,64 @@ class UnicodeCharTokenizer:
         cls, path: Path | str, *, target_vocab_size: int = DEFAULT_TARGET_VOCAB_SIZE
     ) -> "UnicodeCharTokenizer":
         path = Path(path)
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_vocab_entries)
         if not isinstance(data, dict):
             raise ValueError(f"vocab JSON must be an object, got {type(data).__name__}")
         if data.get("type") != "unicode_character":
             raise ValueError(f"unsupported vocab type: {data.get('type')!r}")
         raw_vocab = data.get("vocab")
         if isinstance(raw_vocab, dict):
-            base_vocab: dict[str, int] = {str(k): int(v) for k, v in raw_vocab.items()}
+            base_vocab: dict[str, int] = raw_vocab
         elif isinstance(raw_vocab, list):
-            base_vocab = {str(token): idx for idx, token in enumerate(raw_vocab)}
+            base_vocab = _unique_vocab_entries((token, idx) for idx, token in enumerate(raw_vocab))
         else:
             raise ValueError('vocab JSON must contain "vocab" as an object or array')
 
         target_vocab_size = int(target_vocab_size)
-        used_ids: set[int] = set()
+        used_ids: dict[int, str] = {}
         for token, tid in base_vocab.items():
+            if type(tid) is not int:
+                raise ValueError(f"vocab id for {token!r} must be an integer")
             if tid < 0 or tid >= target_vocab_size:
                 raise ValueError(
                     f"vocab id {tid} for {token!r} is outside [0, {target_vocab_size})"
                 )
-            if tid in used_ids:
+            source = _ALIAS_SOURCES.get(token, token)
+            if tid in used_ids and used_ids[tid] != source:
                 raise ValueError(f"duplicate vocab id {tid} for {token!r}")
-            used_ids.add(tid)
+            used_ids[tid] = source
 
         vocab: dict[str, int] = dict(base_vocab)
 
         # Aliases share base ids; they do not consume new ids.
         for alias, source in _ALIAS_SOURCES.items():
-            if alias not in vocab and source in vocab:
+            if source in vocab:
+                if alias in vocab and vocab[alias] != vocab[source]:
+                    raise ValueError(f"conflicting vocab ids for {source!r} and {alias!r}")
                 vocab[alias] = vocab[source]
+            elif alias not in vocab:
+                raise ValueError(f"missing required vocab token {source!r} or {alias!r}")
 
-        pad_id = int(vocab.get("<pad>", 0))
-        unk_id = int(vocab.get("<unk>", vocab.get("<|unk|>", 1)))
-        bos_id = int(vocab.get("<bos>", 2))
-        eos_id = int(vocab.get("<eos>", 3))
+        pad_id = vocab["<|pad|>"]
+        unk_id = vocab["<|unk|>"]
+        bos_id = vocab["<|bos|>"]
+        eos_id = vocab["<|eos|>"]
 
-        # Register remaining special tokens into free ids starting at
-        # len(base_vocab); aliases intentionally share base ids.  Non-dense base
-        # ids are skipped over deterministically.
-        assigned_ids: set[int] = set(base_vocab.values())
-        registered_ids: set[int] = set()
-        next_id = len(base_vocab)
+        # Skip occupied sparse IDs. An explicit alias pair counts as one slot.
+        next_id = len(used_ids)
         for token in _REGISTER_TOKENS:
             if token in vocab:
                 continue
-            while next_id in assigned_ids:
+            while next_id in used_ids:
                 next_id += 1
             if next_id >= target_vocab_size:
                 raise ValueError(
                     f"target_vocab_size {target_vocab_size} too small to register {token!r}"
                 )
             vocab[token] = next_id
-            assigned_ids.add(next_id)
-            registered_ids.add(next_id)
             next_id += 1
 
-        if any(tid >= target_vocab_size for tid in assigned_ids):
-            raise ValueError(f"vocab id {max(assigned_ids)} >= target_vocab_size {target_vocab_size}")
-
-        special_ids = {pad_id, unk_id, bos_id, eos_id} | registered_ids
+        special_ids = {pad_id, unk_id, bos_id, eos_id} | {vocab[t] for t in _REGISTER_TOKENS}
         return cls(vocab, unk_id=unk_id, pad_id=pad_id, bos_id=bos_id, eos_id=eos_id,
                    special_ids=special_ids)
 
@@ -280,7 +294,8 @@ class PackedTokenWindowIndex:
     the last ``val_windows`` windows are held out for validation; train windows
     are deterministically permuted with ``seed``.  Reads touch only
     ``(seq_len + 1) * 2`` bytes per window (``seek`` + ``read`` +
-    ``array("H")``), so RAM stays O(1).
+    ``array("H")``). When ``vocab_size`` is given, each read checks every token
+    including the final target before it can reach the model.
     """
 
     def __init__(
@@ -290,11 +305,19 @@ class PackedTokenWindowIndex:
         *,
         val_windows: int = 0,
         seed: int = DEFAULT_SEED,
+        vocab_size: Optional[int] = None,
     ) -> None:
         self.train_bin = Path(train_bin)
         self.seq_len = int(seq_len)
+        if self.seq_len <= 0:
+            raise ValueError("seq_len must be positive")
+        if vocab_size is not None and vocab_size <= 0:
+            raise ValueError("vocab_size must be positive")
+        self.vocab_size = vocab_size
         self.window_tokens = self.seq_len + 1
         file_size = self.train_bin.stat().st_size
+        if file_size % 2:
+            raise ValueError(f"truncated uint16 token in {self.train_bin}: {file_size} bytes")
         self.total_tokens = file_size // 2
         self.num_windows = self.total_tokens // self.window_tokens
         val_windows = int(val_windows)
@@ -337,6 +360,10 @@ class PackedTokenWindowIndex:
         if sys.byteorder != "little":
             tokens.byteswap()
         token_list = tokens.tolist()
+        if self.vocab_size is not None:
+            largest = max(token_list)
+            if largest >= self.vocab_size:
+                raise ValueError(f"window {window_idx}: token id {largest} outside [0, {self.vocab_size})")
         return token_list[:-1], token_list[1:]
 
     def val_window_id(self, val_idx: int) -> int:
@@ -618,6 +645,14 @@ def run_benchmark_entries(
     return {"device": device, "num_entries": len(results), "results": results}
 
 
+def _validate_training_batch(micro_batch: int, grad_accum: int) -> None:
+    # An empty accumulation range would spin forever without advancing step.
+    if grad_accum <= 0:
+        raise ValueError("--grad-accum must be positive")
+    if micro_batch <= 0:
+        raise ValueError("--micro-batch must be positive")
+
+
 def run_pretrain(
     spec: ModelSpec,
     *,
@@ -644,6 +679,16 @@ def run_pretrain(
     device: str = "auto",
 ) -> dict:
     """Run (or resume) a pretraining session on a packed ``train.bin`` file."""
+    _validate_training_batch(micro_batch, grad_accum)
+    index = PackedTokenWindowIndex(
+        train_bin, seq_len=seq_len, val_windows=val_windows, seed=int(seed), vocab_size=spec.vocab_size
+    )
+    if not index.num_train_windows:
+        raise ValueError("no train windows available after validation split")
+    tokenizer: Optional[UnicodeCharTokenizer] = None
+    if tokenizer_path is not None:
+        tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path, target_vocab_size=spec.vocab_size)
+
     _require_torch()
     import torch  # noqa: F401
 
@@ -651,7 +696,6 @@ def run_pretrain(
 
     torch.manual_seed(int(seed))
     device = _resolve_device(device)
-    train_bin = Path(train_bin)
     checkpoint_dir = Path(checkpoint_dir)
     status_file = Path(status_file)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -694,14 +738,6 @@ def run_pretrain(
         window_cursor = int(meta.get("window_cursor", step))
         tokens_seen = int(meta.get("tokens_seen", 0))
         latest_checkpoint = latest
-
-    index = PackedTokenWindowIndex(
-        train_bin, seq_len=seq_len, val_windows=val_windows, seed=int(seed)
-    )
-
-    tokenizer: Optional[UnicodeCharTokenizer] = None
-    if tokenizer_path is not None:
-        tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path)
 
     target = (
         max_steps
@@ -901,6 +937,11 @@ def run_sft(
     device: str = "auto",
 ) -> dict:
     """Run (or resume) a Classical Chinese SFT session on JSONL chat data."""
+    _validate_training_batch(micro_batch, grad_accum)
+    if seq_len < 2:
+        raise ValueError("--seq-len must be at least 2 for next-token SFT")
+    tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path, target_vocab_size=spec.vocab_size)
+
     _require_torch()
     import torch  # noqa: F401
 
@@ -910,14 +951,11 @@ def run_sft(
     device = _resolve_device(device)
     train_jsonl = Path(train_jsonl)
     val_jsonl = Path(val_jsonl) if val_jsonl is not None else None
-    tokenizer_path = Path(tokenizer_path)
     init_checkpoint = Path(init_checkpoint) if init_checkpoint is not None else None
     checkpoint_dir = Path(checkpoint_dir)
     status_file = Path(status_file)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     status_file.parent.mkdir(parents=True, exist_ok=True)
-
-    tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path)
 
     def encode_messages(messages: list[dict[str, str]]) -> dict[str, Any]:
         return tokenizer.encode_chat(
@@ -1175,18 +1213,19 @@ def run_eval_chat(
     device: str = "auto",
 ) -> dict[str, Any]:
     """Evaluate a checkpoint on Classical Chat prompts using KV-cached generation."""
+    if preset not in MODEL_PRESETS:
+        raise KeyError(f"unknown model preset: {preset!r}")
+    spec = MODEL_PRESETS[preset]
+    tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path, target_vocab_size=spec.vocab_size)
+
     _require_torch()
     import torch  # noqa: F401
 
     from .model import InkcatForCausalLM
 
-    if preset not in MODEL_PRESETS:
-        raise KeyError(f"unknown model preset: {preset!r}")
-    spec = MODEL_PRESETS[preset]
     resolved_device = _resolve_device(device)
     torch.manual_seed(int(seed))
 
-    tokenizer = UnicodeCharTokenizer.from_file(Path(tokenizer_path))
     model = InkcatForCausalLM(spec).to(resolved_device)
     payload = torch.load(Path(checkpoint), map_location=resolved_device, weights_only=True)
     state_dict = payload["model_state_dict"] if isinstance(payload, dict) and "model_state_dict" in payload else payload
@@ -1600,7 +1639,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
             print(json.dumps(result, indent=2, ensure_ascii=False))
             return 0
-    except RuntimeError as exc:
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     parser.print_help(sys.stderr)

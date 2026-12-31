@@ -133,6 +133,58 @@ def test_tokenizer_encode_special_tokens_kept_intact(tmp_path: Path) -> None:
     assert tok.decode(ids) == "a<|user|>b"
 
 
+def test_tokenizer_preserves_custom_control_ids_and_skips_predeclared_roles(tmp_path: Path) -> None:
+    tokens = ["春", "风", "秋", "月", "<|pad|>", "<|unk|>", "<|bos|>", "<|eos|>",
+              "<|user|>", "<|assistant|>", "<|system|>"]
+    tok = UnicodeCharTokenizer.from_file(_write_vocab(tmp_path, tokens))
+    assert (tok.pad_id, tok.unk_id, tok.bos_id, tok.eos_id) == (4, 5, 6, 7)
+    assert tok.encode("<|eos|>") == [tok.eos_id]
+    ids = tok.encode("<|system|><|user|>春风<|assistant|>秋月<|eos|>")
+    assert tok.decode(ids, skip_special=True) == "春风秋月"
+    assert tok.decode(ids) == "<|system|><|user|>春风<|assistant|>秋月<|eos|>"
+
+
+def test_tokenizer_explicit_aliases_share_only_their_own_slot(tmp_path: Path) -> None:
+    base = {"<pad>": 0, "<unk>": 1, "<bos>": 2, "<eos>": 3, "春": 4}
+    tok = UnicodeCharTokenizer.from_file(_write_vocab(tmp_path, base), target_vocab_size=17)
+    aliases = {"<|eos|>": 3, "<|bos|>": 2, "<|unk|>": 1, "<|pad|>": 0}
+    explicit = UnicodeCharTokenizer.from_file(_write_vocab(tmp_path, {**aliases, **base}), target_vocab_size=17)
+    assert explicit.vocab == tok.vocab
+    assert explicit.decode([3]) == "<|eos|>"
+    with pytest.raises(ValueError, match="duplicate vocab id"):
+        UnicodeCharTokenizer.from_file(_write_vocab(tmp_path, {**base, "秋": 3}))
+    with pytest.raises(ValueError, match="too small"):
+        UnicodeCharTokenizer.from_file(_write_vocab(tmp_path, base), target_vocab_size=16)
+
+
+@pytest.mark.parametrize("invalid", [4.7, True, "4", None])
+def test_tokenizer_does_not_coerce_invalid_ids(tmp_path: Path, invalid) -> None:
+    vocab = {"<pad>": 0, "<unk>": 1, "<bos>": 2, "<eos>": 3, "春": invalid}
+    with pytest.raises(ValueError, match="integer"):
+        UnicodeCharTokenizer.from_file(_write_vocab(tmp_path, vocab))
+
+
+@pytest.mark.parametrize(("tokens", "message"), [
+    (["春", "风", "秋", "月"], "missing"),
+    (["<pad>", "<unk>", "<bos>", "<eos>", "<|eos|>"], "conflicting"),
+    (["<pad>", "<unk>", "<bos>", "<eos>", "春", "春"], "duplicate"),
+    (["<pad>", "<unk>", "<bos>", "<eos>", None], "token"),
+])
+def test_tokenizer_rejects_ambiguous_vocab_lists(tmp_path: Path, tokens, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        UnicodeCharTokenizer.from_file(_write_vocab(tmp_path, tokens))
+
+
+def test_tokenizer_rejects_duplicate_json_keys(tmp_path: Path) -> None:
+    path = tmp_path / "vocab.json"
+    path.write_text(
+        '{"type":"unicode_character","vocab":{"<pad>":0,"<unk>":1,"<bos>":2,"<eos>":3,"春":4,"春":5}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        UnicodeCharTokenizer.from_file(path)
+
+
 def test_tokenizer_encode_chat_prompt_masking(tmp_path: Path) -> None:
     base_vocab = {"<pad>": 0, "<unk>": 1, "<bos>": 2, "<eos>": 3}
     for i, ch in enumerate("你好也吗，。"):
@@ -247,6 +299,25 @@ def test_packed_window_index_exact_reads_and_val_split(tmp_path: Path) -> None:
         index.val_window_id(1)
 
 
+def test_packed_windows_validate_stream_and_last_target(tmp_path: Path) -> None:
+    path = _make_train_bin(tmp_path, seq_len=2, num_windows=2)
+    for seq_len in (0, -1):
+        with pytest.raises(ValueError, match="seq_len"):
+            PackedTokenWindowIndex(path, seq_len)
+    with pytest.raises(ValueError, match="vocab_size"):
+        PackedTokenWindowIndex(path, 2, vocab_size=0)
+    index = PackedTokenWindowIndex(path, seq_len=2, vocab_size=5, val_windows=1)
+    assert index.read_window(0) == ([0, 1], [1, 2])
+    with pytest.raises(ValueError, match="window 1.*token id 5"):
+        index.read_window(index.val_window_id(0))
+    # A leftover whole token is valid; half a uint16 is corruption.
+    path.write_bytes(path.read_bytes() + b"\x00\x00")
+    assert PackedTokenWindowIndex(path, 2).num_windows == 2
+    path.write_bytes(path.read_bytes() + b"\x00")
+    with pytest.raises(ValueError, match="uint16"):
+        PackedTokenWindowIndex(path, 2)
+
+
 def test_packed_window_index_deterministic_shuffle_and_epoch_wrap(tmp_path: Path) -> None:
     seq_len = 2
     path = _make_train_bin(tmp_path, seq_len=seq_len, num_windows=6)
@@ -335,6 +406,51 @@ def test_cli_subcommand_help_exits_zero() -> None:
 
 def test_cli_no_command_exits_error() -> None:
     assert main([]) == 2
+
+
+@pytest.mark.parametrize("command", ["pretrain", "sft"])
+@pytest.mark.parametrize(("option", "value"), [("--grad-accum", "0"), ("--grad-accum", "-1"), ("--micro-batch", "0")])
+def test_training_rejects_nonprogressing_batches_before_torch(
+    tmp_path: Path, monkeypatch, capsys, command: str, option: str, value: str
+) -> None:
+    monkeypatch.setattr("inkcat.colab_runner._require_torch", lambda: pytest.fail("reached torch"))
+    inputs = ["--train-bin", "unused"] if command == "pretrain" else [
+        "--train-jsonl", "unused", "--tokenizer-path", "unused"
+    ]
+    assert main([command, *inputs, option, value, "--checkpoint-dir", str(tmp_path / "checkpoints"),
+                 "--status-file", str(tmp_path / "status.json")]) == 2
+    assert option in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+def test_cli_rejects_empty_train_split_and_unusable_sft_length(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setattr("inkcat.colab_runner._require_torch", lambda: pytest.fail("reached torch"))
+    outputs = ["--checkpoint-dir", str(tmp_path / "checkpoints"), "--status-file", str(tmp_path / "status.json")]
+    path = _make_train_bin(tmp_path, seq_len=2, num_windows=1)
+    assert main(["pretrain", "--train-bin", str(path), "--seq-len", "2", "--val-windows", "1", *outputs]) == 2
+    assert "no train windows" in capsys.readouterr().err
+    assert main(["sft", "--train-jsonl", "unused", "--tokenizer-path", "unused", "--seq-len", "1", *outputs]) == 2
+    assert "--seq-len" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("command", ["pretrain", "sft", "eval-chat"])
+def test_cli_checks_vocab_against_selected_model_before_torch(tmp_path: Path, monkeypatch, capsys, command: str) -> None:
+    monkeypatch.setattr("inkcat.colab_runner._require_torch", lambda: pytest.fail("reached torch"))
+    vocab = {"<pad>": 0, "<unk>": 1, "<bos>": 2, "<eos>": 3, "春": 65536}
+    args = [command, "--tokenizer-path", str(_write_vocab(tmp_path, vocab)), "--preset", "inkcat-0.2-3b"]
+    if command == "eval-chat":
+        args.extend(["--checkpoint", "unused"])
+    else:
+        args.extend(["--checkpoint-dir", str(tmp_path / "checkpoints"), "--status-file", str(tmp_path / "status.json")])
+        if command == "pretrain":
+            args.extend(["--train-bin", str(_make_train_bin(tmp_path, 2, 2)), "--seq-len", "2", "--val-windows", "1"])
+        else:
+            args.extend(["--train-jsonl", "unused"])
+    assert main(args) == 2
+    assert "[0, 65536)" in capsys.readouterr().err
+    assert not (tmp_path / "checkpoints").exists()
+    assert not (tmp_path / "status.json").exists()
 
 
 def test_cli_benchmark_presets_invalid() -> None:
