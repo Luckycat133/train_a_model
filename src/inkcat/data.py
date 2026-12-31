@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, List, Optional
@@ -52,11 +53,24 @@ def _finite_float(value: str) -> float:
     return number
 
 
+def _unique_json_object(pairs: list) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def parse_strict_json(line: str) -> Any:
+    """Decode one JSON value without silently accepting shadowed fields or NaN."""
+    return json.loads(line, parse_constant=_reject_non_finite_constant,
+                      parse_float=_finite_float, object_pairs_hook=_unique_json_object)
+
+
 def _parse_line(line: str, lineno: int) -> Any:
     try:
-        return json.loads(
-            line, parse_constant=_reject_non_finite_constant, parse_float=_finite_float
-        )
+        return parse_strict_json(line)
     except json.JSONDecodeError as exc:
         raise ValueError(f"line {lineno}: invalid JSON: {exc}") from exc
     except ValueError as exc:
@@ -90,12 +104,12 @@ def _require_unchanged_source(input_path: Path, source_stat: os.stat_result) -> 
         raise ValueError("input changed during dataset audit")
 
 
-def _hashing_lines(handle: BinaryIO, digest: Any) -> Iterator[str]:
-    """Hash exact bytes and decode universal CR/LF lines from one open stream."""
+def _hashing_lines(handle: BinaryIO, digest: Any) -> Iterator[bytes]:
+    """Hash exact bytes and split universal CR/LF lines from one open stream."""
     for chunk in handle:
         digest.update(chunk)
         for line in chunk.splitlines():
-            yield line.decode("utf-8")
+            yield line
 
 
 def audit_jsonl_dataset(
@@ -117,6 +131,8 @@ def audit_jsonl_dataset(
         raise FileNotFoundError(f"input not found: {input_path}")
 
     source_stat = input_path.stat()
+    if not stat.S_ISREG(source_stat.st_mode):
+        raise ValueError(f"dataset input is not a regular file: {input_path}")
     out_path = Path(out_path) if out_path is not None else None
     if out_path is not None:
         _reject_input_output_alias(input_path, out_path, source_stat)
@@ -134,7 +150,14 @@ def audit_jsonl_dataset(
     with input_path.open("rb") as handle:
         if not _same_snapshot(source_stat, os.fstat(handle.fileno())):
             raise ValueError("input changed during dataset audit")
-        for lineno, line in enumerate(_hashing_lines(handle, digest), start=1):
+        for lineno, raw_line in enumerate(_hashing_lines(handle, digest), start=1):
+            try:
+                line = raw_line.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                total_records += 1
+                error_records += 1
+                errors.append(f"line {lineno}: invalid UTF-8: {exc}")
+                continue
             stripped = line.strip()
             if not stripped:
                 continue

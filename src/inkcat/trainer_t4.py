@@ -101,7 +101,8 @@ def cosine_lr_with_warmup(step: int, warmup_steps: int, max_steps: int, peak_lr:
     return float(min_lr) + 0.5 * (float(peak_lr) - float(min_lr)) * (1.0 + math.cos(math.pi * progress))
 
 
-def encode_final_reply(messages: list[Message], encode: Callable[[str], list[int]], *, max_len: int) -> dict:
+def encode_final_reply(messages: list[Message], encode: Callable[[str], list[int]], *, max_len: int,
+                       include_truncation: bool = False) -> dict:
     """Shared Classical Chat masking for both the legacy and Unicode encoders.
 
     Only a terminal assistant turn is a target; earlier turns form its prompt.
@@ -124,6 +125,8 @@ def encode_final_reply(messages: list[Message], encode: Callable[[str], list[int
     if messages and messages[-1].role == "assistant":
         prefix = render_conversation(messages[:-1], enable_thinking=False, add_generation_prompt=True)
         prompt_len = len(encode(prefix))
+    original_len = len(ids)
+    original_targets = original_len - max(prompt_len, min(1, original_len))
     if len(ids) > max_len:
         trim = len(ids) - max_len
         ids = ids[trim:]
@@ -132,12 +135,18 @@ def encode_final_reply(messages: list[Message], encode: Callable[[str], list[int
     # even if left-truncation removed the entire original prompt.
     prompt_len = max(prompt_len, min(1, len(ids)))
     labels = [-100] * prompt_len + ids[prompt_len:]
-    return {
+    result = {
         "input_ids": ids,
         "labels": labels,
         "prompt_len": prompt_len,
         "num_trained_tokens": sum(1 for t in labels if t != -100),
     }
+    if include_truncation:
+        result["truncation"] = {
+            "dropped_input_tokens": original_len - len(ids),
+            "dropped_supervised_targets": original_targets - result["num_trained_tokens"],
+        }
+    return result
 
 
 def encode_chat_example(messages: list[Message], vocab: dict, *, max_len: int = 2048) -> dict:

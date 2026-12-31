@@ -15,7 +15,6 @@ The public API splits into two layers:
 from __future__ import annotations
 
 import argparse
-import array
 import contextlib
 import gc
 import json
@@ -40,8 +39,7 @@ except Exception:  # torch not installed
 
 from .chat_template import Message, render_conversation
 from .checkpoints import (
-    checkpoint_candidates, checkpoint_filename_step, json_sha256, resume_progress, sft_feature_sha256,
-    sha256_file, validate_model_state,
+    checkpoint_candidates, checkpoint_filename_step, resume_progress, validate_model_state,
 )
 from .config import ModelSpec, MODEL_PRESETS
 from .evaluation import (
@@ -51,10 +49,13 @@ from .evaluation import (
 )
 from .kernels import build_t4_optimizer
 from .trainer_t4 import ChatSFTBatchCollator, T4TrainConfig, T4Trainer, encode_final_reply
+from .training_data import (
+    DEFAULT_SEED, PackedTokenWindowIndex, load_sft_partition, prepare_sft_partitions, read_source_json,
+    tokenizer_data_report,
+)
 
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
 
-DEFAULT_SEED = 20261230
 DEFAULT_TARGET_VOCAB_SIZE = 16576
 
 # Base tokens the vocab file is expected to provide; their ids are preserved
@@ -111,7 +112,7 @@ def _cuda_amp_ctx(device: str):
 # ---------------------------------------------------------------------------
 
 def _unique_vocab_entries(pairs: Iterable[tuple[str, Any]]) -> dict[str, Any]:
-    """Keep duplicate JSON object keys and list tokens from silently replacing IDs."""
+    """Keep duplicate list tokens from silently replacing IDs."""
     entries: dict[str, Any] = {}
     for token, value in pairs:
         if not isinstance(token, str) or not token:
@@ -161,11 +162,11 @@ class UnicodeCharTokenizer:
 
     @property
     def vocab(self) -> dict[str, int]:
-        return self._vocab
+        return dict(self._vocab)
 
     @property
     def id_to_token(self) -> dict[int, str]:
-        return self._id_to_token
+        return dict(self._id_to_token)
 
     @property
     def special_ids(self) -> set[int]:
@@ -176,11 +177,13 @@ class UnicodeCharTokenizer:
         cls, path: Path | str, *, target_vocab_size: int = DEFAULT_TARGET_VOCAB_SIZE
     ) -> "UnicodeCharTokenizer":
         path = Path(path)
-        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_vocab_entries)
+        data = read_source_json(path)
         if not isinstance(data, dict):
             raise ValueError(f"vocab JSON must be an object, got {type(data).__name__}")
         if data.get("type") != "unicode_character":
             raise ValueError(f"unsupported vocab type: {data.get('type')!r}")
+        if data.get("normalization", "NFC") != "NFC":
+            raise ValueError("unicode_character tokenizer normalization must be NFC")
         raw_vocab = data.get("vocab")
         if isinstance(raw_vocab, dict):
             base_vocab: dict[str, int] = raw_vocab
@@ -189,9 +192,16 @@ class UnicodeCharTokenizer:
         else:
             raise ValueError('vocab JSON must contain "vocab" as an object or array')
 
-        target_vocab_size = int(target_vocab_size)
+        if type(target_vocab_size) is not int or target_vocab_size <= 0:
+            raise ValueError("target_vocab_size must be a positive integer")
         used_ids: dict[int, str] = {}
         for token, tid in base_vocab.items():
+            if not token:
+                raise ValueError("vocab token must be a nonempty string")
+            try:
+                token.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(f"vocab token {token!r} is not valid Unicode") from exc
             if type(tid) is not int:
                 raise ValueError(f"vocab id for {token!r} must be an integer")
             if tid < 0 or tid >= target_vocab_size:
@@ -266,105 +276,10 @@ class UnicodeCharTokenizer:
         return "".join(chars)
 
     def encode_chat(
-        self, messages: list[Message], *, max_len: int = 1024
+        self, messages: list[Message], *, max_len: int = 1024, include_truncation: bool = False
     ) -> dict[str, Any]:
         """Encode the terminal assistant reply and EOS, masking its context."""
-        return encode_final_reply(messages, self.encode, max_len=max_len)
-
-
-class PackedTokenWindowIndex:
-    """Deterministic window index over a raw ``uint16`` little-endian ``train.bin``.
-
-    ``total_tokens = file_size // 2``; non-overlapping ``seq_len + 1`` windows;
-    the last ``val_windows`` windows are held out for validation; train windows
-    are deterministically permuted with ``seed``.  Reads touch only
-    ``(seq_len + 1) * 2`` bytes per window (``seek`` + ``read`` +
-    ``array("H")``). When ``vocab_size`` is given, each read checks every token
-    including the final target before it can reach the model.
-    """
-
-    def __init__(
-        self,
-        train_bin: Path | str,
-        seq_len: int,
-        *,
-        val_windows: int = 0,
-        seed: int = DEFAULT_SEED,
-        vocab_size: Optional[int] = None,
-    ) -> None:
-        self.train_bin = Path(train_bin)
-        self.seq_len = int(seq_len)
-        if self.seq_len <= 0:
-            raise ValueError("seq_len must be positive")
-        if vocab_size is not None and vocab_size <= 0:
-            raise ValueError("vocab_size must be positive")
-        self.vocab_size = vocab_size
-        self.window_tokens = self.seq_len + 1
-        file_size = self.train_bin.stat().st_size
-        if file_size % 2:
-            raise ValueError(f"truncated uint16 token in {self.train_bin}: {file_size} bytes")
-        self.total_tokens = file_size // 2
-        self.num_windows = self.total_tokens // self.window_tokens
-        val_windows = int(val_windows)
-        if val_windows < 0 or val_windows > self.num_windows:
-            raise ValueError(
-                f"val_windows {val_windows} out of range [0, {self.num_windows}]"
-            )
-        self.val_windows = val_windows
-        self.num_train_windows = self.num_windows - self.val_windows
-        train_indices = list(range(self.num_train_windows))
-        random.Random(int(seed)).shuffle(train_indices)
-        self._train_indices = train_indices
-
-    @property
-    def num_val_windows(self) -> int:
-        """Number of held-out validation windows."""
-        return self.val_windows
-
-    @property
-    def train_indices(self) -> list[int]:
-        """Deterministically permuted train window indices."""
-        return list(self._train_indices)
-
-    def read_window(self, window_idx: int) -> tuple[list[int], list[int]]:
-        """Read absolute window ``window_idx`` from the file (O(1) RAM)."""
-        window_idx = int(window_idx)
-        if not 0 <= window_idx < self.num_windows:
-            raise IndexError(f"window index {window_idx} out of range [0, {self.num_windows})")
-        offset = window_idx * self.window_tokens * 2
-        with open(self.train_bin, "rb") as handle:
-            handle.seek(offset)
-            raw = handle.read(self.window_tokens * 2)
-        if len(raw) != self.window_tokens * 2:
-            raise EOFError(
-                f"short read at window {window_idx}: {len(raw)} bytes, "
-                f"expected {self.window_tokens * 2}"
-            )
-        tokens = array.array("H")
-        tokens.frombytes(raw)
-        if sys.byteorder != "little":
-            tokens.byteswap()
-        token_list = tokens.tolist()
-        if self.vocab_size is not None:
-            largest = max(token_list)
-            if largest >= self.vocab_size:
-                raise ValueError(f"window {window_idx}: token id {largest} outside [0, {self.vocab_size})")
-        return token_list[:-1], token_list[1:]
-
-    def val_window_id(self, val_idx: int) -> int:
-        """Absolute window id of validation window ``val_idx``."""
-        val_idx = int(val_idx)
-        if not 0 <= val_idx < self.val_windows:
-            raise IndexError(f"val index {val_idx} out of range [0, {self.val_windows})")
-        return self.num_train_windows + val_idx
-
-    def train_window_id(self, cursor: int) -> int:
-        """Train window id for cursor ``cursor``; wraps cleanly across epochs
-        (``epoch = cursor // len(train_indices)``)."""
-        cursor = int(cursor)
-        if self.num_train_windows == 0:
-            raise ValueError("no train windows available")
-        return self._train_indices[cursor % self.num_train_windows]
+        return encode_final_reply(messages, self.encode, max_len=max_len, include_truncation=include_truncation)
 
 
 def find_latest_checkpoint(checkpoint_dir: Path | str) -> Optional[Path]:
@@ -681,6 +596,21 @@ def _training_samples(model, tokenizer: UnicodeCharTokenizer, prompts: list[list
     return texts, diagnostics
 
 
+def _prepare_packed_data(spec: ModelSpec, train_bin: Path | str, seq_len: int, val_windows: int,
+                         seed: int, tokenizer_path: Optional[Path | str]):
+    index = PackedTokenWindowIndex(train_bin, seq_len=seq_len, val_windows=val_windows,
+                                   seed=int(seed), vocab_size=spec.vocab_size)
+    if not index.num_train_windows:
+        raise ValueError("no train windows available after validation split")
+    tokenizer = None
+    if tokenizer_path is not None:
+        tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path, target_vocab_size=spec.vocab_size)
+    report = index.preflight(known_ids=set(tokenizer.vocab.values()) if tokenizer is not None else None)
+    if tokenizer is not None:
+        report["tokenizer"] = tokenizer_data_report(tokenizer)
+    return index, tokenizer, report
+
+
 def run_pretrain(
     spec: ModelSpec,
     *,
@@ -711,14 +641,7 @@ def run_pretrain(
     _validate_training_rates(lr, min_lr)
     _validate_checkpoint_outputs(checkpoint_dir, status_file, keep_checkpoints)
     reject_report_input_alias(status_file, train_bin, tokenizer_path)
-    index = PackedTokenWindowIndex(
-        train_bin, seq_len=seq_len, val_windows=val_windows, seed=int(seed), vocab_size=spec.vocab_size
-    )
-    if not index.num_train_windows:
-        raise ValueError("no train windows available after validation split")
-    tokenizer: Optional[UnicodeCharTokenizer] = None
-    if tokenizer_path is not None:
-        tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path, target_vocab_size=spec.vocab_size)
+    index, tokenizer, data_report = _prepare_packed_data(spec, train_bin, seq_len, val_windows, seed, tokenizer_path)
 
     _require_torch()
     import torch  # noqa: F401
@@ -733,7 +656,7 @@ def run_pretrain(
     status_file.parent.mkdir(parents=True, exist_ok=True)
     latest = find_latest_checkpoint(checkpoint_dir)
     resume_context = {
-        "train_sha256": sha256_file(index.train_bin, expected_size=index.total_tokens * 2),
+        "train_sha256": data_report["sha256"],
         "seq_len": seq_len,
         "val_windows": val_windows,
         "num_train_windows": index.num_train_windows,
@@ -865,6 +788,7 @@ def run_pretrain(
             "tokens_seen": tokens_seen,
             "tokens_seen_basis": tokens_seen_basis,
             "session_target_tokens": session_target_tokens,
+            "data_preflight": data_report,
             "train_loss": train_loss,
             **val_metrics,
             "val_step": val_step,
@@ -936,6 +860,7 @@ def run_pretrain(
         "tokens_seen": tokens_seen,
         "tokens_seen_basis": tokens_seen_basis,
         "session_target_tokens": session_target_tokens,
+        "data_preflight": data_report,
         "train_loss": finite_metric_or_none(last_metrics.get("loss")) if last_metrics else None,
         **val_metrics,
         "val_step": val_step,
@@ -953,36 +878,8 @@ def run_pretrain(
 def _load_sft_features(
     path: Path, tokenizer: UnicodeCharTokenizer, seq_len: int, *, limit: Optional[int] = None
 ) -> list[dict[str, Any]]:
-    """Preflight every JSONL record; keep old messages schema and row order."""
-    features: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as handle:
-        for lineno, line in enumerate(handle, 1):
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-                if not isinstance(row, dict) or not isinstance(row.get("messages"), list) or not row["messages"]:
-                    raise ValueError("messages must be a nonempty array")
-                messages: list[Message] = []
-                for index, message in enumerate(row["messages"], 1):
-                    if not isinstance(message, dict) or not isinstance(message.get("role"), str):
-                        raise ValueError(f"message {index} must have a string role")
-                    if not isinstance(message.get("content"), str):
-                        raise ValueError(f"message {index} content must be a string")
-                    messages.append(Message(role=message["role"], content=message["content"]))
-                feature = tokenizer.encode_chat(messages, max_len=seq_len)
-                if messages[-1].role != "assistant":
-                    raise ValueError("expected a final assistant reply")
-                if not messages[-1].content.strip():
-                    raise ValueError("final assistant reply must be nonblank")
-                if feature["num_trained_tokens"] == 0:
-                    raise ValueError("no supervised next-token targets")
-            except (ValueError, KeyError) as exc:
-                raise ValueError(f"{path}:{lineno}: {exc}") from exc
-            # Preserve the first-64 evaluation policy, but validate every row.
-            if limit is None or len(features) < limit:
-                features.append(feature)
-    return features
+    """Compatibility wrapper for preflighting a standalone messages JSONL."""
+    return load_sft_partition(path, tokenizer, seq_len, limit=limit).features
 
 
 def run_sft(
@@ -1019,11 +916,7 @@ def run_sft(
     if seq_len < 2:
         raise ValueError("--seq-len must be at least 2 for next-token SFT")
     tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path, target_vocab_size=spec.vocab_size)
-    train_jsonl = Path(train_jsonl)
-    train_features = _load_sft_features(train_jsonl, tokenizer, seq_len)
-    if not train_features:
-        raise ValueError(f"no training examples found in {train_jsonl}")
-    val_features = _load_sft_features(Path(val_jsonl), tokenizer, seq_len, limit=64) if val_jsonl is not None else []
+    train_features, val_features, data_report = prepare_sft_partitions(train_jsonl, val_jsonl, tokenizer, seq_len)
 
     _require_torch()
     import torch  # noqa: F401
@@ -1039,8 +932,8 @@ def run_sft(
     status_file.parent.mkdir(parents=True, exist_ok=True)
     latest = find_latest_checkpoint(checkpoint_dir)
     resume_context = {
-        "train_sha256": sft_feature_sha256(train_features),
-        "tokenizer_sha256": json_sha256(tokenizer.vocab),
+        "train_sha256": data_report["train"]["feature_sha256"],
+        "tokenizer_sha256": data_report["tokenizer"]["tokenizer_sha256"],
         "seq_len": seq_len,
         "num_train_examples": len(train_features),
     }
@@ -1185,6 +1078,7 @@ def run_sft(
             "tokens_seen": tokens_seen,
             "tokens_seen_basis": tokens_seen_basis,
             "session_target_tokens": session_target_tokens,
+            "data_preflight": data_report,
             "train_loss": train_loss,
             **val_metrics,
             "val_step": val_step,
@@ -1250,6 +1144,7 @@ def run_sft(
         "tokens_seen": tokens_seen,
         "tokens_seen_basis": tokens_seen_basis,
         "session_target_tokens": session_target_tokens,
+        "data_preflight": data_report,
         "train_loss": finite_metric_or_none(last_metrics.get("loss")) if last_metrics else None,
         **val_metrics,
         "val_step": val_step,
@@ -1476,6 +1371,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command")
 
+    p_data = sub.add_parser("preflight-data", help="Check packed or SFT data/splits without loading torch or a model")
+    source = p_data.add_mutually_exclusive_group(required=True)
+    source.add_argument("--train-bin")
+    source.add_argument("--train-jsonl")
+    p_data.add_argument("--val-jsonl")
+    p_data.add_argument("--tokenizer-path")
+    p_data.add_argument("--preset", default="inkcat-0.2-t4-500m", choices=sorted(MODEL_PRESETS))
+    p_data.add_argument("--seq-len", type=int, default=1024)
+    p_data.add_argument("--val-windows", type=int, default=None, help="Packed tail validation windows (default 32)")
+    p_data.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    p_data.add_argument("--output", help="Write report JSON atomically; never overwrite inputs")
+
     p_bench = sub.add_parser("benchmark", help="Benchmark micro-batches on a model preset")
     p_bench.add_argument("--preset", default="inkcat-0.2-t4-500m", choices=sorted(MODEL_PRESETS))
     p_bench.add_argument("--presets", default=None, help="Comma-separated preset:optimizer:seq_len:micro_batch entries")
@@ -1569,6 +1476,30 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     try:
+        if command == "preflight-data":
+            spec = MODEL_PRESETS[args.preset]
+            sources = (args.train_bin, args.train_jsonl, args.val_jsonl, args.tokenizer_path)
+            reject_report_input_alias(args.output, *sources)
+            if args.train_bin is not None:
+                if args.val_jsonl is not None:
+                    raise ValueError("--val-jsonl is only supported for SFT preflight")
+                _, _, report = _prepare_packed_data(
+                    spec, args.train_bin, args.seq_len, args.val_windows if args.val_windows is not None else 32,
+                    args.seed, args.tokenizer_path,
+                )
+            else:
+                if args.val_windows is not None:
+                    raise ValueError("--val-windows is only supported for packed preflight")
+                if args.tokenizer_path is None:
+                    raise ValueError("--tokenizer-path is required for SFT preflight")
+                tokenizer = UnicodeCharTokenizer.from_file(args.tokenizer_path, target_vocab_size=spec.vocab_size)
+                _, _, report = prepare_sft_partitions(args.train_jsonl, args.val_jsonl, tokenizer, args.seq_len)
+            if args.output:
+                reject_report_input_alias(args.output, *sources)
+                atomic_write_json(args.output, report)
+            else:
+                print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
+            return 0
         if command == "benchmark":
             entries: list[dict] = []
             if args.presets:

@@ -254,7 +254,7 @@ def test_atomic_checkpoint_serialization_failure_preserves_previous_file(checkpo
 def session_io(monkeypatch, tmp_path):
     """Stub the numerical backend to test actual runner checkpoint/status orchestration."""
     inputs = tmp_path / "train.bin"
-    inputs.write_bytes(b"\x01\x00" * 30)
+    inputs.write_bytes(b"".join(i.to_bytes(2, "little") for i in range(1, 31)))
     train_jsonl = tmp_path / "train.jsonl"
     train_jsonl.write_text(json.dumps({"messages": [
         {"role": "user", "content": "春"}, {"role": "assistant", "content": "月"}

@@ -231,10 +231,10 @@ def offline_runner(monkeypatch, tmp_path):
     monkeypatch.setattr(runner, "build_t4_optimizer", lambda *a, **k: SimpleNamespace(param_groups=[{"lr": .001}]))
     monkeypatch.setattr(runner, "ChatSFTBatchCollator", lambda **k: lambda x: x)
     status, ckpts = tmp_path / "status.json", tmp_path / "ckpts"
-    train = _rows(tmp_path / "train.jsonl", [_chat()])
+    train = _rows(tmp_path / "train.jsonl", [_chat("山", "秋")])
     val = _rows(tmp_path / "val.jsonl", [_chat(answer="月"), _chat(answer="月秋水山")])
     packed = tmp_path / "train.bin"
-    packed.write_bytes(b"\x01\x00" * 30)
+    packed.write_bytes(b"".join(i.to_bytes(2, "little") for i in range(1, 31)))
     spec = MODEL_PRESETS["inkcat-0.2-t4-500m"]
 
     def session(stage):

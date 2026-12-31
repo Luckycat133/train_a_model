@@ -308,7 +308,9 @@ def test_sft_cli_rejects_invalid_turn_before_torch(tmp_path: Path, monkeypatch, 
     good = [{"role": "user", "content": "春"}, {"role": "assistant", "content": "月"}]
     train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
     for name, path in (("train", train), ("val", val)):
-        rows = [good, messages] if name == split else [good]
+        first = good if name == "train" else [{"role": "user", "content": "月"},
+                                              {"role": "assistant", "content": "春"}]
+        rows = [first, messages] if name == split else [first]
         path.write_text("\n".join(json.dumps({"messages": row}) for row in rows), encoding="utf-8")
     assert main(["sft", "--train-jsonl", str(train), "--val-jsonl", str(val), "--tokenizer-path", str(vocab),
                  "--checkpoint-dir", str(tmp_path / "checkpoints"), "--status-file", str(tmp_path / "status.json")]) == 2
