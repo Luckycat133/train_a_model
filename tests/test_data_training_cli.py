@@ -240,7 +240,8 @@ def test_build_training_plan() -> None:
     assert plan["model_name"] == "inkcat-0.2-t4-500m"
     assert plan["hardware_name"] == "colab-t4-16g"
     assert plan["stage"] == "sft"
-    assert plan["effective_batch_tokens"] == 2 * 8 * 4096
+    assert plan["seq_len"] == plan["model_input_seq_len"] == 1024
+    assert plan["effective_batch_tokens"] == 2 * 8 * 1024
     assert isinstance(plan["parameter_estimate"], int)
     assert plan["parameter_estimate"] > 0
     assert plan["recommended_backend"] == "torch-cuda"

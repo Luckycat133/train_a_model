@@ -23,9 +23,9 @@ except Exception:  # torch not installed
     _HAS_TORCH = False
 
 from .chat_template import Message, render_conversation
-from .checkpoints import CHECKPOINT_SCHEMA, validate_step, validate_training_payload
-from .config import MODEL_PRESETS
-from .kernels import build_t4_optimizer
+from .checkpoints import CHECKPOINT_SCHEMA, optimizer_parameter_names, validate_step, validate_training_payload
+from .config import MODEL_PRESETS, SUPPORTED_OPTIMIZERS
+from .kernels import MemoryEfficientAdafactor, build_t4_optimizer
 
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
 # Only actual conversation turns; keep the rendered legacy tool-response role
@@ -83,7 +83,7 @@ class T4TrainConfig:
             raise KeyError(f"unknown model preset: {self.model_preset!r}")
         if self.stage not in ("pretrain", "sft"):
             raise ValueError(f"unsupported stage: {self.stage!r}")
-        if self.optimizer not in ("adamw", "adamw8bit", "adafactor", "sgd"):
+        if self.optimizer not in SUPPORTED_OPTIMIZERS:
             raise ValueError(f"unsupported optimizer: {self.optimizer!r}")
         for name in ("grad_accum_steps", "micro_batch_size", "seq_len", "chunk_size"):
             value = getattr(self, name)
@@ -437,6 +437,9 @@ class T4Trainer:
             },
             "meta": meta or {},
         }
+        parameter_names = optimizer_parameter_names(self.model, self.optimizer)
+        if parameter_names is not None:
+            payload["optimizer_param_names"] = parameter_names
         fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as tmp:
@@ -462,7 +465,12 @@ class T4Trainer:
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for T4Trainer.load_checkpoint")
         payload = torch.load(path, map_location="cpu", weights_only=weights_only)
-        step = validate_training_payload(payload, path, self.config, self.model.state_dict(), self.optimizer)
+        step = validate_training_payload(
+            payload, path, self.config, self.model.state_dict(), self.optimizer,
+            parameter_names=optimizer_parameter_names(self.model, self.optimizer),
+        )
+        if isinstance(self.optimizer, MemoryEfficientAdafactor):
+            self.optimizer.validate_state_dict(payload["optimizer_state_dict"])
         # From this point a loader may have partially mutated state even if it
         # raises. Leave the trainer blocked unless every component restores.
         self._checkpoint_restore_failed = True

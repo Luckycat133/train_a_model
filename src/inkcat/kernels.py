@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import warnings
 from typing import Optional
 
 try:
@@ -26,6 +27,9 @@ except Exception:  # torch not installed (CPU-only / stdlib environments)
 _TORCH_MODULE = nn.Module if _HAS_TORCH else object  # type: ignore[assignment]
 _OPTIMIZER_BASE = torch.optim.Optimizer if _HAS_TORCH else object  # type: ignore[assignment]
 _NO_GRAD = torch.no_grad if _HAS_TORCH else lambda func: func  # type: ignore[assignment]
+
+from .checkpoints import optimizer_state_groups
+from .config import SUPPORTED_OPTIMIZERS
 
 
 def _parse_compute_capability(value) -> Optional[tuple[int, int]]:
@@ -413,18 +417,108 @@ def chunked_cross_entropy(hidden_states, lm_head_weight, labels, *, chunk_size: 
     return total_sum / total_valid
 
 
-class MemoryEfficientAdafactor(_OPTIMIZER_BASE):
-    """Lightweight Adafactor with ~1 byte/param optimizer state.
+def _validate_adafactor_group(group) -> None:
+    for name in ("lr", "weight_decay", "eps", "beta2_decay"):
+        value = group.get(name)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"Adafactor {name} must be finite")
+        if name in ("lr", "weight_decay") and value < 0:
+            raise ValueError(f"Adafactor {name} must be non-negative")
+        if name == "eps" and not torch.finfo(torch.float32).tiny <= value <= torch.finfo(torch.float32).max:
+            raise ValueError("Adafactor eps must be positive and representable as normal FP32")
+        if name == "beta2_decay" and value > 0:
+            raise ValueError("Adafactor beta2_decay must be non-positive")
 
-    Factored second moment (row/col vectors) for 2D weight matrices, standard
-    EMA second moment for 1D biases/norms.  No ``bitsandbytes`` dependency.
+
+def _adafactor_step_number(value) -> int:
+    if isinstance(value, torch.Tensor):
+        if value.numel() != 1:
+            raise ValueError("Adafactor state step must be a non-negative integer")
+        value = value.item()
+    if type(value) is int and value >= 0:
+        return value
+    if type(value) is float and math.isfinite(value) and value >= 0 and value.is_integer():
+        return int(value)
+    raise ValueError("Adafactor state step must be a non-negative integer")
+
+
+class MemoryEfficientAdafactor(_OPTIMIZER_BASE):
+    """Built-in factored second-moment optimizer with persistent FP32 moments.
+
+    Matrices keep one row and one column vector (not a fixed byte/parameter
+    ratio); other tensors keep a dense second moment. One FP32 matrix scratch
+    is reused for squared gradients and the update, without changing normal
+    factored-gradient/decay semantics or mutating the gradient itself.
     """
 
     def __init__(self, params, lr=3e-4, beta2_decay=-0.8, eps=1e-30, weight_decay=0.01) -> None:
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for MemoryEfficientAdafactor")
         defaults = dict(lr=lr, beta2_decay=beta2_decay, eps=eps, weight_decay=weight_decay)
+        _validate_adafactor_group(defaults)
         super().__init__(params, defaults)
+
+    def add_param_group(self, param_group) -> None:
+        _validate_adafactor_group({**self.defaults, **param_group})
+        super().add_param_group(param_group)
+
+    def validate_state_dict(self, state_dict) -> None:
+        """Reject malformed stored state before replacing any live moments."""
+        groups = optimizer_state_groups(state_dict)
+        if [len(g["params"]) for g in groups] != [len(g["params"]) for g in self.param_groups]:
+            raise ValueError("Adafactor state parameter groups differ")
+        for saved_group, current_group in zip(groups, self.param_groups):
+            _validate_adafactor_group(saved_group)
+            for param_id, param in zip(saved_group["params"], current_group["params"]):
+                state = state_dict["state"].get(param_id)
+                if not state:
+                    continue  # lazily initialized parameters and step-zero checkpoints
+                moment_shapes = ({"row": (param.shape[0],), "col": (param.shape[1],)}
+                                 if param.dim() == 2 else {"exp_avg_sq": tuple(param.shape)})
+                if set(state) != {"step", *moment_shapes}:
+                    raise ValueError(f"Adafactor state keys differ for parameter {param_id}")
+                _adafactor_step_number(state["step"])
+                for key, shape in moment_shapes.items():
+                    value = state[key]
+                    if (not isinstance(value, torch.Tensor) or not value.is_floating_point()
+                            or value.layout != torch.strided or tuple(value.shape) != shape):
+                        raise ValueError(f"Adafactor state {key} shape/type mismatch for parameter {param_id}")
+                    # Validate the representable FP32 state, not just a wider
+                    # input dtype. A corrupt moment must never poison training.
+                    fp32 = value.to(torch.float32)
+                    if not bool(torch.isfinite(fp32).all()) or not bool((value >= 0).all()):
+                        raise ValueError(f"Adafactor state {key} must be finite and non-negative for parameter {param_id}")
+
+    def load_state_dict(self, state_dict) -> None:
+        # The base Torch loader casts floating moments to parameter dtype.
+        # Stage the ORIGINAL FP32 values after caller pre-hooks and install
+        # them before caller post-hooks; preserve standard group handling
+        # without ever creating half-rounded copies or exposing them to hooks.
+        staged = {}
+
+        def prepare(_optimizer, incoming):
+            self.validate_state_dict(incoming)
+            for saved_group, current_group in zip(incoming["param_groups"], self.param_groups):
+                for param_id, param in zip(saved_group["params"], current_group["params"]):
+                    saved = incoming["state"].get(param_id)
+                    if saved is not None:
+                        staged[param] = {
+                            key: (_adafactor_step_number(value) if key == "step" else
+                                  value.detach().to(device=param.device, dtype=torch.float32, copy=True))
+                            for key, value in saved.items()
+                        }
+            return {**incoming, "state": {}}
+
+        def install(optimizer):
+            optimizer.state.update(staged)
+
+        prepare_hook = self.register_load_state_dict_pre_hook(prepare)
+        install_hook = self.register_load_state_dict_post_hook(install, prepend=True)
+        try:
+            super().load_state_dict(state_dict)
+        finally:
+            prepare_hook.remove()
+            install_hook.remove()
 
     @_NO_GRAD
     def step(self, closure=None):
@@ -432,17 +526,21 @@ class MemoryEfficientAdafactor(_OPTIMIZER_BASE):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        # Group values may have changed since construction (e.g. scheduler).
+        # Reject malformed options/sparse grads before touching any parameter.
+        for group in self.param_groups:
+            _validate_adafactor_group(group)
+            for p in group["params"]:
+                if p.grad is not None and (p.grad.layout != torch.strided or not p.is_floating_point()):
+                    raise RuntimeError("MemoryEfficientAdafactor requires dense real floating-point gradients")
         for group in self.param_groups:
             lr = group["lr"]
             wd = group["weight_decay"]
             eps = group["eps"]
             beta2_decay = group["beta2_decay"]
             for p in group["params"]:
-                if p.grad is None:
+                if p.grad is None or p.numel() == 0:
                     continue
-                grad = p.grad
-                if grad.is_sparse:
-                    raise RuntimeError("MemoryEfficientAdafactor does not support sparse gradients")
                 state = self.state[p]
                 if not state:
                     state["step"] = 0
@@ -450,29 +548,32 @@ class MemoryEfficientAdafactor(_OPTIMIZER_BASE):
                         state["row"] = torch.zeros(p.shape[0], dtype=torch.float32, device=p.device)
                         state["col"] = torch.zeros(p.shape[1], dtype=torch.float32, device=p.device)
                     else:
-                        state["exp_avg_sq"] = torch.zeros(
-                            p.shape, dtype=torch.float32, device=p.device
-                        )
+                        state["exp_avg_sq"] = torch.zeros(p.shape, dtype=torch.float32, device=p.device)
                 state["step"] += 1
-                step = state["step"]
-                beta2 = 1.0 - step ** beta2_decay
+                beta2 = 1.0 - state["step"] ** beta2_decay
                 beta2 = min(max(beta2, 0.0), 1.0)
-                g = grad.to(torch.float32)
-                g2 = g * g
+                g = p.grad.to(torch.float32)
+                update = g.square()
                 if p.dim() == 2:
-                    row_mean = g2.mean(dim=1)
-                    col_mean = g2.mean(dim=0)
+                    row_mean = update.mean(dim=1)
+                    col_mean = update.mean(dim=0)
                     state["row"].lerp_(row_mean, weight=1.0 - beta2)
                     state["col"].lerp_(col_mean, weight=1.0 - beta2)
                     row_mean_val = state["row"].mean().clamp_min(eps)
-                    r_row = (state["row"] / row_mean_val).clamp_min(eps).rsqrt()
-                    r_col = state["col"].clamp_min(eps).rsqrt()
-                    update = g * r_row[:, None] * r_col[None, :]
+                    # Floor both the row moment and its normalization. If a
+                    # tiny finite gradient squares to zero, an all-zero row
+                    # and column must not each contribute an inverse 1e-15.
+                    r_row = (state["row"].clamp_min(eps) / row_mean_val).clamp_min_(eps).rsqrt_()
+                    r_col = state["col"].clamp_min(eps).rsqrt_()
+                    update.copy_(g).mul_(r_row[:, None]).mul_(r_col[None, :])
                 else:
-                    state["exp_avg_sq"].lerp_(g2, weight=1.0 - beta2)
-                    update = g / (state["exp_avg_sq"].sqrt() + eps)
+                    state["exp_avg_sq"].lerp_(update, weight=1.0 - beta2)
+                    # Same second-moment floor as the matrix path. Preserve
+                    # the old additive epsilon for ordinary moments.
+                    update.copy_(state["exp_avg_sq"]).clamp_min_(eps).sqrt_().add_(eps)
+                    torch.div(g, update, out=update)
                 if wd:
-                    update = update + wd * p.to(torch.float32)
+                    update.add_(p, alpha=wd)
                 p.add_(update, alpha=-lr)
         return loss
 
@@ -489,10 +590,17 @@ def build_t4_optimizer(
 
     No weight decay on 1D norms/biases.  ``fused=True`` for CUDA AdamW when
     supported.  ``adafactor`` is the bitsandbytes-free path; ``adamw8bit``
-    uses bitsandbytes when available and falls back to ``MemoryEfficientAdafactor``.
+    uses bitsandbytes on CUDA, with an explicit warning and Adafactor fallback
+    when the optional dependency cannot be imported. Constructor failures are
+    not hidden as a different algorithm.
     """
     if not _HAS_TORCH:
         raise RuntimeError("torch is required for build_t4_optimizer")
+    if optimizer_name not in SUPPORTED_OPTIMIZERS:
+        raise ValueError(f"unsupported optimizer: {optimizer_name!r}")
+    for name, value in (("lr", lr), ("weight_decay", weight_decay)):
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"optimizer {name} must be finite and non-negative")
     decay_params = []
     no_decay_params = []
     for name, param in model.named_parameters():
@@ -516,21 +624,25 @@ def build_t4_optimizer(
     if optimizer_name == "adafactor":
         return MemoryEfficientAdafactor(param_groups, lr=lr, weight_decay=weight_decay)
     if optimizer_name == "adamw8bit":
+        if not is_cuda:
+            warnings.warn("adamw8bit requested outside CUDA; using MemoryEfficientAdafactor", RuntimeWarning, stacklevel=2)
+            return MemoryEfficientAdafactor(param_groups, lr=lr, weight_decay=weight_decay)
         try:
             import bitsandbytes as bnb  # type: ignore
-
-            return bnb.optim.AdamW8bit(param_groups, lr=lr, weight_decay=weight_decay)
-        except Exception:
-            # bitsandbytes not available: fall back to the dependency-free
-            # factored second-moment optimizer.
+        except (ImportError, OSError) as exc:
+            warnings.warn(f"bitsandbytes unavailable; using MemoryEfficientAdafactor ({type(exc).__name__})",
+                          RuntimeWarning, stacklevel=2)
             return MemoryEfficientAdafactor(param_groups, lr=lr, weight_decay=weight_decay)
+        return bnb.optim.AdamW8bit(param_groups, lr=lr, weight_decay=weight_decay)
     if optimizer_name == "sgd":
         return torch.optim.SGD(param_groups, lr=lr, weight_decay=weight_decay)
     # adamw: fused=True on CUDA when supported.
     fused = bool(is_cuda)
     try:
         return torch.optim.AdamW(param_groups, lr=lr, weight_decay=weight_decay, fused=fused)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
         if fused:
+            warnings.warn(f"fused AdamW unavailable; using unfused AdamW ({type(exc).__name__})",
+                          RuntimeWarning, stacklevel=2)
             return torch.optim.AdamW(param_groups, lr=lr, weight_decay=weight_decay, fused=False)
         raise

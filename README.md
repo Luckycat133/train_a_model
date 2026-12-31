@@ -30,21 +30,21 @@
 2. **融合 QKV + GQA + MemEff SDPA（`FusedGQAAttention`）**：单次 `w_qkv` GEMM 提升 `sm_75` Tensor Core 利用率，搭配 6:1 / 8:1 GQA 与 `SDPBackend.EFFICIENT_ATTENTION` 避免 `O(L²)` 注意力矩阵落显存，并支持增量 KV Cache 聊天解码。
 3. **融合 SwiGLU（`FusedSwiGLU`）与原生 RMSNorm（`FusedRMSNorm`）**：合并 `gate`/`up` 投影为单次 GEMM，PyTorch ≥ 2.4 自动走 `F.rms_norm`，全维度按 64/128/256 对齐。
 4. **预缓存 RoPE（`RotaryEmbedding`）**：复用连续 `cos/sin` 缓存，消除每步三角函数重算。
-5. **T4 专属优化器（`build_t4_optimizer`）**：`513M` 主力档走 CUDA `AdamW(fused=True)` 100% 无损全参训练；`1.07B` 极限档内置零外部依赖 `MemoryEfficientAdafactor`（分解二阶矩 ~1 byte/param），无需 `bitsandbytes` 即可在单卡 15 GiB T4 上全参训练 1B 模型。
+5. **T4 专属优化器（`build_t4_optimizer`）**：`513M` 主力档优先 CUDA `AdamW(fused=True)`；`1.07B` 极限档使用内置 `MemoryEfficientAdafactor`，矩阵二阶矩按行/列存 FP32（`4 × (rows + cols)` bytes），不是固定每参数 1 byte。恢复低精度模型时仍保留原始 FP32 二阶矩，矩阵更新复用一个 FP32 临时缓冲。`adamw8bit` 的缺依赖/CPU 回退显式警告，实际实现写入训练及 benchmark 报告；T4 的执行与峰值显存仍需实测。
 6. **FP16 AMP + `GradScaler` + 逐层梯度检查点 + 聊天响应掩码**：仅对助手古文回复与 `<|eos|>` 计算损失（提示词 `-100` 掩码），支持原子检查点读写（`weights_only=True`）。
 
 ---
 
 ## 调大后的参数档位与硬件内存预算
 
-| 模型预设 | 估算参数量 | 目标硬件 | 优化器与精度（`chunked_ce=true`） | 估算峰值显存/内存 | 可用预算 | 定位 |
+| 模型预设 | 估算参数量 | 目标硬件 | 优化器与精度（`chunked_ce=true`） | 估算张量预算（非实测峰值） | 可用预算 | 定位 |
 | --- | ---: | --- | --- | ---: | ---: | --- |
-| **`inkcat-0.2-t4-500m`** | **~513M** | **Colab Tesla T4 16G** | FP16 + Fused AdamW (`seq=1024, mb=2`) | **`7.91 GB`** | `13.6 GB` | **0.2 T4 主力全参档**（v0.1 的 4×） |
-| **`inkcat-0.2-t4-1b`** | **~1.07B** | **Colab Tesla T4 16G** | FP16 + Adafactor (`seq=1024, mb=1`) | **`9.19 GB`** | `13.6 GB` | **0.2 T4 极限全参档**（v0.1 的 8.5×） |
-| `inkcat-0.2-3b` | ~2.97B | Mac mini M5P 64G | BF16 LoRA (`r=16, seq=4096`) | `8.43 GB` | `48.0 GB` | 后续 `0.3+` 多语言/多模态扩展档 |
-| `inkcat-0.2-7b` | ~6.27B | Mac Studio M2U 192G | BF16 全参 AdamW (`seq=4096`) | `97.63 GB` | `153.6 GB` | 后续 `0.3+` 旗舰全参档 |
+| **`inkcat-0.2-t4-500m`** | **~513M** | **Colab Tesla T4 16G** | FP16 + Fused AdamW (`seq=1024, mb=2`) | **`7.91 GiB`** | `13.6 GiB` | **0.2 T4 主力全参档**（v0.1 的 4×） |
+| **`inkcat-0.2-t4-1b`** | **~1.07B** | **Colab Tesla T4 16G** | FP16 + Adafactor (`seq=1024, mb=1`) | **`8.19 GiB`** | `13.6 GiB` | **0.2 T4 极限全参档**（v0.1 的 8.5×） |
+| `inkcat-0.2-3b` | ~2.97B | Mac mini M5P 64G | BF16 LoRA (`r=16, seq=4096`) | `8.43 GiB` | `48.0 GiB` | 后续 `0.3+` 多语言/多模态扩展档 |
+| `inkcat-0.2-7b` | ~6.27B | Mac Studio M2U 192G | BF16 全参 AdamW (`seq=4096`) | `97.63 GiB` | `153.6 GiB` | 后续 `0.3+` 旗舰全参档 |
 
-> 注：所有离线规划与单测均恒保 `quality_passed=false`，不替代真实 Colab T4 端到端训练与人工文学/对话质量验收。
+> 注：表中 T4 = FP32 权重与梯度 + FP16 AMP 计算，按实际优化器持久张量和启发式 activation/logits 估算；1.07B Adafactor 持久二阶矩约 3.14 MiB。不含临时 workspace、allocator/CUDA runtime、AMP 转换缓存及 SDPA Math fallback 的额外内存。`fits_hardware` 是估算对预算的比较，不是实测通过；MLX/LoRA 档仍是假设规划。所有离线规划与单测均恒保 `quality_passed=false`，不替代真实 Colab T4 端到端训练及人工文学/对话质量验收。
 
 ---
 
@@ -80,6 +80,6 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 │   ├── training.py      # 训练计划与检查点清单生成
 │   ├── cli.py           # `inkcat` / `lingmao` 零依赖 CLI
 │   └── vision.py / tools.py / reasoning.py / agent.py  # 0.3+ 预留扩展合约模块
-├── tests/               # 76 项纯标准库回归 + 真实 PyTorch CPU 算子/模型/梯度等价测试
+├── tests/               # 纯标准库回归 + 真实 PyTorch CPU 算子/模型/梯度等价测试
 └── docs/                # 0.2 架构说明与 v0.1 归档索引
 ```

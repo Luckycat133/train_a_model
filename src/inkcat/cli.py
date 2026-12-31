@@ -13,7 +13,7 @@ from . import (
 )
 from .agent import AgentConfig, AgentLoop
 from .chat_template import SPECIAL_TOKENS
-from .config import HARDWARE_PRESETS, MODEL_PRESETS
+from .config import HARDWARE_PRESETS, MODEL_PRESETS, SUPPORTED_OPTIMIZERS
 from .training import TRAINING_STAGES, build_training_plan
 from .data import SUPPORTED_DOMAINS, audit_jsonl_dataset
 from .reasoning import FormatVerifier, ToolCallVerifier
@@ -136,8 +136,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
         print(
             f"plan {args.model} on {args.hardware} stage={args.stage}: "
             f"params={plan['parameter_estimate']:,}, "
-            f"total_gb={plan['memory_estimate_gb']['total_gb']:.2f}, "
-            f"fits={plan['fits_hardware']}"
+            f"tensor_estimate_gib={plan['memory_estimate_gb']['total_gb']:.2f}, "
+            f"estimated_fit={plan['fits_hardware']}, measured=False"
         )
     return 0
 
@@ -280,11 +280,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--model", required=True, choices=sorted(MODEL_PRESETS))
     p_plan.add_argument("--hardware", required=True, choices=sorted(HARDWARE_PRESETS))
     p_plan.add_argument("--stage", default="pretrain", choices=list(TRAINING_STAGES))
-    p_plan.add_argument("--seq-len", type=int, default=4096)
+    p_plan.add_argument("--seq-len", type=int, default=None, help="defaults to 1024 for current Torch text training, 4096 for future plans (context-capped)")
     p_plan.add_argument("--batch-size", type=int, default=2)
     p_plan.add_argument("--grad-accum", type=int, default=8)
-    p_plan.add_argument("--precision", default=None, help="bf16/fp16/fp32 (defaults to fp16 on non-bf16 hardware such as T4)")
-    p_plan.add_argument("--optimizer", default="adamw", choices=["adamw", "adamw8bit", "adafactor", "sgd"])
+    p_plan.add_argument("--precision", default=None, help="compute precision: T4 defaults to fp16, CPU to fp32, supported future hardware to bf16")
+    p_plan.add_argument("--optimizer", default="adamw", choices=SUPPORTED_OPTIMIZERS)
     p_plan.add_argument("--lora-rank", type=int, default=0)
     p_plan.add_argument("--gradient-checkpointing", action="store_true", default=True)
     p_plan.add_argument("--no-gradient-checkpointing", action="store_false", dest="gradient_checkpointing")

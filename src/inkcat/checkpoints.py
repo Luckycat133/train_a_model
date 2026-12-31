@@ -73,7 +73,7 @@ def validate_model_state(saved, current) -> None:
             raise ValueError(f"checkpoint model state shape mismatch for {name}: {shape}, expected {current[name].shape}")
 
 
-def _optimizer_groups(state) -> list:
+def optimizer_state_groups(state) -> list:
     if not isinstance(state, Mapping) or not isinstance(state.get("state"), Mapping):
         raise ValueError("checkpoint optimizer_state_dict must contain state and param_groups")
     groups = state.get("param_groups")
@@ -91,6 +91,26 @@ def _optimizer_groups(state) -> list:
             raise ValueError(f"checkpoint optimizer state has unknown parameter ID {param_id!r}")
         if not isinstance(param_state, Mapping):
             raise ValueError(f"checkpoint optimizer state for parameter {param_id} must be a mapping")
+    return groups
+
+
+def optimizer_parameter_names(model, optimizer):
+    """Bind optimizer slots to model parameters, including same-shaped slots."""
+    named_parameters = getattr(model, "named_parameters", None)
+    if not callable(named_parameters):
+        return None
+    names = {id(param): name for name, param in named_parameters()}
+    groups = []
+    seen = set()
+    for group in optimizer.param_groups:
+        group_names = []
+        for parameter in group["params"]:
+            identity = id(parameter)
+            if identity not in names or identity in seen:
+                raise ValueError("optimizer parameter must belong to the model exactly once")
+            seen.add(identity)
+            group_names.append(names[identity])
+        groups.append(group_names)
     return groups
 
 
@@ -141,7 +161,7 @@ def _validate_optimizer_shapes(saved_state, saved_groups, optimizer) -> None:
                 )
 
 
-def validate_training_payload(payload, path, config, model_state, optimizer) -> int:
+def validate_training_payload(payload, path, config, model_state, optimizer, *, parameter_names=None) -> int:
     """Validate a full training resume, not inference/init-only weights."""
     if not isinstance(payload, Mapping) or payload.get("schema_version") != CHECKPOINT_SCHEMA:
         raise ValueError(f"{path}: unsupported training checkpoint schema; use a full {CHECKPOINT_SCHEMA} checkpoint")
@@ -156,7 +176,7 @@ def validate_training_payload(payload, path, config, model_state, optimizer) -> 
         raise ValueError(f"{path}: checkpoint optimizer implementation differs from {type(optimizer).__name__}")
     if "optimizer_state_dict" not in payload:
         raise ValueError(f"{path}: checkpoint is missing optimizer_state_dict")
-    saved_groups = _optimizer_groups(payload["optimizer_state_dict"])
+    saved_groups = optimizer_state_groups(payload["optimizer_state_dict"])
     # The old in-memory optimizer state may itself be damaged by a failed
     # update. A valid checkpoint must be able to replace it; only compare the
     # live parameter topology, not its potentially corrupt moment buffers.
@@ -164,6 +184,23 @@ def validate_training_payload(payload, path, config, model_state, optimizer) -> 
     if [len(g["params"]) for g in saved_groups] != [len(g["params"]) for g in current_groups]:
         raise ValueError(f"{path}: checkpoint optimizer parameter groups differ")
     _validate_optimizer_shapes(payload["optimizer_state_dict"], saved_groups, optimizer)
+    if "optimizer_param_names" in payload:
+        if parameter_names is None or payload["optimizer_param_names"] != parameter_names:
+            raise ValueError(f"{path}: checkpoint optimizer parameter name/order differs")
+    elif parameter_names is not None:
+        warnings.warn("legacy checkpoint has no optimizer parameter-name binding; checked positional group/shape only",
+                      RuntimeWarning, stacklevel=2)
+    # Before optimizer_impl was recorded, adamw8bit could have meant either
+    # bitsandbytes or the built-in Adafactor fallback. Do not cross those states.
+    if saved_config.get("optimizer") == "adamw8bit" and "optimizer_impl" not in saved_config:
+        states = [state for state in payload["optimizer_state_dict"]["state"].values() if state]
+        if states:
+            is_factored = all(set(state) in ({"step", "row", "col"}, {"step", "exp_avg_sq"}) for state in states)
+            is_quantized = all("state1" in state and "state2" in state for state in states)
+            impl = type(optimizer).__name__
+            if not ((is_factored and not is_quantized and impl == "MemoryEfficientAdafactor")
+                    or (is_quantized and not is_factored and impl == "AdamW8bit")):
+                raise ValueError(f"{path}: legacy adamw8bit checkpoint optimizer implementation cannot be verified as {impl}")
     meta = payload.get("meta", {})
     if not isinstance(meta, Mapping) or ("step" in meta and (type(meta["step"]) is not int or meta["step"] != step)):
         raise ValueError(f"{path}: invalid checkpoint step metadata")

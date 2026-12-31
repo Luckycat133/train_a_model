@@ -41,7 +41,7 @@ from .chat_template import Message, render_conversation
 from .checkpoints import (
     checkpoint_candidates, checkpoint_filename_step, resume_progress, validate_model_state,
 )
-from .config import ModelSpec, MODEL_PRESETS
+from .config import ModelSpec, MODEL_PRESETS, SUPPORTED_OPTIMIZERS
 from .evaluation import (
     compute_generation_metrics, finite_metric_or_none, generation_summary, generation_token_metrics,
     load_evaluation_panel, reject_report_input_alias, resume_token_accounting, validate_generation_options, validate_training_metrics,
@@ -440,6 +440,8 @@ def _benchmark_one(
     )
     return {
         "param_count": int(param_count),
+        "optimizer_impl": type(optimizer).__name__,
+        "optimizer_fused": all(group.get("fused", False) is True for group in optimizer.param_groups),
         "peak_vram_mb": round(float(peak_vram), 2),
         "tok_s": round(float(micro_batch * seq_len * len(losses) / dt), 4),
         "supervised_tok_s": round(supervised_tokens / dt, 4),
@@ -492,6 +494,8 @@ def run_benchmark_entries(
         entry_result: dict[str, Any] = {
             "preset": spec.name,
             "optimizer": optimizer_name,
+            "optimizer_impl": None,
+            "optimizer_fused": None,
             "seq_len": seq_len,
             "micro_batch": micro_batch,
             "device": device,
@@ -513,7 +517,7 @@ def run_benchmark_entries(
                 raise ValueError("benchmark requires seq_len >= 2 and micro_batch > 0")
             if seq_len > spec.max_position_embeddings:
                 raise ValueError(f"benchmark seq_len exceeds model context limit {spec.max_position_embeddings}")
-            if optimizer_name not in ("adamw", "adamw8bit", "adafactor", "sgd"):
+            if optimizer_name not in SUPPORTED_OPTIMIZERS:
                 raise ValueError(f"unsupported benchmark optimizer: {optimizer_name!r}")
             metrics = _benchmark_one(
                 spec=spec,
@@ -843,6 +847,8 @@ def run_pretrain(
             "state": state,
             "preset": spec.name,
             "optimizer": optimizer,
+            "optimizer_impl": type(trainer.optimizer).__name__,
+            "optimizer_fused": all(group.get("fused", False) is True for group in trainer.optimizer.param_groups),
             "step": step,
             "max_steps": max_steps,
             "window_cursor": window_cursor,
@@ -1170,6 +1176,8 @@ def run_sft(
             "state": state,
             "preset": spec.name,
             "optimizer": optimizer,
+            "optimizer_impl": type(trainer.optimizer).__name__,
+            "optimizer_fused": all(group.get("fused", False) is True for group in trainer.optimizer.param_groups),
             "step": step,
             "max_steps": max_steps,
             "window_cursor": example_cursor,
@@ -1484,7 +1492,7 @@ def export_fp16_weights(
 # CLI
 # ---------------------------------------------------------------------------
 
-_OPTIMIZER_CHOICES = ("adamw", "adamw8bit", "adafactor", "sgd")
+_OPTIMIZER_CHOICES = SUPPORTED_OPTIMIZERS
 
 
 def _build_parser() -> argparse.ArgumentParser:

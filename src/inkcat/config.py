@@ -140,33 +140,46 @@ MODEL_PRESETS: Dict[str, ModelSpec] = {
 }
 
 
-def estimate_parameter_count(spec: ModelSpec) -> int:
-    """Estimate total trainable parameter count for a :class:`ModelSpec`.
+def _decoder_parameter_shapes(spec: ModelSpec):
+    """Unique trainable tensors of the current decoder, including final norm."""
+    for name in ("vocab_size", "hidden_size", "num_layers", "num_attention_heads",
+                 "num_key_value_heads", "intermediate_size", "max_position_embeddings"):
+        _validate_positive_int(getattr(spec, name), name)
+    h, i = spec.hidden_size, spec.intermediate_size
+    if h % spec.num_attention_heads or spec.num_attention_heads % spec.num_key_value_heads:
+        raise ValueError("model attention dimensions/head counts are not divisible")
+    if (h // spec.num_attention_heads) % 2:
+        raise ValueError("model head dimension must be even for RoPE")
+    kv_dim = h * spec.num_key_value_heads // spec.num_attention_heads
+    yield (spec.vocab_size, h)
+    for _ in range(spec.num_layers):
+        yield (h + 2 * kv_dim, h)  # fused QKV
+        yield (h, h)              # attention output
+        yield (2 * i, h)          # fused SwiGLU gate/up
+        yield (h, i)              # SwiGLU down
+        yield (h,)                # input RMSNorm
+        yield (h,)                # post-attention RMSNorm
+    yield (h,)                    # final RMSNorm
+    if not spec.tie_word_embeddings:
+        yield (spec.vocab_size, h)
 
-    Counts token embeddings, per-layer attention (QKV + output), two RMSNorms,
-    SwiGLU MLP (gate/up/down), the LM head unless tied, and an approximate
-    vision encoder when ``vision_enabled`` is set.
-    """
+
+def estimate_parameter_count(spec: ModelSpec) -> int:
+    """Exact current text decoder count; future vision encoder is approximate."""
     if not isinstance(spec, ModelSpec):
         raise TypeError("spec must be a ModelSpec instance")
-
-    total = spec.vocab_size * spec.hidden_size
-    kv_dim = spec.hidden_size * spec.num_key_value_heads // spec.num_attention_heads
-    for _ in range(spec.num_layers):
-        total += spec.hidden_size * (spec.hidden_size + 2 * kv_dim)  # QKV projections
-        total += spec.hidden_size * spec.hidden_size                  # attention output
-        total += 2 * spec.hidden_size                                 # 2 x RMSNorm
-        total += 3 * spec.hidden_size * spec.intermediate_size        # SwiGLU MLP
-    if not spec.tie_word_embeddings:
-        total += spec.vocab_size * spec.hidden_size  # LM head
+    total = sum(math.prod(shape) for shape in _decoder_parameter_shapes(spec))
     if spec.vision_enabled:
-        total += spec.hidden_size * spec.hidden_size * 4  # vision encoder (approx.)
-    return int(total)
+        total += spec.hidden_size * spec.hidden_size * 4  # future vision encoder (approx.)
+    return total
 
 
 _PRECISION_BYTES = {"bf16": 2, "fp16": 2, "fp32": 4, "int8": 1}
+SUPPORTED_OPTIMIZERS = ("adamw", "adamw8bit", "adafactor", "sgd")
+# Generic planning assumptions for unimplemented/future precision storage.
+# They are deliberately separate from the real Inkcat Torch optimizer states.
 _OPTIMIZER_STATE_BYTES = {"adamw": 8, "adamw8bit": 2, "adafactor": 1, "sgd": 4}
-# Optimizers that additionally keep a FP32 master copy under fp16/bf16.
+# Hypothetical optimizers with a separate FP32 master copy under fp16/bf16.
 _FP16_MASTER_OPTIMIZERS = {"adamw", "adamw8bit", "adafactor"}
 _BYTES_PER_GB = 1024 ** 3
 # Sequence-chunked CE uses one rematerialized logits chunk at a time:
@@ -182,34 +195,70 @@ def _validate_positive_int(value: int, name: str) -> int:
     return value
 
 
+def uses_inkcat_torch_storage(spec: ModelSpec, hardware: HardwareProfile, lora_rank: int = 0) -> bool:
+    return (hardware.recommended_backend in ("torch-cuda", "torch-cpu")
+            and lora_rank == 0 and not spec.vision_enabled)
+
+
+def resolve_training_precision(precision: str | None, hardware: HardwareProfile, *, inkcat_torch: bool) -> str:
+    """Resolve compute precision, distinct from actual parameter storage."""
+    if precision is None:
+        if hardware.recommended_backend == "torch-cpu":
+            precision = "fp32"
+        else:
+            precision = "bf16" if hardware.supports_bf16 else "fp16"
+    if precision not in _PRECISION_BYTES:
+        raise ValueError(f"unsupported precision: {precision!r}")
+    if precision == "bf16" and not hardware.supports_bf16:
+        raise ValueError(f"bf16 is not supported by {hardware.name}")
+    if inkcat_torch:
+        allowed = ("fp32", "fp16") if hardware.recommended_backend == "torch-cuda" else ("fp32",)
+        if precision not in allowed:
+            raise ValueError(f"{precision} is not supported by the current Inkcat {hardware.recommended_backend} trainer")
+    return precision
+
+
+def optimizer_state_basis(spec: ModelSpec, hardware: HardwareProfile, optimizer: str, lora_rank: int) -> str:
+    if not uses_inkcat_torch_storage(spec, hardware, lora_rank):
+        return "hypothetical_bytes_per_parameter"
+    if optimizer == "adamw8bit":
+        return ("adafactor_fallback_cpu" if hardware.recommended_backend == "torch-cpu"
+                else "conservative_fp32_adamw_reserve_unverified_8bit")
+    return {"adamw": "fp32_adamw_moments_and_steps", "adafactor": "fp32_factored_moments",
+            "sgd": "sgd_without_momentum"}[optimizer]
+
+
 def estimate_training_memory_gb(
     spec: ModelSpec,
     hardware: HardwareProfile | str,
     *,
     batch_size: int = 2,
     seq_len: int = 4096,
-    precision: str = "bf16",
+    precision: str | None = None,
     optimizer: str = "adamw",
     lora_rank: int = 0,
     gradient_checkpointing: bool = True,
     chunked_ce: bool = True,
+    prediction_seq_len: int | None = None,
 ) -> dict:
-    """Estimate per-device training memory in GB.
+    """Estimate training tensor sizes in GiB (legacy result keys use ``_gb``).
 
-    Strictly rejects booleans where integers are expected, non-positive or
-    non-finite numbers, and unknown precision/optimizer names.
+    The current text-only full-parameter Torch runner stores weights and grads
+    in FP32 even under FP16 autocast; there is no separate master copy. AdamW
+    has two FP32 moments and a scalar step per tensor, Adafactor has FP32 row/
+    column moments for matrices and full moments otherwise, and SGD has no
+    momentum. CUDA adamw8bit is optional and unmeasured, so reserve FP32 AdamW
+    state rather than promise a quantization ratio; CPU uses Adafactor fallback.
+    Future MLX/vision/LoRA shape plans retain explicitly hypothetical storage
+    assumptions, not implemented training guarantees.
 
-    Optimizer state bytes per trainable parameter:
-      - ``adamw``:     8 (FP32 momentum + variance)           [+4 FP32 master under fp16/bf16]
-      - ``adamw8bit``: 2 (8-bit momentum + variance)          [+4 FP32 master under fp16/bf16]
-      - ``adafactor``: 1 (factored second moment)             [+4 FP32 master under fp16/bf16]
-      - ``sgd``:       4 (FP32 momentum)
-
-    When ``chunked_ce`` is true the LM-head logits buffer is
-    ``batch_size * min(seq_len, 256) * vocab_size * 4`` instead of the full
-    ``batch_size * seq_len * vocab_size * 4`` (a theoretical 4x single-logits-
-    buffer ratio at ``seq_len=1024``, 8x at 2048). These are shape estimates,
-    not measured peak CUDA allocation.
+    The activation term is a heuristic; chunked CE budgets one FP32 logits
+    buffer. ``seq_len`` describes input positions; ``prediction_seq_len`` may
+    specify shifted targets separately (default: the full input size as a
+    conservative shape bound). This low-level shape estimator does not check
+    context limits; ``build_training_plan`` checks runnable windows. The total
+    excludes transient workspaces, allocator/runtime overhead, autocast weight
+    caches and SDPA fallback memory: it is not measured peak CUDA allocation.
     """
     if not isinstance(spec, ModelSpec):
         raise TypeError("spec must be a ModelSpec instance")
@@ -222,63 +271,69 @@ def estimate_training_memory_gb(
 
     _validate_positive_int(batch_size, "batch_size")
     _validate_positive_int(seq_len, "seq_len")
+    if prediction_seq_len is None:
+        prediction_seq_len = seq_len
+    _validate_positive_int(prediction_seq_len, "prediction_seq_len")
+    if prediction_seq_len > seq_len:
+        raise ValueError("prediction_seq_len cannot exceed input seq_len")
     if isinstance(lora_rank, bool) or not isinstance(lora_rank, int):
         raise TypeError("lora_rank must be an integer")
     if lora_rank < 0:
         raise ValueError("lora_rank must be >= 0")
-    if precision not in _PRECISION_BYTES:
-        raise ValueError(f"unsupported precision: {precision!r}")
-    if optimizer not in _OPTIMIZER_STATE_BYTES:
+    if optimizer not in SUPPORTED_OPTIMIZERS:
         raise ValueError(f"unsupported optimizer: {optimizer!r}")
     if not isinstance(gradient_checkpointing, bool):
         raise TypeError("gradient_checkpointing must be a bool")
     if not isinstance(chunked_ce, bool):
         raise TypeError("chunked_ce must be a bool")
-    for label, value in (
-        ("unified_memory_gb", hardware.unified_memory_gb),
-        ("usable_memory_fraction", hardware.usable_memory_fraction),
-    ):
-        if not math.isfinite(value):
-            raise ValueError(f"hardware.{label} must be finite, got {value}")
+    for label, value in (("unified_memory_gb", hardware.unified_memory_gb),
+                         ("usable_memory_fraction", hardware.usable_memory_fraction)):
+        if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"hardware.{label} must be finite and positive, got {value}")
+    if hardware.usable_memory_fraction > 1:
+        raise ValueError("hardware.usable_memory_fraction must not exceed 1")
 
-    param_bytes = _PRECISION_BYTES[precision]
+    inkcat_torch = uses_inkcat_torch_storage(spec, hardware, lora_rank)
+    precision = resolve_training_precision(precision, hardware, inkcat_torch=inkcat_torch)
+    compute_bytes = _PRECISION_BYTES[precision]
+    param_bytes = 4 if inkcat_torch else compute_bytes
     total_params = estimate_parameter_count(spec)
 
     def to_gb(bytes_value: int) -> float:
         return bytes_value / _BYTES_PER_GB
 
     weights_gb = to_gb(total_params * param_bytes)
-
     if lora_rank > 0:
-        # LoRA adapters on the four attention projections per layer.
+        # Future LoRA adapters on four attention projections per layer.
         trainable_params = spec.num_layers * 8 * spec.hidden_size * lora_rank
     else:
         trainable_params = total_params
-
     grads_gb = to_gb(trainable_params * param_bytes)
 
-    optimizer_bytes_per_param = _OPTIMIZER_STATE_BYTES[optimizer]
-    if optimizer in _FP16_MASTER_OPTIMIZERS and precision in ("fp16", "bf16"):
-        optimizer_bytes_per_param += 4  # FP32 master copy
-    optimizer_gb = to_gb(trainable_params * optimizer_bytes_per_param)
+    if inkcat_torch:
+        shapes = tuple(_decoder_parameter_shapes(spec))
+        basis = optimizer_state_basis(spec, hardware, optimizer, lora_rank)
+        if basis in ("fp32_factored_moments", "adafactor_fallback_cpu"):
+            optimizer_bytes = 4 * sum(sum(shape) if len(shape) == 2 else math.prod(shape) for shape in shapes)
+        elif basis == "sgd_without_momentum":
+            optimizer_bytes = 0
+        else:
+            optimizer_bytes = trainable_params * 8 + len(shapes) * 4
+    else:
+        optimizer_bytes_per_param = _OPTIMIZER_STATE_BYTES[optimizer]
+        if optimizer in _FP16_MASTER_OPTIMIZERS and precision in ("fp16", "bf16"):
+            optimizer_bytes_per_param += 4
+        optimizer_bytes = trainable_params * optimizer_bytes_per_param
+    optimizer_gb = to_gb(optimizer_bytes)
 
-    activation_bytes = (
-        batch_size * seq_len * spec.hidden_size * spec.num_layers * param_bytes * 4
-    )
+    activation_bytes = batch_size * seq_len * spec.hidden_size * spec.num_layers * compute_bytes * 4
     if gradient_checkpointing:
-        activation_bytes = int(activation_bytes * 0.5)
+        activation_bytes //= 2
     activations_gb = to_gb(activation_bytes)
-
-    # FP32 logits buffer for the chunked cross-entropy loss.
-    ce_seq_len = min(seq_len, _CHUNKED_CE_CHUNK_SEQ_LEN) if chunked_ce else seq_len
-    logits_bytes = batch_size * ce_seq_len * spec.vocab_size * 4
-    logits_gb = to_gb(logits_bytes)
-
+    ce_seq_len = min(prediction_seq_len, _CHUNKED_CE_CHUNK_SEQ_LEN) if chunked_ce else prediction_seq_len
+    logits_gb = to_gb(batch_size * ce_seq_len * spec.vocab_size * 4)
     total_gb = weights_gb + grads_gb + optimizer_gb + activations_gb + logits_gb
     usable_budget_gb = hardware.unified_memory_gb * hardware.usable_memory_fraction
-    fits_hardware = total_gb <= usable_budget_gb
-    headroom_gb = usable_budget_gb - total_gb
-
     return {
         "weights_gb": weights_gb,
         "grads_gb": grads_gb,
@@ -287,6 +342,6 @@ def estimate_training_memory_gb(
         "logits_gb": logits_gb,
         "total_gb": total_gb,
         "usable_budget_gb": usable_budget_gb,
-        "fits_hardware": bool(fits_hardware),
-        "headroom_gb": headroom_gb,
+        "fits_hardware": total_gb <= usable_budget_gb,
+        "headroom_gb": usable_budget_gb - total_gb,
     }

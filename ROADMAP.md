@@ -12,8 +12,8 @@
 ## `Inkcat 0.2`（当前聚焦 · Colab T4 古文聊天）
 
 ### 阶段 0.2.0（已完成）：T4 算子优化、参数扩档与训练引擎
-- 将参数规模从 `126M` 重新评估并调大至 **`513M`（T4 主力全参 Fused AdamW，~7.91 GB）** 与 **`1.07B`（T4 全参 Adafactor，~9.19 GB）**，并规划后续 **`2.97B` / `6.27B`** 档位。
-- 落地 `kernels.py`、`model.py`、`trainer_t4.py`（Chunked CE、Fused QKV+GQA MemEff SDPA、Fused SwiGLU、Fused RMSNorm、预缓存 RoPE、Adafactor/Fused AdamW、FP16 AMP + 梯度检查点 + 古文聊天 `-100` 响应掩码 + 原子 `weights_only=True` 检查点），通过纯标准库 76 项回归 + 真实 PyTorch CPU CI 算子与梯度等价验证。
+- 将参数规模从 `126M` 重新评估并调大至 **`513M`（T4 主力全参 Fused AdamW，张量预算约 7.91 GiB）** 与 **`1.07B`（T4 全参 Adafactor，张量预算约 8.19 GiB）**，并规划后续 **`2.97B` / `6.27B`** 档位。
+- 落地 `kernels.py`、`model.py`、`trainer_t4.py`（Chunked CE、Fused QKV+GQA MemEff SDPA、Fused SwiGLU、Fused RMSNorm、预缓存 RoPE、Adafactor/Fused AdamW、FP16 AMP + 梯度检查点 + 古文聊天 `-100` 响应掩码 + 原子 `weights_only=True` 检查点），通过纯标准库回归 + 真实 PyTorch CPU CI 算子与梯度等价验证。
 
 ### 阶段 0.2.1（进行中 · Colab T4）：纯古文预训练与诗意域强化
 - 在免费 Colab T4 上基于 `8,984 万` 非史志纯古文 token（诗词、文总集、四库别集、诗话、词话、艺藏、子部诸子/笔记）+ 冻结 R4b 语料开展 `inkcat-0.2-t4-500m`（及 `1.07B` 压测对照）预训练，验证实测 T4 吞吐（`tok/s`）与峰值显存。

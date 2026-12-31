@@ -6,12 +6,13 @@
 
 ## [0.2.0-dev] - 2026-12-29
 
-- **目标收敛与参数量重新评估调大**：明确 `Inkcat 0.2` 以 **Colab Tesla T4（16 GB, `sm_75`）** 为主力算力、以**纯古文聊天能力**（聊天/写诗/改诗/文言写作）为核心交付目标（多语言/识图/工具调用/推理/Agent 保留为 `0.3+` 后续规划）；将模型档位大幅调大为 `inkcat-0.2-t4-500m`（~513M，T4 主力全参 Fused AdamW `7.91 GB`）、`inkcat-0.2-t4-1b`（~1.07B，T4 极限全参 Adafactor `9.19 GB`）、`inkcat-0.2-3b`（~2.97B，后续 M5P 64G）与 `inkcat-0.2-7b`（~6.27B，后续 M2U 192G）。
+- **目标收敛与参数量重新评估调大**：明确 `Inkcat 0.2` 以 **Colab Tesla T4（16 GB, `sm_75`）** 为主力算力、以**纯古文聊天能力**（聊天/写诗/改诗/文言写作）为核心交付目标（多语言/识图/工具调用/推理/Agent 保留为 `0.3+` 后续规划）；将模型档位大幅调大为 `inkcat-0.2-t4-500m`（~513M，T4 主力全参 Fused AdamW 张量预算 `7.91 GiB`）、`inkcat-0.2-t4-1b`（~1.07B，T4 极限全参 Adafactor 张量预算 `8.19 GiB`）、`inkcat-0.2-3b`（~2.97B，后续 M5P 64G）与 `inkcat-0.2-7b`（~6.27B，后续 M2U 192G）。
 - **新增 Tesla T4（`sm_75`）针对性无损算子优化与完整训练引擎**：
-  - `src/inkcat/kernels.py`：实现分块交叉熵 `chunked_cross_entropy`（8× Logits 显存压降，损失与梯度 `<1e-5` 数学等价）、融合 QKV + GQA + MemEff SDPA（`FusedGQAAttention`）、融合 SwiGLU（`FusedSwiGLU`）、原生 RMSNorm（`FusedRMSNorm`）、预缓存 `RotaryEmbedding`、零外部依赖 `MemoryEfficientAdafactor` 与 CUDA `AdamW(fused=True)` 工厂；采用延迟导入保持 CLI 与纯标准库零依赖。
+  - `src/inkcat/kernels.py`：实现分块交叉熵 `chunked_cross_entropy`（`seq=1024` 时单 logits 缓冲尺寸理论 4×，2048 时 8×；CPU 损失与梯度等价验证）、融合 QKV + GQA + MemEff SDPA（`FusedGQAAttention`）、融合 SwiGLU（`FusedSwiGLU`）、原生 RMSNorm（`FusedRMSNorm`）、预缓存 `RotaryEmbedding`、零外部依赖 `MemoryEfficientAdafactor` 与 CUDA `AdamW(fused=True)` 工厂；采用延迟导入保持 CLI 与纯标准库零依赖。
   - `src/inkcat/model.py`：新增 `InkcatForCausalLM`（Pre-RMSNorm + GQA + RoPE + SwiGLU + 权值共享 + 逐层梯度检查点 + KV Cache 生成）。
   - `src/inkcat/trainer_t4.py`：新增 `T4Trainer`、`T4TrainConfig`、余弦预热学习率与古文聊天 `-100` 提示掩码编码器，支持 FP16 AMP + `GradScaler`、梯度累积、吞吐/峰值显存统计与原子 `weights_only=True` 检查点读写。
   - 更新 `src/inkcat/config.py`、`src/inkcat/training.py` 与 `src/inkcat/cli.py`：支持 `adamw`/`adamw8bit`/`adafactor`/`sgd` 显存建模、`chunked_ce` 开关与 T4 自动 FP16 精度解析。
+- **优化器与规划口径校正**：Adafactor FP32 二阶矩恢复、极小梯度下溢保护、单矩阵 scratch 复用、明确优化器 fallback 与报告实现名；新 checkpoint 绑定优化器参数名顺序。重新按 FP32 持久参数/梯度与实际 moment 形状预算，校验模型实际输入上下文；张量预算非 CUDA 峰值实测。
 - **双轨 CI 验证**：纯标准库 76 项回归在 Python 3.9/3.11/3.12 全绿；新增 `.github/workflows/ci.yml` `torch-cpu-kernels` 作业，在真实 PyTorch CPU 上验证分块 CE 梯度等价、融合算子前反向、KV Cache 一致性、Adafactor 与原子检查点恢复（恒保 `quality_passed=false`）。
 
 ## [inkcat-v0.1] - 2026-12-29（归档发布 · 基于 `v0.10.38`）

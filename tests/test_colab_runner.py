@@ -731,6 +731,8 @@ def test_run_benchmark_entries_finite_metrics(tmp_path: Path) -> None:
     assert entry["tok_s"] > 0
     assert entry["sec_per_step"] > 0
     assert entry["param_count"] > 0
+    assert entry["optimizer"] == "adamw" and entry["optimizer_impl"] == "AdamW"
+    assert entry["optimizer_fused"] is False
     assert math.isfinite(entry["initial_loss"])
     assert math.isfinite(entry["final_loss"])
     assert entry["error"] is None
@@ -796,6 +798,7 @@ def test_run_pretrain_resume_pruning_and_status(tmp_path: Path) -> None:
     assert status1["step"] == 2
     assert status1["preset"] == spec.name
     assert status1["optimizer"] == "adamw"
+    assert status1["optimizer_impl"] == "AdamW" and status1["optimizer_fused"] is False
     # evaluate() ran (val_windows > 0): val_nll / val_ppl are present
     assert status1["val_nll"] is not None
     assert math.isfinite(status1["val_nll"])
@@ -824,6 +827,7 @@ def test_run_pretrain_resume_pruning_and_status(tmp_path: Path) -> None:
     )
     assert result2["step"] == 4
     status2 = json.loads(status_file.read_text(encoding="utf-8"))
+    assert status2["optimizer_impl"] == "AdamW" and status2["optimizer_fused"] is False
     assert status2["window_cursor"] == 8, status2
     # 8 train windows (val_windows=2): cursor 8 is exactly epoch 1
     assert status2["epoch"] == 8 // 8
@@ -931,6 +935,7 @@ def test_run_sft_loads_pretrain_checkpoint_and_writes_status(tmp_path: Path) -> 
     assert result["step"] == 2
     status = json.loads(sft_status.read_text(encoding="utf-8"))
     assert status["state"] == "completed"
+    assert status["optimizer_impl"] == "AdamW" and status["optimizer_fused"] is False
     assert status["quality_passed"] is False
     assert status["val_nll"] is not None
     assert math.isfinite(status["val_nll"])

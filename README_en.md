@@ -17,17 +17,19 @@
 - **Lossless Chunked Cross-Entropy (`chunked_cross_entropy`)**: rematerializes each projection/CE chunk during backward instead of retaining every vocabulary activation. A 256-position chunk gives a theoretical 4× single-logits-buffer ratio at sequence length 1024 (8× at 2048); loss/gradient equivalence is tested on real CPU PyTorch, not a measured CUDA peak-VRAM claim.
 - **Fused QKV + GQA + MemEff SDPA (`FusedGQAAttention`)**: single QKV GEMM, 6:1/8:1 GQA, `SDPBackend.EFFICIENT_ATTENTION` preference on `sm_75`, and KV-cached chat decoding.
 - **Fused SwiGLU (`FusedSwiGLU`), Fused RMSNorm (`FusedRMSNorm`), and Cached RoPE (`RotaryEmbedding`)**: 64/128/256-aligned dimensions for Turing Tensor Cores.
-- **Memory-Efficient Optimizers (`build_t4_optimizer`)**: CUDA `AdamW(fused=True)` for `513M` (~`7.91 GB` peak VRAM on T4) and built-in zero-dependency `MemoryEfficientAdafactor` for `1.07B` (~`9.19 GB` peak VRAM on T4).
+- **Memory-Efficient Optimizers (`build_t4_optimizer`)**: prefer CUDA `AdamW(fused=True)` for `513M`; built-in `MemoryEfficientAdafactor` stores FP32 row/column moments (`4 × (rows + cols)` bytes per matrix), preserves FP32 state after low-precision checkpoint restore, and reuses one FP32 matrix scratch. Missing optional `adamw8bit` dependencies/CPU fallback are explicit, and reports identify the actual implementation.
 - **T4 Classical Chat Trainer (`trainer_t4.py`)**: FP16 AMP + `GradScaler`, per-layer gradient checkpointing (`use_reentrant=False`), `-100` prompt-token loss masking for Classical Chat SFT, and atomic `weights_only=True` checkpoints.
 
 ## Scaled-Up Presets
 
-| Preset | Est. Params | Target Hardware | Mode (`chunked_ce=true`) | Est. Memory | Budget | Role |
+| Preset | Est. Params | Target Hardware | Mode (`chunked_ce=true`) | Est. Tensor Budget (not peak) | Budget | Role |
 | --- | ---: | --- | --- | ---: | ---: | --- |
-| `inkcat-0.2-t4-500m` | ~513M | Colab T4 16G | FP16 + Fused AdamW (`seq=1024, mb=2`) | `7.91 GB` | `13.6 GB` | Active 0.2 T4 primary |
-| `inkcat-0.2-t4-1b` | ~1.07B | Colab T4 16G | FP16 + Adafactor (`seq=1024, mb=1`) | `9.19 GB` | `13.6 GB` | Active 0.2 T4 1B tier |
-| `inkcat-0.2-3b` | ~2.97B | Mac mini M5P 64G | BF16 LoRA (`r=16, seq=4096`) | `8.43 GB` | `48.0 GB` | Future 0.3+ tier |
-| `inkcat-0.2-7b` | ~6.27B | Mac Studio M2U 192G | BF16 full AdamW (`seq=4096`) | `97.63 GB` | `153.6 GB` | Future 0.3+ flagship |
+| `inkcat-0.2-t4-500m` | ~513M | Colab T4 16G | FP16 + Fused AdamW (`seq=1024, mb=2`) | `7.91 GiB` | `13.6 GiB` | Active 0.2 T4 primary |
+| `inkcat-0.2-t4-1b` | ~1.07B | Colab T4 16G | FP16 + Adafactor (`seq=1024, mb=1`) | `8.19 GiB` | `13.6 GiB` | Active 0.2 T4 1B tier |
+| `inkcat-0.2-3b` | ~2.97B | Mac mini M5P 64G | BF16 LoRA (`r=16, seq=4096`) | `8.43 GiB` | `48.0 GiB` | Future 0.3+ tier |
+| `inkcat-0.2-7b` | ~6.27B | Mac Studio M2U 192G | BF16 full AdamW (`seq=4096`) | `97.63 GiB` | `153.6 GiB` | Future 0.3+ flagship |
+
+T4 estimates use FP32 parameter/gradient storage with FP16 autocast computation, actual optimizer persistent-state shapes and heuristic activation/logits sizes. The 1.07B Adafactor moment state is about 3.14 MiB. Excluded: transient workspaces, allocator/runtime overhead, autocast weight caches, and SDPA Math fallback memory. Estimated fit is not a measured CUDA peak or quality guarantee; future MLX/LoRA plans are hypothetical.
 
 ```bash
 pip install --no-deps -e .

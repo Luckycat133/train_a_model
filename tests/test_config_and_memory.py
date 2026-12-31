@@ -191,7 +191,7 @@ def test_t4_500m_fits_colab_t4_16g_adamw_chunked_ce() -> None:
     )
     assert result["fits_hardware"] is True
     assert result["total_gb"] <= 12.75  # fits 15 GiB usable on T4
-    # 8x logits-VRAM reduction: 2 * 256 * 16576 * 4 bytes
+    # 4x single-logits-buffer ratio at 1024: 2 * 256 * 16576 * 4 bytes
     assert abs(result["logits_gb"] - _gb(2 * 256 * 16576 * 4)) < 1e-6
 
 
@@ -224,15 +224,25 @@ def test_chunked_ce_logits_vram_reduction() -> None:
 def test_memory_estimate_optimizer_variants() -> None:
     spec = MODEL_PRESETS["inkcat-0.2-t4-1b"]
     params = estimate_parameter_count(spec)
+    hidden, intermediate = spec.hidden_size, spec.intermediate_size
+    kv_dim = hidden * spec.num_key_value_heads // spec.num_attention_heads
+    # Independently derive the exact current decoder state from its tensor
+    # layout: one embedding, six tensors/layer, final RMSNorm, tied head.
+    tensors = 2 + 6 * spec.num_layers
+    factored_elements = (spec.vocab_size + hidden + hidden + spec.num_layers * (
+        (hidden + 2 * kv_dim + hidden) + (hidden + hidden)
+        + (2 * intermediate + hidden) + (hidden + intermediate) + 2 * hidden
+    ))
     base = estimate_training_memory_gb(spec, "colab-t4-16g", precision="fp16", optimizer="sgd")
-    # sgd: 4 bytes/param, no master
-    assert abs(base["optimizer_gb"] - _gb(params * 4)) < 1e-6
     adamw = estimate_training_memory_gb(spec, "colab-t4-16g", precision="fp16", optimizer="adamw")
-    assert abs(adamw["optimizer_gb"] - _gb(params * 12)) < 1e-6  # 8 + 4 master
     adafactor = estimate_training_memory_gb(spec, "colab-t4-16g", precision="fp16", optimizer="adafactor")
-    assert abs(adafactor["optimizer_gb"] - _gb(params * 5)) < 1e-6  # 1 + 4 master
     adamw8bit = estimate_training_memory_gb(spec, "colab-t4-16g", precision="fp16", optimizer="adamw8bit")
-    assert abs(adamw8bit["optimizer_gb"] - _gb(params * 6)) < 1e-6  # 2 + 4 master
+    for result in (base, adamw, adafactor, adamw8bit):
+        assert result["weights_gb"] == result["grads_gb"] == _gb(params * 4)
+    assert base["optimizer_gb"] == 0  # actual SGD has no momentum
+    assert adamw["optimizer_gb"] == _gb(params * 8 + tensors * 4)
+    assert adafactor["optimizer_gb"] == _gb(factored_elements * 4)
+    assert adamw8bit["optimizer_gb"] == adamw["optimizer_gb"]  # conservative unknown CUDA implementation
     assert adamw["optimizer_gb"] > adafactor["optimizer_gb"] > base["optimizer_gb"]
 
 
