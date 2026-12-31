@@ -23,6 +23,7 @@ except Exception:  # torch not installed
     _HAS_TORCH = False
 
 from .chat_template import Message, render_conversation
+from .checkpoints import CHECKPOINT_SCHEMA, validate_step, validate_training_payload
 from .config import MODEL_PRESETS
 from .kernels import build_t4_optimizer
 
@@ -84,6 +85,8 @@ class T4TrainConfig:
             raise ValueError(f"unsupported stage: {self.stage!r}")
         if self.optimizer not in ("adamw", "adamw8bit", "adafactor", "sgd"):
             raise ValueError(f"unsupported optimizer: {self.optimizer!r}")
+        if self.grad_accum_steps <= 0:
+            raise ValueError("grad_accum_steps must be positive")
 
 
 def cosine_lr_with_warmup(step: int, warmup_steps: int, max_steps: int, peak_lr: float, min_lr: float) -> float:
@@ -208,6 +211,7 @@ class T4Trainer:
         self._running_loss_sum = 0.0
         self._step_loss_sum = 0.0
         self._start_time = time.perf_counter()
+        self._checkpoint_restore_failed = False
         if config.gradient_checkpointing and hasattr(self.model, "gradient_checkpointing_enable"):
             self.model.gradient_checkpointing_enable()
         elif not config.gradient_checkpointing and hasattr(self.model, "gradient_checkpointing_disable"):
@@ -219,6 +223,8 @@ class T4Trainer:
         Returns a metrics dict (loss, tok/s, peak VRAM, ...).  The optimizer
         steps every ``grad_accum_steps`` micro-batches.
         """
+        if self._checkpoint_restore_failed:
+            raise RuntimeError("checkpoint restore failed; reload a valid checkpoint before training")
         config = self.config
         model = self.model
         model.train()
@@ -294,12 +300,21 @@ class T4Trainer:
         """Atomic checkpoint save: temp file + fsync + os.replace."""
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for T4Trainer.save_checkpoint")
+        if self._checkpoint_restore_failed:
+            raise RuntimeError("checkpoint restore failed; reload a valid checkpoint before saving")
         config = self.config
+        if self._micro_step % config.grad_accum_steps:
+            raise RuntimeError("cannot save during an incomplete gradient accumulation window")
         path = Path(path)
+        saved_step = validate_step(self.global_step if step is None else step, path)
+        if meta is not None and (not isinstance(meta, dict) or ("step" in meta and (
+            type(meta["step"]) is not int or meta["step"] != saved_step
+        ))):
+            raise ValueError(f"{path}: invalid checkpoint step metadata")
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "schema_version": "inkcat-t4-checkpoint-v1",
-            "step": int(step if step is not None else self.global_step),
+            "schema_version": CHECKPOINT_SCHEMA,
+            "step": saved_step,
             "model_state_dict": {k: v.detach().cpu() for k, v in self.model.state_dict().items()},
             "optimizer_state_dict": self.optimizer.state_dict(),
             "scaler_state_dict": (
@@ -309,6 +324,7 @@ class T4Trainer:
                 "model_preset": config.model_preset,
                 "stage": config.stage,
                 "optimizer": config.optimizer,
+                "optimizer_impl": type(self.optimizer).__name__,
                 "lr": config.lr,
                 "min_lr": config.min_lr,
             },
@@ -330,19 +346,34 @@ class T4Trainer:
         return path
 
     def load_checkpoint(self, path, *, weights_only: bool = True) -> dict:
-        """Load checkpoint (``weights_only=True`` by default) into model+optimizer."""
+        """Restore a full training checkpoint, validating before state mutation.
+
+        A failed state application blocks training/saving until a fresh
+        successful restore; duplicating a T4 model and optimizer for an in-memory
+        rollback would not fit the device.
+        """
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for T4Trainer.load_checkpoint")
-        payload = torch.load(path, map_location=self.device, weights_only=weights_only)
-        missing, unexpected = self.model.load_state_dict(payload["model_state_dict"], strict=False)
-        if "optimizer_state_dict" in payload:
-            self.optimizer.load_state_dict(payload["optimizer_state_dict"])
+        payload = torch.load(path, map_location="cpu", weights_only=weights_only)
+        step = validate_training_payload(payload, path, self.config, self.model.state_dict(), self.optimizer)
+        # From this point a loader may have partially mutated state even if it
+        # raises. Leave the trainer blocked unless every component restores.
+        self._checkpoint_restore_failed = True
+        self.model.load_state_dict(payload["model_state_dict"], strict=True)
+        self.optimizer.load_state_dict(payload["optimizer_state_dict"])
         if self.scaler is not None and payload.get("scaler_state_dict"):
             self.scaler.load_state_dict(payload["scaler_state_dict"])
-        self.global_step = int(payload.get("step", 0))
+        self.optimizer.zero_grad(set_to_none=True)
+        self.global_step = step
+        self._micro_step = 0
+        self._running_tokens = 0
+        self._running_loss_sum = 0.0
+        self._step_loss_sum = 0.0
+        self._start_time = time.perf_counter()
+        self._checkpoint_restore_failed = False
         return {
             "step": self.global_step,
-            "missing_keys": list(missing),
-            "unexpected_keys": list(unexpected),
+            "missing_keys": [],
+            "unexpected_keys": [],
             "meta": payload.get("meta", {}),
         }

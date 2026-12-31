@@ -22,6 +22,7 @@
 
 - 支持 `pretrain` 与古文聊天 `sft` 双模式；SFT 采用 `enable_thinking=False` 对齐 `0.2` 古文聊天格式，把历史多轮作为上下文，仅监督最后一轮助手回复与 `<|eos|>`（不监督 EOS 后的模板换行）。若左截断移除了整段提示词，保留的首 token 仍仅作上下文；有且仅有可预测的后续 token 算入监督数。Colab 读取原有 `{"messages":[{"role":"user","content":"…"},{"role":"assistant","content":"…"}]}` JSONL 格式，接受 `user`、`assistant` 及历史上下文中的 `tool_response` 角色，预检所有训练与验证行；末轮不是助手、空回复、无效角色或正文中混入控制标记会报文件及行号，而不静默丢弃。预训练的原始 token 窗口格式不变。
 - 训练循环统一采用 `torch.amp.autocast("cuda", dtype=torch.float16)` + `GradScaler`（CPU 自动退化为 `nullcontext()`）、梯度累积、梯度范数裁剪、`zero_grad(set_to_none=True)` 与同目录临时文件 + `fsync` + `os.replace` 原子检查点（回载强制 `weights_only=True`）。
+- Colab 续训仅从完整 `inkcat-t4-checkpoint-v1` 恢复：核对文件步数、阶段/模型/优化器、模型键与张量形状、优化器参数组及已知状态形状，并使用真实保存的游标和随机种子。新检查点绑定启动时的训练数据指纹及窗口/切分配置；旧 v1 没有指纹时明确警告后按其有效游标续跑，不能声称已核验旧数据身份。SFT 初始化权重是独立入口，不复用预训练优化器和步数。只有梯度累积边界可以保存；每次成功推进至会话目标时先保存再评估，状态 JSON 中 `checkpoint_step` 表示已保存的重启步数（可能落后于内存中的 `step`），失败尽力记录 `failed` 及错误。保留数为 0 时不裁剪；损坏或歧义编号拒绝自动选择，不静默回退。此契约不保证跨硬件位级重现或进程被强制杀死后仍能写状态。
 
 ## 4. 0.3+ 预留扩展模块
 

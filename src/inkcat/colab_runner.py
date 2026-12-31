@@ -27,6 +27,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import warnings
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -38,12 +39,15 @@ except Exception:  # torch not installed
     _HAS_TORCH = False
 
 from .chat_template import Message, render_conversation
+from .checkpoints import (
+    checkpoint_candidates, checkpoint_filename_step, json_sha256, resume_progress, sft_feature_sha256,
+    sha256_file, validate_model_state,
+)
 from .config import ModelSpec, MODEL_PRESETS
 from .kernels import build_t4_optimizer
 from .trainer_t4 import ChatSFTBatchCollator, T4TrainConfig, T4Trainer, encode_final_reply
 
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
-_CHECKPOINT_RE = re.compile(r"checkpoint_step_(\d+)\.pt$")
 
 DEFAULT_SEED = 20261230
 DEFAULT_TARGET_VOCAB_SIZE = 16576
@@ -359,43 +363,51 @@ class PackedTokenWindowIndex:
 
 
 def find_latest_checkpoint(checkpoint_dir: Path | str) -> Optional[Path]:
-    """Return the ``checkpoint_step_*.pt`` file with the highest step number."""
-    directory = Path(checkpoint_dir)
-    if not directory.is_dir():
-        return None
-    latest: Optional[Path] = None
-    latest_step = -1
-    for path in directory.glob("checkpoint_step_*.pt"):
-        match = _CHECKPOINT_RE.search(path.name)
-        if not match:
-            continue
-        step = int(match.group(1))
-        if step > latest_step:
-            latest_step = step
-            latest = path
-    return latest
+    """Return the highest committed step, rejecting ambiguous or broken names."""
+    checkpoints = checkpoint_candidates(checkpoint_dir)
+    return checkpoints[-1][1] if checkpoints else None
+
+
+def _validate_retention(keep_last: int) -> None:
+    if type(keep_last) is not int or keep_last < 0:
+        raise ValueError("keep_last must be a non-negative integer (0 disables pruning)")
 
 
 def prune_old_checkpoints(checkpoint_dir: Path | str, keep_last: int = 2) -> list[Path]:
-    """Delete all but the last ``keep_last`` checkpoints; return removed paths."""
-    directory = Path(checkpoint_dir)
-    checkpoints: list[tuple[int, Path]] = []
-    if directory.is_dir():
-        for path in directory.glob("checkpoint_step_*.pt"):
-            match = _CHECKPOINT_RE.search(path.name)
-            if match:
-                checkpoints.append((int(match.group(1)), path))
-    checkpoints.sort(key=lambda item: item[0])
-    keep_last = max(0, int(keep_last))
-    to_remove = [path for _, path in checkpoints[:-keep_last]] if keep_last < len(checkpoints) else []
+    """Keep the last N committed files; zero retains all (disables pruning)."""
+    _validate_retention(keep_last)
+    checkpoints = checkpoint_candidates(checkpoint_dir)
+    to_remove = [path for _, path in checkpoints[:-keep_last]] if keep_last else []
     removed: list[Path] = []
     for path in to_remove:
         try:
             path.unlink()
             removed.append(path)
-        except OSError:
-            pass
+        except OSError as exc:
+            warnings.warn(f"could not prune checkpoint {path}: {exc}", RuntimeWarning, stacklevel=2)
     return removed
+
+
+def _validate_checkpoint_outputs(checkpoint_dir: Path | str, status_file: Path | str, keep_last: int) -> None:
+    _validate_retention(keep_last)
+    directory = Path(checkpoint_dir).resolve()
+    status_path = Path(status_file)
+    for candidate in (status_path, status_path.resolve()):
+        if candidate.parent.resolve() == directory and checkpoint_filename_step(candidate) is not None:
+            raise ValueError("status file must not overwrite a numbered checkpoint")
+
+
+@contextlib.contextmanager
+def _report_session_failures(write_status):
+    """Record a failed/interrupted session without obscuring the original error."""
+    try:
+        yield
+    except BaseException as exc:
+        try:
+            write_status("failed", error=f"{type(exc).__name__}: {exc}")
+        except Exception as status_error:
+            print(f"warning: could not report session failure: {status_error}", file=sys.stderr)
+        raise
 
 
 def atomic_write_json(path: Path | str, payload: dict[str, Any]) -> None:
@@ -656,6 +668,7 @@ def run_pretrain(
 ) -> dict:
     """Run (or resume) a pretraining session on a packed ``train.bin`` file."""
     _validate_training_batch(micro_batch, grad_accum)
+    _validate_checkpoint_outputs(checkpoint_dir, status_file, keep_checkpoints)
     index = PackedTokenWindowIndex(
         train_bin, seq_len=seq_len, val_windows=val_windows, seed=int(seed), vocab_size=spec.vocab_size
     )
@@ -676,6 +689,13 @@ def run_pretrain(
     status_file = Path(status_file)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     status_file.parent.mkdir(parents=True, exist_ok=True)
+    latest = find_latest_checkpoint(checkpoint_dir)
+    resume_context = {
+        "train_sha256": sha256_file(index.train_bin, expected_size=index.total_tokens * 2),
+        "seq_len": seq_len,
+        "val_windows": val_windows,
+        "num_train_windows": index.num_train_windows,
+    }
 
     model = InkcatForCausalLM(spec).to(device)  # _init_weights ran in __init__
     optim = build_t4_optimizer(
@@ -706,13 +726,11 @@ def run_pretrain(
     tokens_seen = 0
     latest_checkpoint: Optional[Path] = None
 
-    latest = find_latest_checkpoint(checkpoint_dir)
     if latest is not None:
         loaded = trainer.load_checkpoint(latest, weights_only=True)
-        step = int(loaded.get("step", 0))
-        meta = loaded.get("meta") or {}
-        window_cursor = int(meta.get("window_cursor", step))
-        tokens_seen = int(meta.get("tokens_seen", 0))
+        step, window_cursor, tokens_seen = resume_progress(
+            loaded, seed=int(seed), cursor_key="window_cursor", context=resume_context
+        )
         latest_checkpoint = latest
 
     target = (
@@ -792,13 +810,14 @@ def run_pretrain(
             "window_cursor": window_cursor,
             "tokens_seen": tokens_seen,
             "seed": int(seed),
+            "resume_context": resume_context,
         }
         trainer.save_checkpoint(ckpt_path, step=step, meta=meta)
-        prune_old_checkpoints(checkpoint_dir, keep_last=keep_checkpoints)
-        latest_checkpoint = find_latest_checkpoint(checkpoint_dir)
+        latest_checkpoint = ckpt_path
         last_save_time = time.perf_counter()
+        prune_old_checkpoints(checkpoint_dir, keep_last=keep_checkpoints)
 
-    def write_status(state: str) -> None:
+    def write_status(state: str, *, error: Optional[str] = None) -> None:
         if last_metrics is None:
             train_loss = None
             tok_s = 0.0
@@ -826,49 +845,55 @@ def run_pretrain(
             "latest_checkpoint": (
                 str(latest_checkpoint) if latest_checkpoint is not None else None
             ),
+            "checkpoint_step": checkpoint_filename_step(latest_checkpoint) if latest_checkpoint is not None else None,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "quality_passed": False,
         }
+        if error is not None:
+            payload["error"] = error
         atomic_write_json(status_file, payload)
 
     # Immediate live status for remote monitoring, before any training step.
-    write_status("running")
+    with _report_session_failures(write_status):
+        write_status("running")
 
-    while step < target:
-        for _ in range(grad_accum):
-            if step >= target:
-                break
-            seqs = []
-            for _ in range(micro_batch):
-                abs_window = index.train_window_id(window_cursor)
-                window_cursor += 1
-                x, y = index.read_window(abs_window)
-                seqs.append(x + [y[-1]])
-            batch = {
-                "input_ids": torch.tensor(seqs, dtype=torch.long, device=device),
-                "labels": torch.tensor(seqs, dtype=torch.long, device=device),
-            }
-            last_metrics = trainer.train_step(batch)
-            step = trainer.global_step
-            tokens_seen += int(last_metrics["tokens"])
-            if last_metrics["stepped"]:
-                do_eval = eval_every_steps > 0 and (
-                    step % eval_every_steps == 0 or step == target
-                )
-                now = time.perf_counter()
-                do_save = (
-                    save_every_steps > 0
-                    and (step % save_every_steps == 0 or step == target)
-                ) or (now - last_save_time) >= save_every_seconds
-                if do_eval:
-                    evaluate()
-                    generate_samples()
-                if do_save:
-                    save_current()
-                write_status("running")
-                break
+        while step < target:
+            for _ in range(grad_accum):
+                if step >= target:
+                    break
+                seqs = []
+                for _ in range(micro_batch):
+                    abs_window = index.train_window_id(window_cursor)
+                    window_cursor += 1
+                    x, y = index.read_window(abs_window)
+                    seqs.append(x + [y[-1]])
+                batch = {
+                    "input_ids": torch.tensor(seqs, dtype=torch.long, device=device),
+                    "labels": torch.tensor(seqs, dtype=torch.long, device=device),
+                }
+                last_metrics = trainer.train_step(batch)
+                step = trainer.global_step
+                tokens_seen += int(last_metrics["tokens"])
+                if last_metrics["stepped"]:
+                    do_eval = eval_every_steps > 0 and (
+                        step % eval_every_steps == 0 or step == target
+                    )
+                    now = time.perf_counter()
+                    do_save = (
+                        step == target
+                        or (save_every_steps > 0 and step % save_every_steps == 0)
+                        or (now - last_save_time) >= save_every_seconds
+                    )
+                    # Publish the restart point before optional evaluation/sampling.
+                    if do_save:
+                        save_current()
+                    if do_eval:
+                        evaluate()
+                        generate_samples()
+                    write_status("running")
+                    break
 
-    write_status("completed")
+        write_status("completed")
     return {
         "state": "completed",
         "step": step,
@@ -949,6 +974,9 @@ def run_sft(
 ) -> dict:
     """Run (or resume) a Classical Chinese SFT session on JSONL chat data."""
     _validate_training_batch(micro_batch, grad_accum)
+    _validate_checkpoint_outputs(checkpoint_dir, status_file, keep_checkpoints)
+    if init_checkpoint is not None and Path(init_checkpoint).resolve() == Path(status_file).resolve():
+        raise ValueError("status file must not overwrite the initialization checkpoint")
     if seq_len < 2:
         raise ValueError("--seq-len must be at least 2 for next-token SFT")
     tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path, target_vocab_size=spec.vocab_size)
@@ -970,6 +998,13 @@ def run_sft(
     status_file = Path(status_file)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     status_file.parent.mkdir(parents=True, exist_ok=True)
+    latest = find_latest_checkpoint(checkpoint_dir)
+    resume_context = {
+        "train_sha256": sft_feature_sha256(train_features),
+        "tokenizer_sha256": json_sha256(tokenizer.vocab),
+        "seq_len": seq_len,
+        "num_train_examples": len(train_features),
+    }
 
     collator = ChatSFTBatchCollator(pad_token_id=tokenizer.pad_id)
 
@@ -1002,17 +1037,18 @@ def run_sft(
     tokens_seen = 0
     latest_checkpoint: Optional[Path] = None
 
-    latest = find_latest_checkpoint(checkpoint_dir)
     if latest is not None:
         loaded = trainer.load_checkpoint(latest, weights_only=True)
-        step = int(loaded.get("step", 0))
-        meta = loaded.get("meta") or {}
-        example_cursor = int(meta.get("example_cursor", step))
-        tokens_seen = int(meta.get("tokens_seen", 0))
+        step, example_cursor, tokens_seen = resume_progress(
+            loaded, seed=int(seed), cursor_key="example_cursor", context=resume_context
+        )
         latest_checkpoint = latest
     elif init_checkpoint is not None:
-        payload = torch.load(init_checkpoint, map_location=device, weights_only=True)
-        model.load_state_dict(payload["model_state_dict"], strict=False)
+        payload = torch.load(init_checkpoint, map_location="cpu", weights_only=True)
+        if not isinstance(payload, dict) or "model_state_dict" not in payload:
+            raise ValueError(f"{init_checkpoint}: missing model_state_dict for SFT initialization")
+        validate_model_state(payload["model_state_dict"], model.state_dict())
+        model.load_state_dict(payload["model_state_dict"], strict=True)
 
     rng = random.Random(int(seed))
     order = list(range(len(train_features)))
@@ -1097,13 +1133,14 @@ def run_sft(
             "example_cursor": example_cursor,
             "tokens_seen": tokens_seen,
             "seed": int(seed),
+            "resume_context": resume_context,
         }
         trainer.save_checkpoint(ckpt_path, step=step, meta=meta)
-        prune_old_checkpoints(checkpoint_dir, keep_last=keep_checkpoints)
-        latest_checkpoint = find_latest_checkpoint(checkpoint_dir)
+        latest_checkpoint = ckpt_path
         last_save_time = time.perf_counter()
+        prune_old_checkpoints(checkpoint_dir, keep_last=keep_checkpoints)
 
-    def write_status(state: str) -> None:
+    def write_status(state: str, *, error: Optional[str] = None) -> None:
         if last_metrics is None:
             train_loss = None
             tok_s = 0.0
@@ -1131,43 +1168,49 @@ def run_sft(
             "latest_checkpoint": (
                 str(latest_checkpoint) if latest_checkpoint is not None else None
             ),
+            "checkpoint_step": checkpoint_filename_step(latest_checkpoint) if latest_checkpoint is not None else None,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "quality_passed": False,
         }
+        if error is not None:
+            payload["error"] = error
         atomic_write_json(status_file, payload)
 
-    write_status("running")
+    with _report_session_failures(write_status):
+        write_status("running")
 
-    while step < target:
-        for _ in range(grad_accum):
-            if step >= target:
-                break
-            batch_features: list[dict[str, Any]] = []
-            for _ in range(micro_batch):
-                batch_features.append(train_features[order[example_cursor % len(order)]])
-                example_cursor += 1
-            batch = collator(batch_features)
-            last_metrics = trainer.train_step(batch)
-            step = trainer.global_step
-            tokens_seen += int(last_metrics["tokens"])
-            if last_metrics["stepped"]:
-                do_eval = eval_every_steps > 0 and (
-                    step % eval_every_steps == 0 or step == target
-                )
-                now = time.perf_counter()
-                do_save = (
-                    save_every_steps > 0
-                    and (step % save_every_steps == 0 or step == target)
-                ) or (now - last_save_time) >= save_every_seconds
-                if do_eval:
-                    evaluate()
-                    generate_samples()
-                if do_save:
-                    save_current()
-                write_status("running")
-                break
+        while step < target:
+            for _ in range(grad_accum):
+                if step >= target:
+                    break
+                batch_features: list[dict[str, Any]] = []
+                for _ in range(micro_batch):
+                    batch_features.append(train_features[order[example_cursor % len(order)]])
+                    example_cursor += 1
+                batch = collator(batch_features)
+                last_metrics = trainer.train_step(batch)
+                step = trainer.global_step
+                tokens_seen += int(last_metrics["tokens"])
+                if last_metrics["stepped"]:
+                    do_eval = eval_every_steps > 0 and (
+                        step % eval_every_steps == 0 or step == target
+                    )
+                    now = time.perf_counter()
+                    do_save = (
+                        step == target
+                        or (save_every_steps > 0 and step % save_every_steps == 0)
+                        or (now - last_save_time) >= save_every_seconds
+                    )
+                    # Publish the restart point before optional evaluation/sampling.
+                    if do_save:
+                        save_current()
+                    if do_eval:
+                        evaluate()
+                        generate_samples()
+                    write_status("running")
+                    break
 
-    write_status("completed")
+        write_status("completed")
     return {
         "state": "completed",
         "step": step,
