@@ -13,7 +13,7 @@ import pytest
 from inkcat import colab_runner as runner
 from inkcat import trainer_t4 as training
 from inkcat.chat_template import Message, render_conversation
-from inkcat.config import MODEL_PRESETS
+from inkcat.config import MODEL_PRESETS, decoder_parameter_shapes
 
 
 def _vocab(tmp_path):
@@ -168,9 +168,11 @@ def offline_runner(monkeypatch, tmp_path):
     tokenizer = runner.UnicodeCharTokenizer.from_file(vocab_path)
     checkpoint = tmp_path / "checkpoint.pt"
     checkpoint.write_bytes(b"placeholder")
-    shape = SimpleNamespace(shape=(2, 3))
+    # Stub the exact model tensor layout without allocating production weights.
+    state = {name: SimpleNamespace(shape=shape) for name, shape in
+             decoder_parameter_shapes(MODEL_PRESETS["inkcat-0.2-t4-500m"]).items()}
     records = SimpleNamespace(
-        state={"weight": shape}, payload={"model_state_dict": {"weight": shape}},
+        state=state, payload={"model_state_dict": state},
         loaded=[], generated=[], losses=[], train_loss=1.0, validation_loss=lambda tokens: float(tokens),
         output_ids=[tokenizer.vocab["春"], tokenizer.unk_id, 16384, tokenizer.vocab["<|assistant|>"], tokenizer.eos_id],
     )
@@ -230,6 +232,9 @@ def offline_runner(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "inkcat.model", SimpleNamespace(InkcatForCausalLM=Model))
     monkeypatch.setattr(runner, "torch", torch)
     monkeypatch.setattr(runner, "_HAS_TORCH", True)
+    # Numeric value validation is exercised by the real CPU artifact suite;
+    # this fixture continues to test orchestration and exact structural checks.
+    monkeypatch.setattr(runner, "validate_weight_tensors", lambda *a, **k: None)
     monkeypatch.setattr(runner, "T4Trainer", Trainer)
     monkeypatch.setattr(runner, "build_t4_optimizer", lambda *a, **k: SimpleNamespace(param_groups=[{"lr": .001}]))
     monkeypatch.setattr(runner, "ChatSFTBatchCollator", lambda **k: lambda x: x)

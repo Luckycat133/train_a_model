@@ -53,6 +53,10 @@ from .training_data import (
     DEFAULT_SEED, PackedTokenWindowIndex, load_sft_partition, prepare_sft_partitions, read_source_json,
     tokenizer_data_report,
 )
+from .weight_artifacts import (
+    checkpoint_tokenizer_hash, export_weight_artifact, load_weight_artifact, validate_weight_tensors,
+    verify_fp16_sidecar, verify_tokenizer_hash,
+)
 
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
 
@@ -399,7 +403,8 @@ def _benchmark_one(
         is_cuda=device == "cuda",
     )
     config = T4TrainConfig(
-        model_preset=spec.name if spec.name in MODEL_PRESETS else "inkcat-0.2-t4-500m",
+        model_preset=spec.name,
+        model_spec=spec,
         stage="pretrain",
         optimizer=optimizer_name,
         lr=3e-4,
@@ -719,6 +724,7 @@ def run_pretrain(
         "val_windows": val_windows,
         "num_train_windows": index.num_train_windows,
     }
+    recorded_tokenizer_hash = data_report.get("tokenizer", {}).get("tokenizer_sha256")
 
     model = InkcatForCausalLM(spec).to(device)  # _init_weights ran in __init__
     optim = build_t4_optimizer(
@@ -728,9 +734,9 @@ def run_pretrain(
         weight_decay=0.1,
         is_cuda=device == "cuda",
     )
-    config_preset = spec.name if spec.name in MODEL_PRESETS else "inkcat-0.2-t4-500m"
     config = T4TrainConfig(
-        model_preset=config_preset,
+        model_preset=spec.name,
+        model_spec=spec,
         stage="pretrain",
         optimizer=optimizer,
         lr=lr,
@@ -766,6 +772,9 @@ def run_pretrain(
             loaded["meta"], stage="pretrain", cursor=window_cursor, seq_len=seq_len, tokens_seen=tokens_seen
         )
         step_basis = _resume_step_basis(loaded["meta"], step)
+        prior_hash = checkpoint_tokenizer_hash({"meta": loaded["meta"]})
+        verify_tokenizer_hash(prior_hash, recorded_tokenizer_hash)
+        recorded_tokenizer_hash = recorded_tokenizer_hash or prior_hash
         latest_checkpoint = latest
 
     target = (
@@ -828,6 +837,7 @@ def run_pretrain(
             "step_basis": step_basis,
             "seed": int(seed),
             "resume_context": resume_context,
+            "tokenizer_sha256": recorded_tokenizer_hash,
         }
         trainer.save_checkpoint(ckpt_path, step=step, meta=meta)
         latest_checkpoint = ckpt_path
@@ -1036,8 +1046,21 @@ def run_sft(
     }
 
     collator = ChatSFTBatchCollator(pad_token_id=tokenizer.pad_id)
-
+    initialization = None
+    artifact = None
+    if latest is None and init_checkpoint is not None:
+        artifact = load_weight_artifact(init_checkpoint, spec, torch)
+        validate_weight_tensors(artifact.state, torch)
+        verified = verify_tokenizer_hash(artifact.tokenizer_sha256, resume_context["tokenizer_sha256"])
+        initialization = {"source_format": artifact.source_format, "source_step": artifact.step,
+                          "source_identity_basis": artifact.identity_basis, "origin_identity_basis": artifact.origin_identity_basis,
+                          "origin_format": artifact.origin_format, "tokenizer_verified": verified}
     model = InkcatForCausalLM(spec).to(device)
+    if artifact is not None:
+        validate_model_state(artifact.state, model.state_dict())
+        model.load_state_dict(artifact.state, strict=True)
+        artifact.check()
+        del artifact
     optim = build_t4_optimizer(
         model,
         optimizer_name=optimizer,
@@ -1045,9 +1068,9 @@ def run_sft(
         weight_decay=0.1,
         is_cuda=device == "cuda",
     )
-    config_preset = spec.name if spec.name in MODEL_PRESETS else "inkcat-0.2-t4-500m"
     config = T4TrainConfig(
-        model_preset=config_preset,
+        model_preset=spec.name,
+        model_spec=spec,
         stage="sft",
         optimizer=optimizer,
         lr=lr,
@@ -1083,13 +1106,8 @@ def run_sft(
             loaded["meta"], stage="sft", cursor=example_cursor, seq_len=seq_len, tokens_seen=tokens_seen
         )
         step_basis = _resume_step_basis(loaded["meta"], step)
+        initialization = loaded["meta"].get("initialization")
         latest_checkpoint = latest
-    elif init_checkpoint is not None:
-        payload = torch.load(init_checkpoint, map_location="cpu", weights_only=True)
-        if not isinstance(payload, dict) or "model_state_dict" not in payload:
-            raise ValueError(f"{init_checkpoint}: missing model_state_dict for SFT initialization")
-        validate_model_state(payload["model_state_dict"], model.state_dict())
-        model.load_state_dict(payload["model_state_dict"], strict=True)
 
     rng = random.Random(int(seed))
     order = list(range(len(train_features)))
@@ -1157,6 +1175,7 @@ def run_sft(
             "step_basis": step_basis,
             "seed": int(seed),
             "resume_context": resume_context,
+            "initialization": initialization,
         }
         trainer.save_checkpoint(ckpt_path, step=step, meta=meta)
         latest_checkpoint = ckpt_path
@@ -1192,6 +1211,7 @@ def run_sft(
             "last_update_skip_reason": last_update_skip_reason,
             "step_basis": step_basis,
             "data_preflight": data_report,
+            "initialization": initialization,
             "train_loss": train_loss,
             **val_metrics,
             "val_step": val_step,
@@ -1275,6 +1295,7 @@ def run_sft(
         "last_update_skip_reason": last_update_skip_reason,
         "step_basis": step_basis,
         "data_preflight": data_report,
+        "initialization": initialization,
         "train_loss": finite_metric_or_none(last_metrics.get("loss")) if last_metrics else None,
         **val_metrics,
         "val_step": val_step,
@@ -1333,20 +1354,16 @@ def run_eval_chat(
     from .model import InkcatForCausalLM
 
     resolved_device = _resolve_device(device)
+    artifact = load_weight_artifact(checkpoint, spec, torch)
+    validate_weight_tensors(artifact.state, torch)
+    tokenizer_hash = tokenizer_data_report(tokenizer)["tokenizer_sha256"]
+    tokenizer_verified = verify_tokenizer_hash(artifact.tokenizer_sha256, tokenizer_hash)
     torch.manual_seed(int(seed))
     model = InkcatForCausalLM(spec).to(resolved_device)
-    payload = torch.load(Path(checkpoint), map_location="cpu", weights_only=True)
-    state_dict = payload
-    if isinstance(payload, dict) and "model_state_dict" in payload:
-        state_dict = payload["model_state_dict"]
-        explicit_preset = payload.get("preset")
-        config = payload.get("config")
-        saved_preset = config.get("model_preset") if isinstance(config, dict) else None
-        for declared in (explicit_preset, saved_preset):
-            if declared is not None and declared != preset:
-                raise ValueError(f"checkpoint preset {declared!r} differs from requested preset {preset!r}")
-    validate_model_state(state_dict, model.state_dict())
-    model.load_state_dict(state_dict, strict=True)
+    validate_model_state(artifact.state, model.state_dict())
+    model.load_state_dict(artifact.state, strict=True)
+    artifact.check()
+    artifact.state = {}  # load_state_dict copied the values; do not retain mapped source tensors
     model.eval()
 
     items: list[dict[str, Any]] = []
@@ -1383,6 +1400,14 @@ def run_eval_chat(
     report: dict[str, Any] = {
         "preset": preset,
         "checkpoint": str(checkpoint),
+        "checkpoint_step": artifact.step,
+        "checkpoint_format": artifact.source_format,
+        "checkpoint_identity_basis": artifact.identity_basis,
+        "checkpoint_origin_identity_basis": artifact.origin_identity_basis,
+        "checkpoint_origin_format": artifact.origin_format,
+        "checkpoint_tokenizer_sha256": artifact.tokenizer_sha256,
+        "tokenizer_sha256": tokenizer_hash,
+        "tokenizer_verified": tokenizer_verified,
         "device": resolved_device,
         "generation": {"max_new_tokens": max_new_tokens, "temperature": temperature, "top_k": top_k,
                        "top_p": top_p, "repetition_penalty": repetition_penalty, "seed": int(seed)},
@@ -1392,6 +1417,7 @@ def run_eval_chat(
         "items": items,
         "quality_passed": False,
     }
+    artifact.check()
     if output is not None:
         reject_report_input_alias(output, checkpoint, tokenizer_path, prompts_jsonl)
         atomic_write_json(Path(output), report)
@@ -1405,87 +1431,15 @@ def export_fp16_weights(
     preset: str = "inkcat-0.2-t4-500m",
     config_output: Optional[Path | str] = None,
 ) -> dict[str, Any]:
-    """Export a checkpoint's model weights as FP16 on CPU, stripping optimizer/scaler state."""
+    """Export validated model weights only; optional config is bound by SHA-256."""
     reject_report_input_alias(output, checkpoint)
     reject_report_input_alias(config_output, checkpoint, output)
-    _require_torch()
-    import torch  # noqa: F401
-
     if preset not in MODEL_PRESETS:
         raise KeyError(f"unknown model preset: {preset!r}")
-    spec = MODEL_PRESETS[preset]
-
-    payload = torch.load(Path(checkpoint), map_location="cpu", weights_only=True)
-    if isinstance(payload, dict) and "model_state_dict" in payload:
-        raw_state = payload["model_state_dict"]
-        step = int(payload.get("step", 0))
-    else:
-        raw_state = payload
-        step = 0
-
-    fp16_state: dict[str, Any] = {}
-    num_tensors = 0
-    param_count = 0
-    for key, tensor in raw_state.items():
-        num_tensors += 1
-        param_count += int(tensor.numel())
-        t = tensor.detach().cpu()
-        if t.is_floating_point():
-            t = t.to(dtype=torch.float16)
-        fp16_state[key] = t
-
-    export_payload = {
-        "schema_version": "inkcat-0.2-fp16-v1",
-        "preset": preset,
-        "step": step,
-        "model_state_dict": fp16_state,
-    }
-
-    out_path = Path(output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as tmp:
-            torch.save(export_payload, tmp)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(tmp_name, out_path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-    config_out_str: Optional[str] = None
-    if config_output is not None:
-        cfg_path = Path(config_output)
-        cfg_payload = {
-            "name": spec.name,
-            "vocab_size": spec.vocab_size,
-            "hidden_size": spec.hidden_size,
-            "num_layers": spec.num_layers,
-            "num_attention_heads": spec.num_attention_heads,
-            "num_key_value_heads": spec.num_key_value_heads,
-            "intermediate_size": spec.intermediate_size,
-            "max_position_embeddings": spec.max_position_embeddings,
-            "tie_word_embeddings": spec.tie_word_embeddings,
-            "vision_enabled": spec.vision_enabled,
-            "languages": list(spec.languages),
-            "dtype": "float16",
-        }
-        atomic_write_json(cfg_path, cfg_payload)
-        config_out_str = str(cfg_path)
-
-    return {
-        "output": str(out_path),
-        "preset": preset,
-        "step": step,
-        "num_tensors": num_tensors,
-        "param_count": param_count,
-        "bytes": int(out_path.stat().st_size),
-        "config_output": config_out_str,
-    }
+    _require_torch()
+    import torch
+    return export_weight_artifact(checkpoint=checkpoint, output=output, spec=MODEL_PRESETS[preset],
+                                  config_output=config_output, torch_module=torch)
 
 
 # ---------------------------------------------------------------------------
@@ -1594,6 +1548,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--output", required=True)
     p_exp.add_argument("--preset", default="inkcat-0.2-t4-500m", choices=sorted(MODEL_PRESETS))
     p_exp.add_argument("--config-output", default=None)
+    p_verify = sub.add_parser("verify-export", help="Verify FP16 weights/config byte binding without torch")
+    p_verify.add_argument("--weights", required=True)
+    p_verify.add_argument("--config", required=True)
 
     return parser
 
@@ -1759,6 +1716,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             if not args.output:
                 print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
             return 0
+        if command == "verify-export":
+            result = verify_fp16_sidecar(args.weights, args.config)
+            print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+            return 0
+
         if command == "export-fp16":
             result = export_fp16_weights(
                 checkpoint=args.checkpoint,

@@ -12,6 +12,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional
 
+from .config import BUILTIN_MODEL_PRESETS, model_spec_payload
+
 CHECKPOINT_SCHEMA = "inkcat-t4-checkpoint-v1"
 _CHECKPOINT_RE = re.compile(r"checkpoint_step_([0-9]+)\.pt")
 
@@ -59,18 +61,41 @@ def checkpoint_candidates(directory: Path | str) -> list[tuple[int, Path]]:
     return sorted(candidates.items())
 
 
-def validate_model_state(saved, current) -> None:
-    """Check exact model keys and tensor shapes before mutating a live model."""
+def validate_model_state_shapes(saved, expected_shapes) -> None:
+    """Check exact model keys and shapes without allocating a decoder."""
     if not isinstance(saved, Mapping):
         raise ValueError("checkpoint model state must be a mapping")
-    missing = sorted(str(k) for k in current.keys() - saved.keys())
-    unexpected = sorted(str(k) for k in saved.keys() - current.keys())
+    missing = sorted(str(k) for k in expected_shapes.keys() - saved.keys())
+    unexpected = sorted(str(k) for k in saved.keys() - expected_shapes.keys())
     if missing or unexpected:
         raise ValueError(f"checkpoint model state mismatch: missing={missing}, unexpected={unexpected}")
     for name, value in saved.items():
         shape = getattr(value, "shape", None)
-        if shape is None or shape != current[name].shape:
-            raise ValueError(f"checkpoint model state shape mismatch for {name}: {shape}, expected {current[name].shape}")
+        if shape is None or tuple(shape) != tuple(expected_shapes[name]):
+            raise ValueError(f"checkpoint model state shape mismatch for {name}: {shape}, expected {expected_shapes[name]}")
+
+
+def validate_model_state(saved, current) -> None:
+    validate_model_state_shapes(saved, {name: value.shape for name, value in current.items()})
+
+
+def validate_model_spec_declaration(declared, spec, path) -> None:
+    expected = model_spec_payload(spec)
+    if not isinstance(declared, Mapping) or set(declared) != set(expected):
+        raise ValueError(f"{path}: checkpoint model spec fields differ from requested model")
+    for name, target in expected.items():
+        value = declared[name]
+        if name == "languages" and isinstance(value, (tuple, list)):
+            value = list(value)
+        if type(value) is not type(target) or value != target:
+            raise ValueError(f"{path}: checkpoint model spec {name} {value!r} differs from {target!r}")
+
+
+def legacy_custom_preset_alias(declared, spec_name, has_spec) -> bool:
+    # Older programmatic runners mislabeled custom specs as the 500M preset.
+    # Only the explicit custom-spec caller may use this shape-checked legacy path.
+    return (not has_spec and spec_name not in BUILTIN_MODEL_PRESETS
+            and declared == "inkcat-0.2-t4-500m")
 
 
 def optimizer_state_groups(state) -> list:
@@ -161,7 +186,7 @@ def _validate_optimizer_shapes(saved_state, saved_groups, optimizer) -> None:
                 )
 
 
-def validate_training_payload(payload, path, config, model_state, optimizer, *, parameter_names=None) -> int:
+def validate_training_payload(payload, path, config, model_state, optimizer, *, parameter_names=None, expected_model_spec=None) -> int:
     """Validate a full training resume, not inference/init-only weights."""
     if not isinstance(payload, Mapping) or payload.get("schema_version") != CHECKPOINT_SCHEMA:
         raise ValueError(f"{path}: unsupported training checkpoint schema; use a full {CHECKPOINT_SCHEMA} checkpoint")
@@ -171,7 +196,15 @@ def validate_training_payload(payload, path, config, model_state, optimizer, *, 
         raise ValueError(f"{path}: checkpoint is missing training config")
     for name in ("model_preset", "stage", "optimizer"):
         if saved_config.get(name) != getattr(config, name):
-            raise ValueError(f"{path}: checkpoint {name} {saved_config.get(name)!r} differs from {getattr(config, name)!r}")
+            if (name == "model_preset" and getattr(config, "model_spec", None) is not None
+                    and legacy_custom_preset_alias(saved_config.get(name), config.model_preset, "model_spec" in payload)):
+                warnings.warn("legacy custom checkpoint used the 500M preset alias; checking actual tensor shapes",
+                              RuntimeWarning, stacklevel=2)
+            else:
+                raise ValueError(f"{path}: checkpoint {name} {saved_config.get(name)!r} differs from {getattr(config, name)!r}")
+    expected_model_spec = expected_model_spec or getattr(config, "model_spec", None)
+    if "model_spec" in payload and expected_model_spec is not None:
+        validate_model_spec_declaration(payload["model_spec"], expected_model_spec, path)
     if "optimizer_impl" in saved_config and saved_config["optimizer_impl"] != type(optimizer).__name__:
         raise ValueError(f"{path}: checkpoint optimizer implementation differs from {type(optimizer).__name__}")
     if "optimizer_state_dict" not in payload:

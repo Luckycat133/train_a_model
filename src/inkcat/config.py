@@ -140,8 +140,8 @@ MODEL_PRESETS: Dict[str, ModelSpec] = {
 }
 
 
-def _decoder_parameter_shapes(spec: ModelSpec):
-    """Unique trainable tensors of the current decoder, including final norm."""
+def decoder_parameter_shapes(spec: ModelSpec) -> dict[str, tuple[int, ...]]:
+    """Named, unique tensor layout of the current text decoder, without allocating a model."""
     for name in ("vocab_size", "hidden_size", "num_layers", "num_attention_heads",
                  "num_key_value_heads", "intermediate_size", "max_position_embeddings"):
         _validate_positive_int(getattr(spec, name), name)
@@ -151,17 +151,39 @@ def _decoder_parameter_shapes(spec: ModelSpec):
     if (h // spec.num_attention_heads) % 2:
         raise ValueError("model head dimension must be even for RoPE")
     kv_dim = h * spec.num_key_value_heads // spec.num_attention_heads
-    yield (spec.vocab_size, h)
-    for _ in range(spec.num_layers):
-        yield (h + 2 * kv_dim, h)  # fused QKV
-        yield (h, h)              # attention output
-        yield (2 * i, h)          # fused SwiGLU gate/up
-        yield (h, i)              # SwiGLU down
-        yield (h,)                # input RMSNorm
-        yield (h,)                # post-attention RMSNorm
-    yield (h,)                    # final RMSNorm
+    shapes = {"embed_tokens.weight": (spec.vocab_size, h)}
+    for index in range(spec.num_layers):
+        prefix = f"layers.{index}."
+        shapes.update({
+            prefix + "input_layernorm.weight": (h,),
+            prefix + "self_attn.w_qkv.weight": (h + 2 * kv_dim, h),
+            prefix + "self_attn.o_proj.weight": (h, h),
+            prefix + "post_attention_layernorm.weight": (h,),
+            prefix + "mlp.w_gate_up.weight": (2 * i, h),
+            prefix + "mlp.w_down.weight": (h, i),
+        })
+    shapes["norm.weight"] = (h,)
     if not spec.tie_word_embeddings:
-        yield (spec.vocab_size, h)
+        shapes["lm_head.weight"] = (spec.vocab_size, h)
+    return shapes
+
+
+def _decoder_parameter_shapes(spec: ModelSpec):
+    return decoder_parameter_shapes(spec).values()
+
+
+def model_spec_payload(spec: ModelSpec) -> dict:
+    """Portable model identity (including non-shape context/head semantics)."""
+    return {
+        "name": spec.name, "vocab_size": spec.vocab_size, "hidden_size": spec.hidden_size,
+        "num_layers": spec.num_layers, "num_attention_heads": spec.num_attention_heads,
+        "num_key_value_heads": spec.num_key_value_heads, "intermediate_size": spec.intermediate_size,
+        "max_position_embeddings": spec.max_position_embeddings, "tie_word_embeddings": spec.tie_word_embeddings,
+        "vision_enabled": spec.vision_enabled, "languages": list(spec.languages),
+    }
+
+
+BUILTIN_MODEL_PRESETS = frozenset(MODEL_PRESETS)
 
 
 def estimate_parameter_count(spec: ModelSpec) -> int:

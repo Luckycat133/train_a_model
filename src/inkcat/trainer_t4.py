@@ -24,8 +24,9 @@ except Exception:  # torch not installed
 
 from .chat_template import Message, render_conversation
 from .checkpoints import CHECKPOINT_SCHEMA, optimizer_parameter_names, validate_step, validate_training_payload
-from .config import MODEL_PRESETS, SUPPORTED_OPTIMIZERS
+from .config import MODEL_PRESETS, SUPPORTED_OPTIMIZERS, ModelSpec, model_spec_payload
 from .kernels import MemoryEfficientAdafactor, build_t4_optimizer
+from .weight_artifacts import validate_weight_tensors
 
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
 # Only actual conversation turns; keep the rendered legacy tool-response role
@@ -77,9 +78,13 @@ class T4TrainConfig:
     save_every_steps: int = 100
     save_every_seconds: float = 180.0
     checkpoint_dir: str = "./checkpoints"
+    model_spec: Optional[ModelSpec] = None
 
     def __post_init__(self) -> None:
-        if self.model_preset not in MODEL_PRESETS:
+        if self.model_spec is not None:
+            if not isinstance(self.model_spec, ModelSpec) or self.model_spec.name != self.model_preset:
+                raise ValueError("model_spec must describe the configured model_preset")
+        elif self.model_preset not in MODEL_PRESETS:
             raise KeyError(f"unknown model preset: {self.model_preset!r}")
         if self.stage not in ("pretrain", "sft"):
             raise ValueError(f"unsupported stage: {self.stage!r}")
@@ -204,6 +209,10 @@ class T4Trainer:
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for T4Trainer")
         self.config = config
+        actual_spec = getattr(model, "spec", None)
+        if config.model_spec is not None and isinstance(actual_spec, ModelSpec):
+            if model_spec_payload(actual_spec) != model_spec_payload(config.model_spec):
+                raise ValueError("configured model_spec differs from actual model")
         self.device = device
         self.is_cuda = device == "cuda" and torch.cuda.is_available()
         self.model = model.to(device) if hasattr(model, "to") else model
@@ -437,6 +446,11 @@ class T4Trainer:
             },
             "meta": meta or {},
         }
+        actual_spec = getattr(self.model, "spec", None)
+        if isinstance(actual_spec, ModelSpec) and actual_spec.name == config.model_preset:
+            if config.model_spec is not None and model_spec_payload(actual_spec) != model_spec_payload(config.model_spec):
+                raise ValueError("configured model_spec differs from actual model")
+            payload["model_spec"] = model_spec_payload(actual_spec)
         parameter_names = optimizer_parameter_names(self.model, self.optimizer)
         if parameter_names is not None:
             payload["optimizer_param_names"] = parameter_names
@@ -465,10 +479,17 @@ class T4Trainer:
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for T4Trainer.load_checkpoint")
         payload = torch.load(path, map_location="cpu", weights_only=weights_only)
+        actual_spec = getattr(self.model, "spec", None)
         step = validate_training_payload(
             payload, path, self.config, self.model.state_dict(), self.optimizer,
             parameter_names=optimizer_parameter_names(self.model, self.optimizer),
+            expected_model_spec=actual_spec if isinstance(actual_spec, ModelSpec) else None,
         )
+        # Inkcat decoder weights are all real floating tensors; check the
+        # actual destination dtype before any live state mutation. Generic
+        # external models may also have integer buffers of their own.
+        if isinstance(actual_spec, ModelSpec):
+            validate_weight_tensors(payload["model_state_dict"], torch, target_state=self.model.state_dict())
         if isinstance(self.optimizer, MemoryEfficientAdafactor):
             self.optimizer.validate_state_dict(payload["optimizer_state_dict"])
         # From this point a loader may have partially mutated state even if it

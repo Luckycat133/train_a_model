@@ -37,3 +37,12 @@ inkcat doctor --json
 inkcat plan --model inkcat-0.2-t4-500m --hardware colab-t4-16g --seq-len 1024 --batch-size 2 --optimizer adamw --json
 inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --batch-size 1 --optimizer adafactor --json
 ```
+
+## Weight export and verification
+
+```bash
+python -m inkcat.colab_runner export-fp16 --checkpoint checkpoint_step_000100.pt --preset inkcat-0.2-t4-500m --output model_fp16.pt --config-output model_config.json
+python -m inkcat.colab_runner verify-export --weights model_fp16.pt --config model_config.json
+```
+
+Export, chat evaluation, and SFT initialization share strict named tensor, declared preset/spec, step and recorded tokenizer-identity checks. FP16 conversion rejects non-floating, non-finite or overflowing tensors and uses compact independent storage. Standard PyTorch ZIP checkpoints use CPU memory mapping; older raw states/metadata-less wrappers remain supported with explicitly limited identity/step provenance. The optional config sidecar binds the exact weights SHA-256/size, and the pure-standard-library `verify-export` checks that byte binding (not model accuracy or config authenticity). FP16 exports contain weights only, not resumable optimizer state.

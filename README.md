@@ -65,6 +65,15 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 
 在 Colab T4（或带 PyTorch 环境）上运行完整算子与模型校验：`pip install -e ".[torch,dev]" && pytest -q`。
 
+## 权重产物导出与核验
+
+```bash
+python -m inkcat.colab_runner export-fp16 --checkpoint checkpoint_step_000100.pt --preset inkcat-0.2-t4-500m --output model_fp16.pt --config-output model_config.json
+python -m inkcat.colab_runner verify-export --weights model_fp16.pt --config model_config.json
+```
+
+`export-fp16`、`eval-chat` 与 SFT 初始化统一检查模型结构、已声明 preset、step、模型规格及已记录的词表指纹；拒绝缺失/多余、非法 dtype、非有限或转换溢出的权重。不分配完整模型来验证导出形状，标准 Torch ZIP 权重按需映射、旧格式仍以 `weights_only=True` 读取。原始 state dict 与无 schema 的旧 wrapper 兼容，但仅能校验形状及现有声明，未知 step 不伪造为已训练步数。可选配置 sidecar 包含权重文件 SHA-256 和字节数；`verify-export` 不依赖 Torch，只验证文件对绑定，不代表训练质量。FP16 导出仅含权重，不能作为完整优化器/训练续跑检查点。
+
 ---
 
 ## 仓库结构
@@ -75,6 +84,7 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 │   ├── kernels.py       # T4 (sm_75) 融合算子：Chunked CE、FusedGQAAttention、FusedSwiGLU、FusedRMSNorm、Adafactor
 │   ├── model.py         # InkcatForCausalLM（Pre-RMSNorm + GQA + RoPE + SwiGLU + 梯度检查点 + KV Cache 生成）
 │   ├── trainer_t4.py    # Colab T4 FP16 AMP + 梯度累积 + 古文聊天 -100 掩码 SFT + 原子检查点引擎
+│   ├── weight_artifacts.py # 共享权重校验、FP16 导出、文件对 SHA-256 核验
 │   ├── chat_template.py # 统一对话模板与特殊 Token 契约
 │   ├── data.py          # 数据集校验与审计清单
 │   ├── training.py      # 训练计划与检查点清单生成

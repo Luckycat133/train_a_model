@@ -30,6 +30,13 @@
 - 训练报告的监督 token 数与 CE 的 `labels[:, 1:]`、`-100` 掩码一致，步内/会话损失按有效目标加权。`tokens_seen_basis` 标明累计口径，旧预训练 L+1 窗口计数仅在能准确核对时换算，否则标记混合旧口径；`session_target_tokens` 包括已完成的重试微批次处理量，`session_applied_target_tokens` 只统计成功更新的目标，累计游标/目标数仅在成功更新后提交。历史 AMP 旧步数不能追溯实际更新，`step_basis` 明示混合旧口径。验证 NLL 按有效目标 token 加权，PPL 为真实 `exp(NLL)`，不可表示时为 null 并标明 `val_ppl_overflow`。状态保留 `val_step` / `samples_step` 区分陈旧评估；benchmark 的 `tok_s` 为输入 token 吞吐，`supervised_tok_s` 为目标 token 吞吐，`sec_per_step` 以微批次计时，warmup 独立结算累积边界后再计时，并报告真实 `optimizer_updates`、跳过窗口与尾部未结算微批次数。
 - `eval-chat` 接受原来的单提示和有效 SFT 多轮 JSONL，末轮助手参考答案不进入生成输入；拒绝空面板、无效角色、控制标记、非法采样参数或越界上下文。评估严格加载完整权重，Han 指标包含当前 Unicode 字库中的扩展/兼容汉字；可见字符串指标之外，报告生成、解码、未知/未映射和非结束控制 token 的个数及覆盖率（排除末尾 EOS 的分母），避免隐藏无效生成。训练样本也记录该诊断。JSON 报告只写有限值并原子替换，禁止覆盖源数据/权重；数值异常不标为通过，始终 `quality_passed=false`。
 
-## 4. 0.3+ 预留扩展模块
+## 4. 权重产物与可追溯导出（`weight_artifacts.py`）
+
+- `export-fp16`、`eval-chat`、SFT 初始化共用权重读取契约；完整训练续跑仍由 v1 full-state checkpoint 验证独立处理。纯标准库按 `ModelSpec` 生成真实命名张量布局（含最终 norm 和未绑权 LM head），导出校验不分配完整模型。严格核对键、形状、声明 preset/schema/step/模型规格；新 runner 使用实际自定义 spec 名，不再默认错标为 500M。旧 raw state dict、无 schema wrapper 与合法旧 v1 仍可用于权重装载，历史 500M custom alias 只在明确自定义 spec 且无新规格声明时警告后按形状检查。未知来源的模型身份与步数明确记录，不因重新导出生成规格而将旧形状-only 来源升级为已验证规格；旧 FP16 step=0 无标记时不能证明实际 step 零。
+- 所有读取使用 `weights_only=True`、CPU；标准 PyTorch ZIP 使用 `mmap=True`，只保留模型张量引用，避免先把训练优化器的所有持久状态复制到 heap；旧非 ZIP 文件保留安全读取兼容。验证文件 regular/nonempty、读取前后 inode/size/mtime/ctime 快照，拒绝已发现的替换/修改；调用方应确保 checkpoint 不被原地覆盖，mmap 不能防御任意并发破坏。导出每个张量复制到紧凑独立 FP16 存储（已有 FP16 view 不会连带保存大 backing storage），拒绝非 dense real floating、NaN/Inf 或转换后溢出；评估/初始化在模型分配前检查 finite，Inkcat 全量续跑也在改 live 权重前检查目标 dtype 的有限表示。
+- 新训练检查点包含真实 `model_spec`，SFT 已记录 tokenizer map 的 SHA-256，预训练若提供词表也记录且无词表续跑时保留旧已知值。导出透传已知词表指纹；eval/SFT init 遇同大小不同映射的已知冲突会拒绝，旧无指纹仅记录 `tokenizer_verified=false`。SFT init 只加载权重，不复用源 optimizer/scaler、step 或游标，日志记录初始化来源；旧训练 resume 仍按真实旧游标兼容。
+- FP16 文件与可选 config 分别同目录 staging + fsync；先准备二者，配置发布后以权重的 `os.replace` 为提交点。一般失败回滚旧 sidecar、保留旧权重；若回滚也失败则明确报告保留的 backup 位置。两路径不可能跨文件系统原子提交，进程被杀死或外部同时改动仍可能留下不一致配对。新 sidecar 带权重的字节数及 SHA-256，零依赖 `python -m inkcat.colab_runner verify-export --weights model_fp16.pt --config model_config.json` 核对字节绑定，不解读 Torch 内部内容或证明配置真实性。`build_checkpoint_manifest` 同样分块流式 SHA-256、拒绝空文件/非法名步数/读取中修改，`metadata_basis=caller_declared` 明示并未解析训练元数据。所有导出、核验与评估报告 `quality_passed=false`。
+
+## 5. 0.3+ 预留扩展模块
 
 `vision.py`、`tools.py`、`reasoning.py`、`agent.py` 与 `data.py` 保持精简、零外部依赖与 100% 离线测试覆盖，为后续在 `Mac mini M5P 64G` / `Mac Studio M2U 192G` 上扩展多语言、识图、工具调用、推理与 Agent 预留统一接口。

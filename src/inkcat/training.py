@@ -1,8 +1,10 @@
 """Training plans and checkpoint manifests (pure stdlib)."""
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
+
+from .checkpoints import validate_step
+from .weight_artifacts import ArtifactSnapshot
 
 from .config import (
     HardwareProfile,
@@ -133,18 +135,15 @@ def build_checkpoint_manifest(
     stage: str,
     backend: str,
 ) -> dict:
-    """Build a checkpoint manifest with symlink guard and SHA-256."""
+    """Stream a stable file digest; model/stage/backend are caller declarations."""
     checkpoint_path = Path(checkpoint_path)
-    if checkpoint_path.is_symlink():
-        raise ValueError(f"refusing to manifest symlink: {checkpoint_path}")
-    if not checkpoint_path.exists():
-        raise FileNotFoundError(f"checkpoint not found: {checkpoint_path}")
+    snapshot = ArtifactSnapshot(checkpoint_path, reject_symlink=True)
     if stage not in TRAINING_STAGES:
         raise ValueError(f"unknown stage: {stage!r}")
-    if not isinstance(step, int) or isinstance(step, bool) or step < 0:
-        raise ValueError("step must be a non-negative integer")
-
-    digest = hashlib.sha256(checkpoint_path.read_bytes()).hexdigest()
+    validate_step(step, checkpoint_path)
+    if any(not isinstance(value, str) or not value.strip() for value in (model_name, backend)):
+        raise ValueError("model_name and backend must be nonblank strings")
+    digest = snapshot.sha256()
     return {
         "schema_version": "inkcat-checkpoint-manifest-v2",
         "model_name": model_name,
@@ -153,4 +152,7 @@ def build_checkpoint_manifest(
         "backend": backend,
         "path": str(checkpoint_path),
         "sha256": digest,
+        "bytes": snapshot.info.st_size,
+        "metadata_basis": "caller_declared",
+        "quality_passed": False,
     }
