@@ -154,6 +154,9 @@ class _Loss:
     def __truediv__(self, divisor):
         return _Loss(self.value / divisor, self.record_backward)
 
+    def __mul__(self, factor):
+        return _Loss(self.value * factor, self.record_backward)
+
     def backward(self):
         self.record_backward.append(self.value)
 
@@ -345,6 +348,10 @@ class _Labels:
     def to(self, device):
         return self
 
+    @property
+    def shape(self):
+        return (len(self.rows), len(self.rows[0]))
+
     def __getitem__(self, index):
         row, columns = index
         return _Labels([values[columns] for values in self.rows[row]])
@@ -354,7 +361,7 @@ class _Labels:
         return SimpleNamespace(sum=lambda: SimpleNamespace(item=lambda: count))
 
 
-def test_trainer_metrics_weight_shifted_targets_without_changing_loss_scaling(monkeypatch):
+def test_trainer_metrics_and_backward_scaling_both_weight_shifted_targets(monkeypatch):
     backward = []
     losses = iter([1., 3.])
     trainer = object.__new__(training.T4Trainer)
@@ -363,9 +370,14 @@ def test_trainer_metrics_weight_shifted_targets_without_changing_loss_scaling(mo
     trainer.is_cuda = False
     trainer.scaler = None
     trainer.global_step = trainer._micro_step = trainer._running_tokens = trainer._step_tokens = 0
+    trainer._pending_micro_steps = trainer._update_attempts = trainer._skipped_updates = 0
+    trainer._loss_normalizer = 1
     trainer._running_loss_sum = trainer._step_loss_sum = 0.
     trainer._start_time = 0.
     trainer._checkpoint_restore_failed = False
+    trainer._training_step_failed = False
+    normalized = []
+    parameter = SimpleNamespace(grad=SimpleNamespace(mul_=lambda factor: normalized.append(factor)))
 
     class Model:
         def train(self):
@@ -375,13 +387,13 @@ def test_trainer_metrics_weight_shifted_targets_without_changing_loss_scaling(mo
             return _Loss(next(losses), backward), None
 
         def parameters(self):
-            return []
+            return [parameter]
 
     trainer.model = Model()
-    trainer.optimizer = SimpleNamespace(param_groups=[{"lr": .001}], step=lambda: None,
+    trainer.optimizer = SimpleNamespace(param_groups=[{"lr": .001, "params": [parameter]}], step=lambda: None,
                                         zero_grad=lambda **k: None)
     monkeypatch.setattr(training, "torch", SimpleNamespace(
-        no_grad=contextlib.nullcontext, nn=SimpleNamespace(utils=SimpleNamespace(clip_grad_norm_=lambda *a: None))
+        no_grad=contextlib.nullcontext, nn=SimpleNamespace(utils=SimpleNamespace(clip_grad_norm_=lambda *a: 1.0))
     ))
     first = _Labels([[5, 1, 2]])
     second = _Labels([[3, 4, 5, 6, 7]])
@@ -389,7 +401,10 @@ def test_trainer_metrics_weight_shifted_targets_without_changing_loss_scaling(mo
     two = trainer.train_step({"input_ids": second, "labels": second})
     assert one["tokens"] == 2 and two["tokens"] == 4
     assert two["loss"] == two["avg_loss"] == pytest.approx((2 * 1. + 4 * 3.) / 6)
-    assert backward == [.5, 1.5]  # numerical accumulation policy unchanged
+    normalizer = trainer.config.micro_batch_size * trainer.config.seq_len * trainer.config.grad_accum_steps
+    assert backward == pytest.approx([2. / normalizer, 12. / normalizer])
+    assert normalized == pytest.approx([normalizer / 6])
+    assert two["applied_tokens"] == 6
 
 
 def test_legacy_token_counter_migration_is_explicit():

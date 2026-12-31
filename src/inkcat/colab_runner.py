@@ -57,6 +57,7 @@ from .training_data import (
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
 
 DEFAULT_TARGET_VOCAB_SIZE = 16576
+MAX_CONSECUTIVE_AMP_OVERFLOWS = 16
 
 # Base tokens the vocab file is expected to provide; their ids are preserved
 # exactly as stored in the file.
@@ -415,7 +416,7 @@ def _benchmark_one(
     labels = torch.randint(0, spec.vocab_size, (micro_batch, seq_len), device=device)
     batch = {"input_ids": input_ids, "labels": labels}
 
-    trainer.train_step(batch)  # warmup
+    trainer.train_step(batch, flush=True)  # warmup is not part of a timed accumulation window
     if device == "cuda":
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
@@ -423,11 +424,13 @@ def _benchmark_one(
     losses: list[float] = []
     supervised_tokens = 0
     initial_step = trainer.global_step
+    skipped_windows = 0
     t0 = time.perf_counter()
     for _ in range(max(steps, 1)):
         metrics = trainer.train_step(batch)
         losses.append(float(metrics["micro_loss"]))
         supervised_tokens += int(metrics["tokens"])
+        skipped_windows += int(metrics["boundary"] and not metrics["stepped"])
     if device == "cuda":
         torch.cuda.synchronize()
 
@@ -444,6 +447,9 @@ def _benchmark_one(
         "step_unit": "micro_batch",
         "measured_micro_batches": len(losses),
         "trainer_step_increments": trainer.global_step - initial_step,
+        "optimizer_updates": trainer.global_step - initial_step,
+        "skipped_update_windows": skipped_windows,
+        "pending_micro_batches": metrics["pending_micro_steps"],
         "initial_loss": round(losses[0], 6),
         "final_loss": round(losses[-1], 6),
         "finite": bool(all(math.isfinite(v) for v in losses)),
@@ -562,6 +568,49 @@ def _validate_training_rates(lr: float, min_lr: float) -> None:
         raise ValueError("training lr and min_lr must be finite and non-negative")
 
 
+def _validate_session_limits(max_steps, session_steps, save_every_steps, save_every_seconds, eval_every_steps):
+    for name, value in (("max_steps", max_steps), ("save_every_steps", save_every_steps),
+                        ("eval_every_steps", eval_every_steps)):
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{name} must be a non-negative integer")
+    if session_steps is not None and (type(session_steps) is not int or session_steps < 0):
+        raise ValueError("session_steps must be a non-negative integer")
+    if math.isnan(save_every_seconds) or save_every_seconds < 0:
+        raise ValueError("save_every_seconds must be non-negative")
+
+
+def _resume_step_basis(meta: dict, step: int) -> str:
+    if step == 0:
+        return "successful_optimizer_updates"
+    basis = meta.get("step_basis")
+    return basis if basis in ("successful_optimizer_updates", "legacy_plus_successful_updates") else "legacy_plus_successful_updates"
+
+
+def _collect_update_window(trainer, make_batch, cursor: int, grad_accum: int, record_micro):
+    """Do one accumulation attempt without committing the input cursor."""
+    pending_cursor = cursor
+    window_tokens = 0
+    starting_step = trainer.global_step
+    for micro_index in range(grad_accum):
+        batch, pending_cursor = make_batch(pending_cursor)
+        metrics = trainer.train_step(batch)
+        record_micro(metrics)
+        window_tokens += metrics["tokens"]
+        stepped = bool(metrics["stepped"])
+        boundary = bool(metrics.get("boundary", stepped))
+        expected_step = starting_step + int(stepped)
+        if trainer.global_step != expected_step or (stepped and not boundary):
+            raise RuntimeError("trainer optimizer update boundary and global step disagree")
+        if boundary:
+            if micro_index + 1 != grad_accum:
+                raise RuntimeError("trainer reached an unexpected early accumulation boundary")
+            applied = metrics.get("applied_tokens", window_tokens if stepped else 0)
+            if applied != (window_tokens if stepped else 0):
+                raise RuntimeError("trainer applied-target count disagrees with accumulation window")
+            return metrics, pending_cursor, window_tokens
+    raise RuntimeError("trainer did not reach its gradient accumulation boundary")
+
+
 def _generated_suffix(out, prompt_ids: list[int], budget: int) -> list[int]:
     all_ids = out[0].tolist()
     if all_ids[:len(prompt_ids)] != prompt_ids or len(all_ids) - len(prompt_ids) > budget:
@@ -639,6 +688,7 @@ def run_pretrain(
     """Run (or resume) a pretraining session on a packed ``train.bin`` file."""
     _validate_training_batch(micro_batch, grad_accum)
     _validate_training_rates(lr, min_lr)
+    _validate_session_limits(max_steps, session_steps, save_every_steps, save_every_seconds, eval_every_steps)
     _validate_checkpoint_outputs(checkpoint_dir, status_file, keep_checkpoints)
     reject_report_input_alias(status_file, train_bin, tokenizer_path)
     index, tokenizer, data_report = _prepare_packed_data(spec, train_bin, seq_len, val_windows, seed, tokenizer_path)
@@ -690,7 +740,13 @@ def run_pretrain(
     window_cursor = 0
     tokens_seen = 0
     tokens_seen_basis = "shifted_targets"
+    step_basis = "successful_optimizer_updates"
     session_target_tokens = 0
+    session_applied_target_tokens = 0
+    session_update_attempts = 0
+    session_skipped_updates = 0
+    consecutive_overflows = 0
+    last_update_skip_reason = None
     latest_checkpoint: Optional[Path] = None
 
     if latest is not None:
@@ -701,6 +757,7 @@ def run_pretrain(
         tokens_seen, tokens_seen_basis = resume_token_accounting(
             loaded["meta"], stage="pretrain", cursor=window_cursor, seq_len=seq_len, tokens_seen=tokens_seen
         )
+        step_basis = _resume_step_basis(loaded["meta"], step)
         latest_checkpoint = latest
 
     target = (
@@ -760,6 +817,7 @@ def run_pretrain(
             "window_cursor": window_cursor,
             "tokens_seen": tokens_seen,
             "tokens_seen_basis": tokens_seen_basis,
+            "step_basis": step_basis,
             "seed": int(seed),
             "resume_context": resume_context,
         }
@@ -788,6 +846,12 @@ def run_pretrain(
             "tokens_seen": tokens_seen,
             "tokens_seen_basis": tokens_seen_basis,
             "session_target_tokens": session_target_tokens,
+            "session_applied_target_tokens": session_applied_target_tokens,
+            "session_update_attempts": session_update_attempts,
+            "session_skipped_updates": session_skipped_updates,
+            "consecutive_overflows": consecutive_overflows,
+            "last_update_skip_reason": last_update_skip_reason,
+            "step_basis": step_basis,
             "data_preflight": data_report,
             "train_loss": train_loss,
             **val_metrics,
@@ -810,46 +874,59 @@ def run_pretrain(
         atomic_write_json(status_file, payload)
 
     # Immediate live status for remote monitoring, before any training step.
+    def make_batch(cursor: int):
+        seqs = []
+        for offset in range(micro_batch):
+            abs_window = index.train_window_id(cursor + offset)
+            x, y = index.read_window(abs_window)
+            seqs.append(x + [y[-1]])
+        return {
+            "input_ids": torch.tensor(seqs, dtype=torch.long, device=device),
+            "labels": torch.tensor(seqs, dtype=torch.long, device=device),
+        }, cursor + micro_batch
+
+    def record_micro(metrics: dict) -> None:
+        nonlocal last_metrics, step, session_target_tokens
+        last_metrics = metrics
+        step = trainer.global_step
+        validate_training_metrics(metrics)
+        session_target_tokens += metrics["tokens"]
+
     with _report_session_failures(write_status):
         write_status("running")
 
         while step < target:
-            for _ in range(grad_accum):
-                if step >= target:
-                    break
-                seqs = []
-                for _ in range(micro_batch):
-                    abs_window = index.train_window_id(window_cursor)
-                    window_cursor += 1
-                    x, y = index.read_window(abs_window)
-                    seqs.append(x + [y[-1]])
-                batch = {
-                    "input_ids": torch.tensor(seqs, dtype=torch.long, device=device),
-                    "labels": torch.tensor(seqs, dtype=torch.long, device=device),
-                }
-                last_metrics = trainer.train_step(batch)
-                step = trainer.global_step
-                validate_training_metrics(last_metrics)
-                tokens_seen += int(last_metrics["tokens"])
-                session_target_tokens += int(last_metrics["tokens"])
-                if last_metrics["stepped"]:
-                    do_eval = eval_every_steps > 0 and (
-                        step % eval_every_steps == 0 or step == target
-                    )
-                    now = time.perf_counter()
-                    do_save = (
-                        step == target
-                        or (save_every_steps > 0 and step % save_every_steps == 0)
-                        or (now - last_save_time) >= save_every_seconds
-                    )
-                    # Publish the restart point before optional evaluation/sampling.
-                    if do_save:
-                        save_current()
-                    if do_eval:
-                        evaluate()
-                        generate_samples()
-                    write_status("running")
-                    break
+            metrics, pending_cursor, window_tokens = _collect_update_window(
+                trainer, make_batch, window_cursor, grad_accum, record_micro
+            )
+            session_update_attempts += 1
+            last_update_skip_reason = metrics.get("skip_reason")
+            if not metrics["stepped"]:
+                session_skipped_updates += 1
+                if last_update_skip_reason != "amp_overflow":
+                    raise RuntimeError(f"accumulation window did not produce an update: {last_update_skip_reason}")
+                consecutive_overflows += 1
+                if consecutive_overflows >= MAX_CONSECUTIVE_AMP_OVERFLOWS:
+                    raise RuntimeError(f"{consecutive_overflows} consecutive AMP overflows; last committed cursor retained")
+                # Replay exactly the same samples at the reduced scale. The
+                # cumulative cursor/tokens represent successful update windows.
+                write_status("running")
+                continue
+
+            consecutive_overflows = 0
+            window_cursor = pending_cursor
+            tokens_seen += window_tokens
+            session_applied_target_tokens += window_tokens
+            do_eval = eval_every_steps > 0 and (step % eval_every_steps == 0 or step == target)
+            now = time.perf_counter()
+            do_save = (step == target or (save_every_steps > 0 and step % save_every_steps == 0)
+                       or (now - last_save_time) >= save_every_seconds)
+            if do_save:
+                save_current()
+            if do_eval:
+                evaluate()
+                generate_samples()
+            write_status("running")
 
         write_status("completed")
     return {
@@ -860,6 +937,12 @@ def run_pretrain(
         "tokens_seen": tokens_seen,
         "tokens_seen_basis": tokens_seen_basis,
         "session_target_tokens": session_target_tokens,
+        "session_applied_target_tokens": session_applied_target_tokens,
+        "session_update_attempts": session_update_attempts,
+        "session_skipped_updates": session_skipped_updates,
+        "consecutive_overflows": consecutive_overflows,
+        "last_update_skip_reason": last_update_skip_reason,
+        "step_basis": step_basis,
         "data_preflight": data_report,
         "train_loss": finite_metric_or_none(last_metrics.get("loss")) if last_metrics else None,
         **val_metrics,
@@ -871,6 +954,7 @@ def run_pretrain(
         "latest_checkpoint": (
             str(latest_checkpoint) if latest_checkpoint is not None else None
         ),
+        "checkpoint_step": checkpoint_filename_step(latest_checkpoint) if latest_checkpoint is not None else None,
         "status_file": str(status_file),
     }
 
@@ -911,6 +995,7 @@ def run_sft(
     """Run (or resume) a Classical Chinese SFT session on JSONL chat data."""
     _validate_training_batch(micro_batch, grad_accum)
     _validate_training_rates(lr, min_lr)
+    _validate_session_limits(max_steps, session_steps, save_every_steps, save_every_seconds, eval_every_steps)
     _validate_checkpoint_outputs(checkpoint_dir, status_file, keep_checkpoints)
     reject_report_input_alias(status_file, train_jsonl, val_jsonl, tokenizer_path, init_checkpoint)
     if seq_len < 2:
@@ -968,7 +1053,13 @@ def run_sft(
     example_cursor = 0
     tokens_seen = 0
     tokens_seen_basis = "shifted_targets"
+    step_basis = "successful_optimizer_updates"
     session_target_tokens = 0
+    session_applied_target_tokens = 0
+    session_update_attempts = 0
+    session_skipped_updates = 0
+    consecutive_overflows = 0
+    last_update_skip_reason = None
     latest_checkpoint: Optional[Path] = None
 
     if latest is not None:
@@ -979,6 +1070,7 @@ def run_sft(
         tokens_seen, tokens_seen_basis = resume_token_accounting(
             loaded["meta"], stage="sft", cursor=example_cursor, seq_len=seq_len, tokens_seen=tokens_seen
         )
+        step_basis = _resume_step_basis(loaded["meta"], step)
         latest_checkpoint = latest
     elif init_checkpoint is not None:
         payload = torch.load(init_checkpoint, map_location="cpu", weights_only=True)
@@ -1050,6 +1142,7 @@ def run_sft(
             "example_cursor": example_cursor,
             "tokens_seen": tokens_seen,
             "tokens_seen_basis": tokens_seen_basis,
+            "step_basis": step_basis,
             "seed": int(seed),
             "resume_context": resume_context,
         }
@@ -1078,6 +1171,12 @@ def run_sft(
             "tokens_seen": tokens_seen,
             "tokens_seen_basis": tokens_seen_basis,
             "session_target_tokens": session_target_tokens,
+            "session_applied_target_tokens": session_applied_target_tokens,
+            "session_update_attempts": session_update_attempts,
+            "session_skipped_updates": session_skipped_updates,
+            "consecutive_overflows": consecutive_overflows,
+            "last_update_skip_reason": last_update_skip_reason,
+            "step_basis": step_basis,
             "data_preflight": data_report,
             "train_loss": train_loss,
             **val_metrics,
@@ -1099,41 +1198,52 @@ def run_sft(
             payload["error"] = error
         atomic_write_json(status_file, payload)
 
+    def make_batch(cursor: int):
+        features = [train_features[order[(cursor + offset) % len(order)]] for offset in range(micro_batch)]
+        return collator(features), cursor + micro_batch
+
+    def record_micro(metrics: dict) -> None:
+        nonlocal last_metrics, step, session_target_tokens
+        last_metrics = metrics
+        step = trainer.global_step
+        validate_training_metrics(metrics)
+        session_target_tokens += metrics["tokens"]
+
     with _report_session_failures(write_status):
         write_status("running")
 
         while step < target:
-            for _ in range(grad_accum):
-                if step >= target:
-                    break
-                batch_features: list[dict[str, Any]] = []
-                for _ in range(micro_batch):
-                    batch_features.append(train_features[order[example_cursor % len(order)]])
-                    example_cursor += 1
-                batch = collator(batch_features)
-                last_metrics = trainer.train_step(batch)
-                step = trainer.global_step
-                validate_training_metrics(last_metrics)
-                tokens_seen += int(last_metrics["tokens"])
-                session_target_tokens += int(last_metrics["tokens"])
-                if last_metrics["stepped"]:
-                    do_eval = eval_every_steps > 0 and (
-                        step % eval_every_steps == 0 or step == target
-                    )
-                    now = time.perf_counter()
-                    do_save = (
-                        step == target
-                        or (save_every_steps > 0 and step % save_every_steps == 0)
-                        or (now - last_save_time) >= save_every_seconds
-                    )
-                    # Publish the restart point before optional evaluation/sampling.
-                    if do_save:
-                        save_current()
-                    if do_eval:
-                        evaluate()
-                        generate_samples()
-                    write_status("running")
-                    break
+            metrics, pending_cursor, window_tokens = _collect_update_window(
+                trainer, make_batch, example_cursor, grad_accum, record_micro
+            )
+            session_update_attempts += 1
+            last_update_skip_reason = metrics.get("skip_reason")
+            if not metrics["stepped"]:
+                session_skipped_updates += 1
+                if last_update_skip_reason != "amp_overflow":
+                    raise RuntimeError(f"accumulation window did not produce an update: {last_update_skip_reason}")
+                consecutive_overflows += 1
+                if consecutive_overflows >= MAX_CONSECUTIVE_AMP_OVERFLOWS:
+                    raise RuntimeError(f"{consecutive_overflows} consecutive AMP overflows; last committed cursor retained")
+                # Replay exactly the same samples at the reduced scale. The
+                # cumulative cursor/tokens represent successful update windows.
+                write_status("running")
+                continue
+
+            consecutive_overflows = 0
+            example_cursor = pending_cursor
+            tokens_seen += window_tokens
+            session_applied_target_tokens += window_tokens
+            do_eval = eval_every_steps > 0 and (step % eval_every_steps == 0 or step == target)
+            now = time.perf_counter()
+            do_save = (step == target or (save_every_steps > 0 and step % save_every_steps == 0)
+                       or (now - last_save_time) >= save_every_seconds)
+            if do_save:
+                save_current()
+            if do_eval:
+                evaluate()
+                generate_samples()
+            write_status("running")
 
         write_status("completed")
     return {
@@ -1144,6 +1254,12 @@ def run_sft(
         "tokens_seen": tokens_seen,
         "tokens_seen_basis": tokens_seen_basis,
         "session_target_tokens": session_target_tokens,
+        "session_applied_target_tokens": session_applied_target_tokens,
+        "session_update_attempts": session_update_attempts,
+        "session_skipped_updates": session_skipped_updates,
+        "consecutive_overflows": consecutive_overflows,
+        "last_update_skip_reason": last_update_skip_reason,
+        "step_basis": step_basis,
         "data_preflight": data_report,
         "train_loss": finite_metric_or_none(last_metrics.get("loss")) if last_metrics else None,
         **val_metrics,
@@ -1155,6 +1271,7 @@ def run_sft(
         "latest_checkpoint": (
             str(latest_checkpoint) if latest_checkpoint is not None else None
         ),
+        "checkpoint_step": checkpoint_filename_step(latest_checkpoint) if latest_checkpoint is not None else None,
         "status_file": str(status_file),
     }
 

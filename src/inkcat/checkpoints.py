@@ -157,7 +157,10 @@ def validate_training_payload(payload, path, config, model_state, optimizer) -> 
     if "optimizer_state_dict" not in payload:
         raise ValueError(f"{path}: checkpoint is missing optimizer_state_dict")
     saved_groups = _optimizer_groups(payload["optimizer_state_dict"])
-    current_groups = _optimizer_groups(optimizer.state_dict())
+    # The old in-memory optimizer state may itself be damaged by a failed
+    # update. A valid checkpoint must be able to replace it; only compare the
+    # live parameter topology, not its potentially corrupt moment buffers.
+    current_groups = optimizer.param_groups
     if [len(g["params"]) for g in saved_groups] != [len(g["params"]) for g in current_groups]:
         raise ValueError(f"{path}: checkpoint optimizer parameter groups differ")
     _validate_optimizer_shapes(payload["optimizer_state_dict"], saved_groups, optimizer)

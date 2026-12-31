@@ -598,6 +598,26 @@ def test_cli_benchmark_presets_valid(tmp_path: Path) -> None:
     assert result["results"][0]["micro_batch"] == 1
 
 
+def test_cli_benchmark_tiny_preset_real_update_metrics(tmp_path: Path, monkeypatch) -> None:
+    pytest.importorskip("torch")
+    from dataclasses import replace
+    from inkcat.config import MODEL_PRESETS
+
+    name = "inkcat-0.2-bench-cli-tiny"
+    monkeypatch.setitem(MODEL_PRESETS, name, replace(
+        MODEL_PRESETS["inkcat-0.2-t4-500m"], name=name, vocab_size=32, hidden_size=16, num_layers=1,
+        num_attention_heads=2, num_key_value_heads=1, intermediate_size=32, max_position_embeddings=64,
+    ))
+    out = tmp_path / "tiny_bench.json"
+    assert main(["benchmark", "--presets", f"{name}:adamw:16:1", "--steps", "2",
+                 "--grad-accum", "2", "--device", "cpu", "--output", str(out)]) == 0
+    result = json.loads(out.read_text(encoding="utf-8"))
+    item = result["results"][0]
+    assert item["preset"] == name and item["finite"] is True and item["param_count"] < 10000
+    assert item["optimizer_updates"] == 1 and item["skipped_update_windows"] == 0
+    assert item["pending_micro_batches"] == 0 and item["measured_micro_batches"] == 2
+
+
 # ---------------------------------------------------------------------------
 # Real PyTorch tests (skipped without torch)
 # ---------------------------------------------------------------------------

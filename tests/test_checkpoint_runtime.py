@@ -132,11 +132,13 @@ def checkpoint_io(monkeypatch):
     trainer.device = "cuda"
     trainer.global_step = 3
     trainer._micro_step = 6
+    trainer._pending_micro_steps = 0
     trainer._running_tokens = 100
     trainer._running_loss_sum = 1.0
     trainer._step_loss_sum = 0.0
     trainer._start_time = 0.0
     trainer._checkpoint_restore_failed = False
+    trainer._training_step_failed = False
     record = SimpleNamespace(saves=[], loads=[], payload={
         "schema_version": "inkcat-t4-checkpoint-v1",
         "step": 3,
@@ -191,6 +193,7 @@ def test_resume_preflight_rejects_incompatible_payload_before_state_mutation(che
 def test_valid_v1_resume_restores_strictly_on_cpu_and_resets_accumulation(checkpoint_io, tmp_path):
     trainer, record = checkpoint_io
     trainer._micro_step = 7
+    trainer._pending_micro_steps = 1
     trainer._step_loss_sum = 42.0
     restored = trainer.load_checkpoint(tmp_path / "checkpoint_step_000003.pt")
     assert restored["step"] == 3 and restored["meta"]["window_cursor"] == 12
@@ -198,6 +201,7 @@ def test_valid_v1_resume_restores_strictly_on_cpu_and_resets_accumulation(checkp
     assert record.loads[0][1:] == ("cpu", True)
     assert trainer.model.loads[0][1] is True
     assert trainer._micro_step == trainer._running_tokens == 0
+    assert trainer._pending_micro_steps == 0
     assert trainer._step_loss_sum == trainer._running_loss_sum == 0
     assert trainer.optimizer.zeroed
 
@@ -218,9 +222,11 @@ def test_partial_accumulation_and_failed_restore_cannot_publish(checkpoint_io, t
     target = tmp_path / "checkpoint_step_000003.pt"
     target.write_bytes(b"old")
     trainer._micro_step = 7
+    trainer._pending_micro_steps = 1
     with pytest.raises(RuntimeError, match="accumulation"):
         trainer.save_checkpoint(target)
     trainer._micro_step = 6
+    trainer._pending_micro_steps = 0
     trainer.optimizer.fail_load = True
     with pytest.raises(RuntimeError, match="optimizer restore fault"):
         trainer.load_checkpoint(target)
@@ -264,7 +270,8 @@ def session_io(monkeypatch, tmp_path):
         "<pad>", "<unk>", "<bos>", "<eos>", "春", "月"
     ]}), encoding="utf-8")
     records = SimpleNamespace(saved=[], fail_save=False, fail_eval=False, loaded=None,
-                              train_bin=inputs, train_jsonl=train_jsonl)
+                              train_bin=inputs, train_jsonl=train_jsonl, batches=[], overflows=0,
+                              fail_micro_at=None)
     torch = SimpleNamespace(manual_seed=lambda *args: None, tensor=lambda x, **kwargs: x,
                             long=object(), no_grad=contextlib.nullcontext)
 
@@ -290,10 +297,28 @@ def session_io(monkeypatch, tmp_path):
         def __init__(self, config, model, optimizer, device):
             self.optimizer = optimizer
             self.global_step = 0
+            self.accum = config.grad_accum_steps
+            self.pending = 0
 
         def train_step(self, batch):
-            self.global_step += 1
-            return {"loss": 1.0, "tok_s": 1.0, "peak_vram_mb": 0.0, "tokens": 2, "stepped": True}
+            records.batches.append(deepcopy(batch))
+            if records.fail_micro_at == len(records.batches):
+                raise RuntimeError("injected microbatch failure")
+            self.pending += 1
+            boundary = self.pending == self.accum
+            stepped = False
+            reason = None
+            if boundary:
+                self.pending = 0
+                if records.overflows:
+                    records.overflows -= 1
+                    reason = "amp_overflow"
+                else:
+                    self.global_step += 1
+                    stepped = True
+            return {"loss": 1.0, "tok_s": 1.0, "peak_vram_mb": 0.0, "tokens": 2,
+                    "stepped": stepped, "boundary": boundary, "skip_reason": reason,
+                    "applied_tokens": 2 * self.accum if stepped else 0}
 
         def save_checkpoint(self, path, *, step, meta):
             if records.fail_save:
@@ -407,10 +432,12 @@ def test_legacy_runner_checkpoint_resumes_with_explicit_fingerprint_warning(sess
     session(stage)
     legacy_meta = deepcopy(records.saved[-1][1])
     legacy_meta.pop("resume_context")
+    legacy_meta.pop("step_basis")
     records.loaded = {"step": 1, "meta": legacy_meta}
     with pytest.warns(RuntimeWarning, match="legacy checkpoint has no dataset fingerprint"):
-        session(stage, max_steps=2)
+        result = session(stage, max_steps=2)
     assert records.saved[-1][1]["resume_context"]["train_sha256"]
+    assert result["step_basis"] == records.saved[-1][1]["step_basis"] == "legacy_plus_successful_updates"
 
 
 def test_status_file_cannot_overwrite_numbered_checkpoint(session_io):
@@ -435,3 +462,61 @@ def test_failed_save_preserves_the_previous_resume_point(session_io):
     report = json.loads(status.read_text())
     assert report["state"] == "failed"
     assert report["step"] == 2 and report["checkpoint_step"] == 1
+
+
+@pytest.mark.parametrize("stage", ["pretrain", "sft"])
+def test_skipped_amp_window_replays_exact_samples_and_only_commits_success(session_io, stage):
+    records, ckpts, status, session = session_io
+    records.overflows = 1
+    result = session(stage, grad_accum=2)
+    assert records.batches[:2] == records.batches[2:]
+    assert result["step"] == 1 and result["window_cursor"] == 2 and result["tokens_seen"] == 4
+    assert result["session_target_tokens"] == 8 and result["session_applied_target_tokens"] == 4
+    assert result["session_update_attempts"] == 2 and result["session_skipped_updates"] == 1
+    assert len(records.saved) == 1 and records.saved[0][0] == 1
+    assert list(ckpts.glob("*.pt")) == [ckpts / "checkpoint_step_000001.pt"]
+    report = json.loads(status.read_text())
+    assert report["step_basis"] == "successful_optimizer_updates"
+    assert report["session_skipped_updates"] == 1 and report["consecutive_overflows"] == 0
+
+
+@pytest.mark.parametrize("stage", ["pretrain", "sft"])
+def test_repeated_overflow_is_bounded_without_cursor_or_checkpoint_drift(session_io, monkeypatch, stage):
+    records, ckpts, status, session = session_io
+    monkeypatch.setattr(runner, "MAX_CONSECUTIVE_AMP_OVERFLOWS", 3)
+    records.overflows = 10
+    with pytest.raises(RuntimeError, match="3 consecutive AMP overflows"):
+        session(stage)
+    assert not list(ckpts.glob("*.pt"))
+    assert len(records.batches) == 3 and records.batches[0] == records.batches[1] == records.batches[2]
+    report = json.loads(status.read_text())
+    assert report["state"] == "failed" and report["checkpoint_step"] is None
+    assert report["step"] == report["tokens_seen"] == report["window_cursor"] == 0
+    assert report["session_target_tokens"] == 6 and report["session_applied_target_tokens"] == 0
+
+
+def test_midwindow_failure_reports_only_committed_progress(session_io):
+    records, ckpts, status, session = session_io
+    session("pretrain")
+    records.loaded = {"step": 1, "meta": deepcopy(records.saved[-1][1])}
+    records.fail_micro_at = len(records.batches) + 2
+    with pytest.raises(RuntimeError, match="injected microbatch failure"):
+        session("pretrain", max_steps=2, grad_accum=2)
+    report = json.loads(status.read_text())
+    assert report["state"] == "failed" and report["step"] == report["checkpoint_step"] == 1
+    assert report["window_cursor"] == records.loaded["meta"]["window_cursor"]
+    assert report["tokens_seen"] == records.loaded["meta"]["tokens_seen"]
+    assert report["session_target_tokens"] == 2 and report["session_applied_target_tokens"] == 0
+    assert list(ckpts.glob("*.pt")) == [ckpts / "checkpoint_step_000001.pt"]
+
+
+def test_runner_rejects_unexpected_early_update_boundary():
+    trainer = SimpleNamespace(global_step=0)
+
+    def premature_step(batch):
+        trainer.global_step += 1
+        return {"boundary": True, "stepped": True, "tokens": 2, "applied_tokens": 2}
+
+    trainer.train_step = premature_step
+    with pytest.raises(RuntimeError, match="early accumulation boundary"):
+        runner._collect_update_window(trainer, lambda cursor: ({}, cursor + 1), 0, 2, lambda metrics: None)

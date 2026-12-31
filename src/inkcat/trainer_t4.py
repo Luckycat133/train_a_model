@@ -85,8 +85,18 @@ class T4TrainConfig:
             raise ValueError(f"unsupported stage: {self.stage!r}")
         if self.optimizer not in ("adamw", "adamw8bit", "adafactor", "sgd"):
             raise ValueError(f"unsupported optimizer: {self.optimizer!r}")
-        if self.grad_accum_steps <= 0:
-            raise ValueError("grad_accum_steps must be positive")
+        for name in ("grad_accum_steps", "micro_batch_size", "seq_len", "chunk_size"):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        for name in ("warmup_steps", "max_steps"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+        if not math.isfinite(self.max_grad_norm) or self.max_grad_norm <= 0:
+            raise ValueError("max_grad_norm must be finite and positive")
+        if any(not math.isfinite(rate) or rate < 0 for rate in (self.lr, self.min_lr)):
+            raise ValueError("learning rates must be finite and non-negative")
 
 
 def cosine_lr_with_warmup(step: int, warmup_steps: int, max_steps: int, peak_lr: float, min_lr: float) -> float:
@@ -208,38 +218,78 @@ class T4Trainer:
             )
         self.optimizer = optimizer
         if self.is_cuda and config.use_amp:
-            if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
-                self.scaler = torch.amp.GradScaler("cuda")
-            else:
-                self.scaler = torch.cuda.amp.GradScaler()
+            self.scaler = self._new_grad_scaler("cuda")
         else:
             self.scaler = None
         self.global_step = 0
         self._micro_step = 0
+        self._pending_micro_steps = 0
+        self._loss_normalizer = 1
+        self._accumulation_shape = None
+        self._update_attempts = 0
+        self._skipped_updates = 0
         self._running_tokens = 0
         self._running_loss_sum = 0.0
         self._step_loss_sum = 0.0
         self._step_tokens = 0
         self._start_time = time.perf_counter()
         self._checkpoint_restore_failed = False
+        self._training_step_failed = False
+        self._zero_grad()
         if config.gradient_checkpointing and hasattr(self.model, "gradient_checkpointing_enable"):
             self.model.gradient_checkpointing_enable()
         elif not config.gradient_checkpointing and hasattr(self.model, "gradient_checkpointing_disable"):
             self.model.gradient_checkpointing_disable()
 
-    def train_step(self, batch: dict) -> dict:
-        """One micro-batch step with real gradient accumulation.
+    @staticmethod
+    def _new_grad_scaler(device: str):
+        if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+            return torch.amp.GradScaler(device)
+        return torch.cuda.amp.GradScaler()
 
-        Returns a metrics dict (loss, tok/s, peak VRAM, ...).  The optimizer
-        steps every ``grad_accum_steps`` micro-batches.
-        """
+    def _zero_grad(self) -> None:
+        self.optimizer.zero_grad(set_to_none=True)
+        if hasattr(self.model, "zero_grad"):
+            self.model.zero_grad(set_to_none=True)
+
+    def _require_healthy(self) -> None:
         if self._checkpoint_restore_failed:
             raise RuntimeError("checkpoint restore failed; reload a valid checkpoint before training")
+        if self._training_step_failed:
+            raise RuntimeError("training step failed; reload a valid checkpoint before continuing or saving")
+
+    def train_step(self, batch: dict, *, flush: bool = False) -> dict:
+        """Accumulate a true supervised-token mean; flush the final short window if requested."""
+        self._require_healthy()
+        try:
+            return self._train_micro_batch(batch, flush=flush)
+        except BaseException:
+            # Backward or an optimizer may have partially mutated the graph
+            # or weights. A clean checkpoint reload is the safe recovery.
+            self._training_step_failed = True
+            try:
+                self._zero_grad()
+            except Exception:
+                pass
+            raise
+
+    def _train_micro_batch(self, batch: dict, *, flush: bool) -> dict:
         config = self.config
         model = self.model
         model.train()
         input_ids = batch["input_ids"].to(self.device)
         labels = batch["labels"].to(self.device)
+        if len(input_ids.shape) != 2 or input_ids.shape != labels.shape:
+            raise ValueError("input_ids and labels must have matching [batch, sequence] shapes")
+        with torch.no_grad():
+            valid_tokens = int((labels[:, 1:] != -100).sum().item())
+        accumulation_shape = (config.micro_batch_size, config.seq_len, config.grad_accum_steps)
+        normalizer = math.prod(accumulation_shape)
+        if not self._pending_micro_steps:
+            self._loss_normalizer = normalizer
+            self._accumulation_shape = accumulation_shape
+        elif self._accumulation_shape != accumulation_shape:
+            raise RuntimeError("cannot change accumulation configuration inside an unfinished window")
 
         amp_ctx = (
             torch.amp.autocast("cuda", dtype=torch.float16)
@@ -251,49 +301,84 @@ class T4Trainer:
             micro_loss = float(loss.detach())
             if not math.isfinite(micro_loss) or micro_loss < 0:
                 raise RuntimeError(f"non-finite or invalid training loss: {micro_loss!r}")
-            loss = loss / config.grad_accum_steps
-        if self.scaler is not None:
-            self.scaler.scale(loss).backward()
-        else:
-            loss.backward()
+            # Accumulate token sums in a bounded scale comparable to the
+            # ordinary mean loss (important under FP16), then normalize by
+            # the actual supervised count at the update boundary.
+            dtype = getattr(loss, "dtype", None)
+            if dtype is not None and dtype in (torch.float16, torch.bfloat16):
+                loss = loss.float()
+            loss = loss * (valid_tokens / self._loss_normalizer)
+        if valid_tokens:
+            if self.scaler is not None:
+                self.scaler.scale(loss).backward()
+            else:
+                loss.backward()
 
         self._micro_step += 1
-        with torch.no_grad():
-            valid_tokens = int((labels[:, 1:] != -100).sum().item())
+        self._pending_micro_steps += 1
         self._running_tokens += valid_tokens
         self._running_loss_sum += micro_loss * valid_tokens
         self._step_loss_sum += micro_loss * valid_tokens
         self._step_tokens += valid_tokens
 
+        boundary = flush or self._pending_micro_steps >= config.grad_accum_steps
         stepped = False
+        skip_reason = None
+        applied_tokens = 0
+        window_tokens = self._step_tokens
         current_lr = float(self.optimizer.param_groups[0]["lr"])
-        if self._micro_step % config.grad_accum_steps == 0:
-            current_lr = cosine_lr_with_warmup(
-                self.global_step + 1,
-                config.warmup_steps,
-                config.max_steps,
-                config.lr,
-                config.min_lr,
-            )
-            for group in self.optimizer.param_groups:
-                group["lr"] = current_lr
-            if self.scaler is not None:
-                self.scaler.unscale_(self.optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
-            if self.scaler is not None:
-                self.scaler.step(self.optimizer)
-                self.scaler.update()
+        if boundary:
+            self._update_attempts += 1
+            if not window_tokens:
+                skip_reason = "no_targets"
             else:
-                self.optimizer.step()
-            self.optimizer.zero_grad(set_to_none=True)
-            self.global_step += 1
-            stepped = True
+                current_lr = cosine_lr_with_warmup(
+                    self.global_step + 1, config.warmup_steps, config.max_steps, config.lr, config.min_lr,
+                )
+                for group in self.optimizer.param_groups:
+                    group["lr"] = current_lr
+                params = [p for group in self.optimizer.param_groups for p in group["params"] if p.grad is not None]
+                if not params:
+                    raise RuntimeError("supervised accumulation produced no optimizer gradients")
+                scale_before = None
+                if self.scaler is not None:
+                    scale_before = float(self.scaler.get_scale())
+                    self.scaler.unscale_(self.optimizer)
+                with torch.no_grad():
+                    for param in params:
+                        param.grad.mul_(self._loss_normalizer / window_tokens)
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(params, config.max_grad_norm))
+                if not math.isfinite(grad_norm):
+                    if self.scaler is None:
+                        raise RuntimeError("non-finite gradient norm before optimizer update")
+                    # unscale_ has already recorded non-finite gradients for
+                    # GradScaler. Update its scale without calling optimizer.step.
+                    self.scaler.update()
+                    skip_reason = "amp_overflow"
+                elif self.scaler is not None:
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                    if float(self.scaler.get_scale()) < scale_before:
+                        skip_reason = "amp_overflow"
+                    else:
+                        stepped = True
+                else:
+                    self.optimizer.step()
+                    stepped = True
+            if stepped:
+                self.global_step += 1
+                applied_tokens = window_tokens
+            else:
+                self._skipped_updates += 1
+            self._zero_grad()
 
         elapsed = time.perf_counter() - self._start_time
-        if stepped:
+        if boundary:
             step_loss = self._step_loss_sum / max(self._step_tokens, 1)
             self._step_loss_sum = 0.0
             self._step_tokens = 0
+            self._pending_micro_steps = 0
+            self._accumulation_shape = None
         else:
             step_loss = micro_loss
         return {
@@ -302,6 +387,13 @@ class T4Trainer:
             "avg_loss": self._running_loss_sum / max(self._running_tokens, 1),
             "global_step": self.global_step,
             "stepped": stepped,
+            "boundary": boundary,
+            "skip_reason": skip_reason,
+            "window_tokens": window_tokens,
+            "applied_tokens": applied_tokens,
+            "pending_micro_steps": self._pending_micro_steps,
+            "update_attempts": self._update_attempts,
+            "skipped_updates": self._skipped_updates,
             "micro_step": self._micro_step,
             "lr": current_lr,
             "tokens": valid_tokens,
@@ -316,10 +408,9 @@ class T4Trainer:
         """Atomic checkpoint save: temp file + fsync + os.replace."""
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for T4Trainer.save_checkpoint")
-        if self._checkpoint_restore_failed:
-            raise RuntimeError("checkpoint restore failed; reload a valid checkpoint before saving")
+        self._require_healthy()
         config = self.config
-        if self._micro_step % config.grad_accum_steps:
+        if self._pending_micro_steps:
             raise RuntimeError("cannot save during an incomplete gradient accumulation window")
         path = Path(path)
         saved_step = validate_step(self.global_step if step is None else step, path)
@@ -377,17 +468,31 @@ class T4Trainer:
         self._checkpoint_restore_failed = True
         self.model.load_state_dict(payload["model_state_dict"], strict=True)
         self.optimizer.load_state_dict(payload["optimizer_state_dict"])
-        if self.scaler is not None and payload.get("scaler_state_dict"):
-            self.scaler.load_state_dict(payload["scaler_state_dict"])
-        self.optimizer.zero_grad(set_to_none=True)
+        if self.scaler is not None:
+            # A failure between unscale_/step/update may leave private scaler
+            # per-optimizer stages unusable. Recreate the public torch scaler
+            # before applying the saved state (or fresh defaults for CPU v1).
+            if getattr(self, "is_cuda", False):
+                self.scaler = self._new_grad_scaler("cuda")
+            elif hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler") and isinstance(self.scaler, torch.amp.GradScaler):
+                self.scaler = self._new_grad_scaler("cpu")
+            if payload.get("scaler_state_dict"):
+                self.scaler.load_state_dict(payload["scaler_state_dict"])
+        self._zero_grad()
         self.global_step = step
         self._micro_step = 0
+        self._pending_micro_steps = 0
+        self._loss_normalizer = 1
+        self._accumulation_shape = None
+        self._update_attempts = 0
+        self._skipped_updates = 0
         self._running_tokens = 0
         self._running_loss_sum = 0.0
         self._step_loss_sum = 0.0
         self._step_tokens = 0
         self._start_time = time.perf_counter()
         self._checkpoint_restore_failed = False
+        self._training_step_failed = False
         return {
             "step": self.global_step,
             "missing_keys": [],
