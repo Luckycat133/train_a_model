@@ -20,7 +20,7 @@
 
 ## 3. Colab T4 训练与古文聊天 SFT 引擎（`src/inkcat/trainer_t4.py`）
 
-- 支持 `pretrain` 与古文聊天 `sft` 双模式；`encode_chat_example` 采用 `enable_thinking=False` 对齐 `0.2` 古文聊天格式，对全部非助手提示 token 打 `-100` 掩码，仅监督纯古文回复与 `<|eos|>`。
+- 支持 `pretrain` 与古文聊天 `sft` 双模式；SFT 采用 `enable_thinking=False` 对齐 `0.2` 古文聊天格式，把历史多轮作为上下文，仅监督最后一轮助手回复与 `<|eos|>`（不监督 EOS 后的模板换行）。若左截断移除了整段提示词，保留的首 token 仍仅作上下文；有且仅有可预测的后续 token 算入监督数。Colab 读取原有 `{"messages":[{"role":"user","content":"…"},{"role":"assistant","content":"…"}]}` JSONL 格式，接受 `user`、`assistant` 及历史上下文中的 `tool_response` 角色，预检所有训练与验证行；末轮不是助手、空回复、无效角色或正文中混入控制标记会报文件及行号，而不静默丢弃。预训练的原始 token 窗口格式不变。
 - 训练循环统一采用 `torch.amp.autocast("cuda", dtype=torch.float16)` + `GradScaler`（CPU 自动退化为 `nullcontext()`）、梯度累积、梯度范数裁剪、`zero_grad(set_to_none=True)` 与同目录临时文件 + `fsync` + `os.replace` 原子检查点（回载强制 `weights_only=True`）。
 
 ## 4. 0.3+ 预留扩展模块

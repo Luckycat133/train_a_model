@@ -13,7 +13,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 try:
     import torch
@@ -22,11 +22,14 @@ except Exception:  # torch not installed
     torch = None  # type: ignore[assignment]
     _HAS_TORCH = False
 
-from .chat_template import Message, SPECIAL_TOKENS, render_conversation
+from .chat_template import Message, render_conversation
 from .config import MODEL_PRESETS
 from .kernels import build_t4_optimizer
 
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
+# Only actual conversation turns; keep the rendered legacy tool-response role
+# as history. BOS/EOS, modality, thinking and tool-call delimiters are not roles.
+_SFT_MESSAGE_ROLES = frozenset({"user", "assistant", "tool_response"})
 
 
 def _tokenize_text(text: str, vocab: dict) -> list[int]:
@@ -95,35 +98,48 @@ def cosine_lr_with_warmup(step: int, warmup_steps: int, max_steps: int, peak_lr:
     return float(min_lr) + 0.5 * (float(peak_lr) - float(min_lr)) * (1.0 + math.cos(math.pi * progress))
 
 
-def encode_chat_example(messages: list[Message], vocab: dict, *, max_len: int = 2048) -> dict:
-    """Encode a chat example for Classical Chinese SFT.
+def encode_final_reply(messages: list[Message], encode: Callable[[str], list[int]], *, max_len: int) -> dict:
+    """Shared Classical Chat masking for both the legacy and Unicode encoders.
 
-    Renders the conversation with ``enable_thinking=False`` (0.2 Classical Chat
-    has no thinking mode) and masks every non-assistant prompt token with
-    ``-100``, so loss supervises **only** the assistant reply (Classical
-    Chinese chat / poem / writing) plus the ``<|eos|>`` reply terminator.
+    Only a terminal assistant turn is a target; earlier turns form its prompt.
+    The generation prefix, not markup found inside text, determines that
+    boundary. Omit the template separator *after* the final EOS, since decoding
+    stops at EOS and that newline would consume a real answer slot.
     """
-    rendered = render_conversation(messages, enable_thinking=False, add_generation_prompt=False)
-    assistant_token = SPECIAL_TOKENS["assistant"]
-    idx = rendered.rfind(assistant_token)
-    if idx < 0:
-        prompt_len = len(_tokenize_text(rendered, vocab))
-    else:
-        prompt_len = len(_tokenize_text(rendered[: idx + len(assistant_token)], vocab))
-    ids = _tokenize_text(rendered, vocab)
+    if max_len < 2:
+        raise ValueError("max_len must be at least 2 for next-token SFT")
+    for index, message in enumerate(messages, 1):
+        if not isinstance(message.role, str) or message.role not in _SFT_MESSAGE_ROLES:
+            raise ValueError(f"message {index} has unsupported role {message.role!r}")
+        if not isinstance(message.content, str):
+            raise ValueError(f"message {index} content must be a string")
+        if _SPECIAL_TOKEN_RE.search(message.content):
+            raise ValueError(f"message {index} content must not contain a control token")
+    rendered = render_conversation(messages, enable_thinking=False).removesuffix("\n")
+    ids = encode(rendered)
+    prompt_len = len(ids)
+    if messages and messages[-1].role == "assistant":
+        prefix = render_conversation(messages[:-1], enable_thinking=False, add_generation_prompt=True)
+        prompt_len = len(encode(prefix))
     if len(ids) > max_len:
         trim = len(ids) - max_len
         ids = ids[trim:]
         prompt_len = max(0, prompt_len - trim)
-    labels = list(ids)
-    for i in range(prompt_len):
-        labels[i] = -100
+    # The model shifts labels by one; the first retained token is context
+    # even if left-truncation removed the entire original prompt.
+    prompt_len = max(prompt_len, min(1, len(ids)))
+    labels = [-100] * prompt_len + ids[prompt_len:]
     return {
         "input_ids": ids,
         "labels": labels,
         "prompt_len": prompt_len,
         "num_trained_tokens": sum(1 for t in labels if t != -100),
     }
+
+
+def encode_chat_example(messages: list[Message], vocab: dict, *, max_len: int = 2048) -> dict:
+    """Encode legacy whitespace-tokenized Classical Chat examples."""
+    return encode_final_reply(messages, lambda text: _tokenize_text(text, vocab), max_len=max_len)
 
 
 class ChatSFTBatchCollator:

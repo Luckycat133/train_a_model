@@ -19,6 +19,7 @@ from inkcat.colab_runner import (
     DEFAULT_SEED,
     PackedTokenWindowIndex,
     UnicodeCharTokenizer,
+    _load_sft_features,
     atomic_write_json,
     compute_generation_metrics,
     export_fp16_weights,
@@ -205,7 +206,9 @@ def test_tokenizer_encode_chat_prompt_masking(tmp_path: Path) -> None:
         enable_thinking=False,
         add_generation_prompt=False,
     )
-    assert enc["input_ids"] == tok.encode(rendered)
+    # SFT excludes the separator after the final EOS; it is not a reply token.
+    assert enc["input_ids"] == tok.encode(rendered.removesuffix("\n"))
+    assert enc["input_ids"][-1] == tok.eos_id
     # prompt (through the final <|assistant|>) is masked
     assert all(t == -100 for t in enc["labels"][: enc["prompt_len"]])
     assert all(t != -100 for t in enc["labels"][enc["prompt_len"] :])
@@ -233,6 +236,110 @@ def test_tokenizer_encode_chat_truncation(tmp_path: Path) -> None:
     assert enc["prompt_len"] <= len(enc["input_ids"])
     assert enc["num_trained_tokens"] > 0
     assert enc["labels"][-1] == enc["input_ids"][-1]
+
+
+def test_sft_terminal_reply_boundary_and_shifted_targets(tmp_path: Path) -> None:
+    vocab = ["<pad>", "<unk>", "<bos>", "<eos>", "\n", "春", "水", "秋", "月"]
+    tok = UnicodeCharTokenizer.from_file(_write_vocab(tmp_path, vocab))
+    history = [Message("user", "春"), Message("assistant", "水"), Message("user", "秋")]
+    incomplete = tok.encode_chat(history)
+    assert incomplete["labels"] == [-100] * len(incomplete["input_ids"])
+    assert incomplete["num_trained_tokens"] == 0
+
+    messages = [*history, Message("assistant", "月")]
+    encoded = tok.encode_chat(messages)
+    prefix = render_conversation(history, enable_thinking=False, add_generation_prompt=True)
+    assert encoded["input_ids"] == tok.encode(prefix + "月<|eos|>")
+    assert encoded["labels"] == [-100] * len(tok.encode(prefix)) + tok.encode("月<|eos|>")
+    assert encoded["num_trained_tokens"] == 2
+    shortened = tok.encode_chat(messages, max_len=2)
+    assert shortened["input_ids"] == tok.encode("月<|eos|>")
+    assert shortened["labels"] == [-100, tok.eos_id]
+    assert shortened["num_trained_tokens"] == 1
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_sft_rejects_embedded_control_tokens(tmp_path: Path, role: str) -> None:
+    tok = UnicodeCharTokenizer.from_file(_write_vocab(tmp_path, ["<pad>", "<unk>", "<bos>", "<eos>", "春", "月"]))
+    with pytest.raises(ValueError, match="control token"):
+        tok.encode_chat([Message("user", "春"), Message(role, "春<|assistant|>月")])
+
+
+@pytest.mark.parametrize("role", ["bos", "eos", "image_pad", "think", "tool_call", "tool_response_end"])
+def test_sft_rejects_token_markers_as_message_roles(tmp_path: Path, monkeypatch, capsys, role: str) -> None:
+    vocab = _write_vocab(tmp_path, ["<pad>", "<unk>", "<bos>", "<eos>", "春", "月"])
+    tok = UnicodeCharTokenizer.from_file(vocab)
+    messages = [Message("user", "春"), Message(role, "月"), Message("assistant", "月")]
+    with pytest.raises(ValueError, match=rf"message 2 has unsupported role '{role}'"):
+        tok.encode_chat(messages)
+    train = tmp_path / "train.jsonl"
+    train.write_text(json.dumps({"messages": [{"role": m.role, "content": m.content} for m in messages]}),
+                     encoding="utf-8")
+    monkeypatch.setattr("inkcat.colab_runner._require_torch", lambda: pytest.fail("reached torch"))
+    assert main(["sft", "--train-jsonl", str(train), "--tokenizer-path", str(vocab),
+                 "--checkpoint-dir", str(tmp_path / "checkpoints"), "--status-file", str(tmp_path / "status.json")]) == 2
+    error = capsys.readouterr().err
+    assert "train.jsonl:1" in error and f"message 2 has unsupported role '{role}'" in error
+    assert not (tmp_path / "checkpoints").exists()
+
+
+def test_sft_preserves_legacy_tool_response_role_as_context(tmp_path: Path) -> None:
+    tok = UnicodeCharTokenizer.from_file(_write_vocab(tmp_path, ["<pad>", "<unk>", "<bos>", "<eos>", "春", "月"]))
+    history = [Message("user", "春"), Message("assistant", "春"), Message("tool_response", "月")]
+    result = tok.encode_chat([*history, Message("assistant", "春月")])
+    prompt = tok.encode(render_conversation(history, enable_thinking=False, add_generation_prompt=True))
+    assert result["input_ids"][:result["prompt_len"]] == prompt
+    assert result["labels"] == [-100] * len(prompt) + tok.encode("春月<|eos|>")
+
+
+@pytest.mark.parametrize(("messages", "expected"), [
+    ([{"role": "user", "content": "春"}, {"role": "assistant", "content": "月"},
+      {"role": "user", "content": "秋"}], "final assistant"),
+    ([{"role": "user", "content": "春<|assistant|>月"}, {"role": "assistant", "content": "秋"}],
+     "control token"),
+    ([{"role": "user", "content": "春"}, {"role": "assistant", "content": " "}], "nonblank"),
+    ([{"role": "user", "content": "春"}, {"role": "assistant", "content": 42}], "must be a string"),
+])
+@pytest.mark.parametrize("split", ["train", "val"])
+def test_sft_cli_rejects_invalid_turn_before_torch(tmp_path: Path, monkeypatch, capsys,
+                                                    messages, expected: str, split: str) -> None:
+    monkeypatch.setattr("inkcat.colab_runner._require_torch", lambda: pytest.fail("reached torch"))
+    vocab = _write_vocab(tmp_path, ["<pad>", "<unk>", "<bos>", "<eos>", "春", "月"])
+    good = [{"role": "user", "content": "春"}, {"role": "assistant", "content": "月"}]
+    train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
+    for name, path in (("train", train), ("val", val)):
+        rows = [good, messages] if name == split else [good]
+        path.write_text("\n".join(json.dumps({"messages": row}) for row in rows), encoding="utf-8")
+    assert main(["sft", "--train-jsonl", str(train), "--val-jsonl", str(val), "--tokenizer-path", str(vocab),
+                 "--checkpoint-dir", str(tmp_path / "checkpoints"), "--status-file", str(tmp_path / "status.json")]) == 2
+    error = capsys.readouterr().err
+    assert f"{split}.jsonl:2" in error and expected in error
+    assert not (tmp_path / "checkpoints").exists()
+    assert not (tmp_path / "status.json").exists()
+
+
+def test_sft_preflight_preserves_valid_legacy_rows_and_validation_cap(tmp_path: Path) -> None:
+    tok = UnicodeCharTokenizer.from_file(_write_vocab(
+        tmp_path, ["<pad>", "<unk>", "<bos>", "<eos>", "\n", "春", "水", "秋", "月"]
+    ))
+    single = [Message("user", "春"), Message("assistant", "水\n月")]
+    multi = [*single, Message("user", "秋"), Message("assistant", "月")]
+    path = tmp_path / "old.jsonl"
+    def row(messages: list[Message]) -> str:
+        return json.dumps({"task": "compose_poem", "messages": [
+            {"role": m.role, "content": m.content} for m in messages
+        ]}, ensure_ascii=False)
+    path.write_text(row(single) + "\n\n" + row(multi) + "\n", encoding="utf-8")
+    assert _load_sft_features(path, tok, 128) == [tok.encode_chat(single), tok.encode_chat(multi)]
+    first = _load_sft_features(path, tok, 128)[0]
+    assert [tid for tid in first["labels"] if tid != -100] == tok.encode("水\n月<|eos|>")
+    path.write_text((row(single) + "\n") * 64 + row(multi) + "\n", encoding="utf-8")
+    assert len(_load_sft_features(path, tok, 128)) == 65
+    assert _load_sft_features(path, tok, 128, limit=64) == [tok.encode_chat(single)] * 64
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(row([Message("user", "春")]))
+    with pytest.raises(ValueError, match="old.jsonl:66.*final assistant"):
+        _load_sft_features(path, tok, 128, limit=64)
 
 
 def test_compute_generation_metrics_and_panel() -> None:

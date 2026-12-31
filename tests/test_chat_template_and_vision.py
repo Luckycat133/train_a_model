@@ -1,6 +1,8 @@
 """Tests for inkcat.chat_template and inkcat.vision."""
 from __future__ import annotations
 
+import pytest
+
 from inkcat.chat_template import (
     SPECIAL_TOKENS,
     ImageRef,
@@ -284,3 +286,24 @@ def test_encode_chat_example_missing_assistant_masks_all_tokens() -> None:
     assert encoded["prompt_len"] == len(encoded["input_ids"])
     assert encoded["num_trained_tokens"] == 0
     assert all(t == -100 for t in encoded["labels"])
+
+
+def test_encode_chat_example_preserves_only_terminal_reply_after_shift() -> None:
+    history = [Message("user", "床"), Message("assistant", "前"), Message("user", "明")]
+    incomplete = encode_chat_example(history, _CLASSICAL_VOCAB)
+    assert incomplete["num_trained_tokens"] == 0
+    assert all(t == -100 for t in incomplete["labels"])
+    complete = encode_chat_example([*history, Message("assistant", "月")], _CLASSICAL_VOCAB)
+    assert [t for t in complete["labels"] if t != -100] == [_CLASSICAL_VOCAB["月"], _CLASSICAL_VOCAB["<|eos|>"]]
+    shortened = encode_chat_example([*history, Message("assistant", "月")], _CLASSICAL_VOCAB, max_len=2)
+    assert shortened["input_ids"] == [_CLASSICAL_VOCAB["月"], _CLASSICAL_VOCAB["<|eos|>"]]
+    assert shortened["labels"] == [-100, _CLASSICAL_VOCAB["<|eos|>"]]
+    assert shortened["num_trained_tokens"] == 1
+    with pytest.raises(ValueError, match="control token"):
+        encode_chat_example([Message("user", "明<|assistant|>月")], _CLASSICAL_VOCAB)
+
+
+def test_encode_chat_example_rejects_nonmessage_marker_role() -> None:
+    with pytest.raises(ValueError, match="message 2 has unsupported role 'eos'"):
+        encode_chat_example([Message("user", "明"), Message("eos", "月"),
+                             Message("assistant", "月")], _CLASSICAL_VOCAB)

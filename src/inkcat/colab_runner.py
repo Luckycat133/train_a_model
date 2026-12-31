@@ -37,10 +37,10 @@ except Exception:  # torch not installed
     torch = None  # type: ignore[assignment]
     _HAS_TORCH = False
 
-from .chat_template import Message, SPECIAL_TOKENS, render_conversation
+from .chat_template import Message, render_conversation
 from .config import ModelSpec, MODEL_PRESETS
 from .kernels import build_t4_optimizer
-from .trainer_t4 import ChatSFTBatchCollator, T4TrainConfig, T4Trainer
+from .trainer_t4 import ChatSFTBatchCollator, T4TrainConfig, T4Trainer, encode_final_reply
 
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
 _CHECKPOINT_RE = re.compile(r"checkpoint_step_(\d+)\.pt$")
@@ -259,32 +259,8 @@ class UnicodeCharTokenizer:
     def encode_chat(
         self, messages: list[Message], *, max_len: int = 1024
     ) -> dict[str, Any]:
-        """Render + encode a chat, masking the prompt (through the final
-        ``<|assistant|>`` token) with ``-100`` labels."""
-        rendered = render_conversation(
-            messages, enable_thinking=False, add_generation_prompt=False
-        )
-        assistant_token = SPECIAL_TOKENS["assistant"]
-        idx = rendered.rfind(assistant_token)
-        if idx < 0:
-            prompt_len = len(self.encode(rendered))
-        else:
-            prompt_text = rendered[: idx + len(assistant_token)]
-            prompt_len = len(self.encode(prompt_text))
-        ids = self.encode(rendered)
-        if len(ids) > max_len:
-            trim = len(ids) - max_len
-            ids = ids[trim:]
-            prompt_len = max(0, prompt_len - trim)
-        labels = list(ids)
-        for i in range(prompt_len):
-            labels[i] = -100
-        return {
-            "input_ids": ids,
-            "labels": labels,
-            "prompt_len": prompt_len,
-            "num_trained_tokens": sum(1 for t in labels if t != -100),
-        }
+        """Encode the terminal assistant reply and EOS, masking its context."""
+        return encode_final_reply(messages, self.encode, max_len=max_len)
 
 
 class PackedTokenWindowIndex:
@@ -910,6 +886,41 @@ def run_pretrain(
     }
 
 
+def _load_sft_features(
+    path: Path, tokenizer: UnicodeCharTokenizer, seq_len: int, *, limit: Optional[int] = None
+) -> list[dict[str, Any]]:
+    """Preflight every JSONL record; keep old messages schema and row order."""
+    features: list[dict[str, Any]] = []
+    with path.open(encoding="utf-8") as handle:
+        for lineno, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict) or not isinstance(row.get("messages"), list) or not row["messages"]:
+                    raise ValueError("messages must be a nonempty array")
+                messages: list[Message] = []
+                for index, message in enumerate(row["messages"], 1):
+                    if not isinstance(message, dict) or not isinstance(message.get("role"), str):
+                        raise ValueError(f"message {index} must have a string role")
+                    if not isinstance(message.get("content"), str):
+                        raise ValueError(f"message {index} content must be a string")
+                    messages.append(Message(role=message["role"], content=message["content"]))
+                feature = tokenizer.encode_chat(messages, max_len=seq_len)
+                if messages[-1].role != "assistant":
+                    raise ValueError("expected a final assistant reply")
+                if not messages[-1].content.strip():
+                    raise ValueError("final assistant reply must be nonblank")
+                if feature["num_trained_tokens"] == 0:
+                    raise ValueError("no supervised next-token targets")
+            except (ValueError, KeyError) as exc:
+                raise ValueError(f"{path}:{lineno}: {exc}") from exc
+            # Preserve the first-64 evaluation policy, but validate every row.
+            if limit is None or len(features) < limit:
+                features.append(feature)
+    return features
+
+
 def run_sft(
     spec: ModelSpec,
     *,
@@ -941,6 +952,11 @@ def run_sft(
     if seq_len < 2:
         raise ValueError("--seq-len must be at least 2 for next-token SFT")
     tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path, target_vocab_size=spec.vocab_size)
+    train_jsonl = Path(train_jsonl)
+    train_features = _load_sft_features(train_jsonl, tokenizer, seq_len)
+    if not train_features:
+        raise ValueError(f"no training examples found in {train_jsonl}")
+    val_features = _load_sft_features(Path(val_jsonl), tokenizer, seq_len, limit=64) if val_jsonl is not None else []
 
     _require_torch()
     import torch  # noqa: F401
@@ -949,39 +965,11 @@ def run_sft(
 
     torch.manual_seed(int(seed))
     device = _resolve_device(device)
-    train_jsonl = Path(train_jsonl)
-    val_jsonl = Path(val_jsonl) if val_jsonl is not None else None
     init_checkpoint = Path(init_checkpoint) if init_checkpoint is not None else None
     checkpoint_dir = Path(checkpoint_dir)
     status_file = Path(status_file)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     status_file.parent.mkdir(parents=True, exist_ok=True)
-
-    def encode_messages(messages: list[dict[str, str]]) -> dict[str, Any]:
-        return tokenizer.encode_chat(
-            [Message(role=m["role"], content=m["content"]) for m in messages],
-            max_len=seq_len,
-        )
-
-    train_features: list[dict[str, Any]] = []
-    with train_jsonl.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            train_features.append(encode_messages(json.loads(line)["messages"]))
-    if not train_features:
-        raise ValueError(f"no training examples found in {train_jsonl}")
-
-    val_features: list[dict[str, Any]] = []
-    if val_jsonl is not None:
-        with val_jsonl.open(encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                val_features.append(encode_messages(json.loads(line)["messages"]))
-        val_features = val_features[:64]
 
     collator = ChatSFTBatchCollator(pad_token_id=tokenizer.pad_id)
 
