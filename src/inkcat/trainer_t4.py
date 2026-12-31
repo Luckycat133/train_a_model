@@ -210,6 +210,7 @@ class T4Trainer:
         self._running_tokens = 0
         self._running_loss_sum = 0.0
         self._step_loss_sum = 0.0
+        self._step_tokens = 0
         self._start_time = time.perf_counter()
         self._checkpoint_restore_failed = False
         if config.gradient_checkpointing and hasattr(self.model, "gradient_checkpointing_enable"):
@@ -238,6 +239,9 @@ class T4Trainer:
         )
         with amp_ctx:
             loss, _ = model(input_ids, labels=labels, chunk_size=config.chunk_size)
+            micro_loss = float(loss.detach())
+            if not math.isfinite(micro_loss) or micro_loss < 0:
+                raise RuntimeError(f"non-finite or invalid training loss: {micro_loss!r}")
             loss = loss / config.grad_accum_steps
         if self.scaler is not None:
             self.scaler.scale(loss).backward()
@@ -246,10 +250,11 @@ class T4Trainer:
 
         self._micro_step += 1
         with torch.no_grad():
-            valid_tokens = int((labels != -100).sum().item())
+            valid_tokens = int((labels[:, 1:] != -100).sum().item())
         self._running_tokens += valid_tokens
-        self._running_loss_sum += float(loss.detach()) * config.grad_accum_steps
-        self._step_loss_sum += float(loss.detach()) * config.grad_accum_steps
+        self._running_loss_sum += micro_loss * valid_tokens
+        self._step_loss_sum += micro_loss * valid_tokens
+        self._step_tokens += valid_tokens
 
         stepped = False
         current_lr = float(self.optimizer.param_groups[0]["lr"])
@@ -277,13 +282,15 @@ class T4Trainer:
 
         elapsed = time.perf_counter() - self._start_time
         if stepped:
-            step_loss = self._step_loss_sum / config.grad_accum_steps
+            step_loss = self._step_loss_sum / max(self._step_tokens, 1)
             self._step_loss_sum = 0.0
+            self._step_tokens = 0
         else:
-            step_loss = float(loss.detach()) * config.grad_accum_steps
+            step_loss = micro_loss
         return {
             "loss": step_loss,
-            "avg_loss": self._running_loss_sum / max(self._micro_step, 1),
+            "micro_loss": micro_loss,
+            "avg_loss": self._running_loss_sum / max(self._running_tokens, 1),
             "global_step": self.global_step,
             "stepped": stepped,
             "micro_step": self._micro_step,
@@ -369,6 +376,7 @@ class T4Trainer:
         self._running_tokens = 0
         self._running_loss_sum = 0.0
         self._step_loss_sum = 0.0
+        self._step_tokens = 0
         self._start_time = time.perf_counter()
         self._checkpoint_restore_failed = False
         return {

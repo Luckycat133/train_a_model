@@ -23,6 +23,8 @@
 - 支持 `pretrain` 与古文聊天 `sft` 双模式；SFT 采用 `enable_thinking=False` 对齐 `0.2` 古文聊天格式，把历史多轮作为上下文，仅监督最后一轮助手回复与 `<|eos|>`（不监督 EOS 后的模板换行）。若左截断移除了整段提示词，保留的首 token 仍仅作上下文；有且仅有可预测的后续 token 算入监督数。Colab 读取原有 `{"messages":[{"role":"user","content":"…"},{"role":"assistant","content":"…"}]}` JSONL 格式，接受 `user`、`assistant` 及历史上下文中的 `tool_response` 角色，预检所有训练与验证行；末轮不是助手、空回复、无效角色或正文中混入控制标记会报文件及行号，而不静默丢弃。预训练的原始 token 窗口格式不变。
 - 训练循环统一采用 `torch.amp.autocast("cuda", dtype=torch.float16)` + `GradScaler`（CPU 自动退化为 `nullcontext()`）、梯度累积、梯度范数裁剪、`zero_grad(set_to_none=True)` 与同目录临时文件 + `fsync` + `os.replace` 原子检查点（回载强制 `weights_only=True`）。
 - Colab 续训仅从完整 `inkcat-t4-checkpoint-v1` 恢复：核对文件步数、阶段/模型/优化器、模型键与张量形状、优化器参数组及已知状态形状，并使用真实保存的游标和随机种子。新检查点绑定启动时的训练数据指纹及窗口/切分配置；旧 v1 没有指纹时明确警告后按其有效游标续跑，不能声称已核验旧数据身份。SFT 初始化权重是独立入口，不复用预训练优化器和步数。只有梯度累积边界可以保存；每次成功推进至会话目标时先保存再评估，状态 JSON 中 `checkpoint_step` 表示已保存的重启步数（可能落后于内存中的 `step`），失败尽力记录 `failed` 及错误。保留数为 0 时不裁剪；损坏或歧义编号拒绝自动选择，不静默回退。此契约不保证跨硬件位级重现或进程被强制杀死后仍能写状态。
+- 训练报告的监督 token 数与 CE 的 `labels[:, 1:]`、`-100` 掩码一致；步内/会话损失报告按目标 token 数加权，不改变梯度累积算法。`tokens_seen_basis` 标明累计口径，旧预训练 L+1 窗口计数仅在能准确核对时换算，否则标记混合旧口径；`session_target_tokens` 单独记录本次实际监督目标。验证 NLL 按有效目标 token 加权，PPL 为真实 `exp(NLL)`，不可表示时为 null 并标明 `val_ppl_overflow`，不虚构上限。状态保留 `val_step` / `samples_step` 以区分陈旧评估。benchmark 的 `tok_s` 为输入 token 吞吐，`supervised_tok_s` 为目标 token 吞吐，`sec_per_step` 以微批次计时，`trainer_step_increments` 只是现有 trainer 步计数增量。
+- `eval-chat` 接受原来的单提示和有效 SFT 多轮 JSONL，末轮助手参考答案不进入生成输入；拒绝空面板、无效角色、控制标记、非法采样参数或越界上下文。评估严格加载完整权重，Han 指标包含当前 Unicode 字库中的扩展/兼容汉字；可见字符串指标之外，报告生成、解码、未知/未映射和非结束控制 token 的个数及覆盖率（排除末尾 EOS 的分母），避免隐藏无效生成。训练样本也记录该诊断。JSON 报告只写有限值并原子替换，禁止覆盖源数据/权重；数值异常不标为通过，始终 `quality_passed=false`。
 
 ## 4. 0.3+ 预留扩展模块
 

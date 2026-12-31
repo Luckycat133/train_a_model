@@ -44,6 +44,11 @@ from .checkpoints import (
     sha256_file, validate_model_state,
 )
 from .config import ModelSpec, MODEL_PRESETS
+from .evaluation import (
+    compute_generation_metrics, finite_metric_or_none, generation_summary, generation_token_metrics,
+    load_evaluation_panel, reject_report_input_alias, resume_token_accounting, validate_generation_options, validate_training_metrics,
+    validation_metrics,
+)
 from .kernels import build_t4_optimizer
 from .trainer_t4 import ChatSFTBatchCollator, T4TrainConfig, T4Trainer, encode_final_reply
 
@@ -417,7 +422,7 @@ def atomic_write_json(path: Path | str, payload: dict[str, Any]) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as tmp:
-            json.dump(payload, tmp, indent=2, sort_keys=True, ensure_ascii=False)
+            json.dump(payload, tmp, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
             tmp.flush()
             os.fsync(tmp.fileno())
         os.replace(tmp_name, path)
@@ -427,38 +432,6 @@ def atomic_write_json(path: Path | str, payload: dict[str, Any]) -> None:
         except OSError:
             pass
         raise
-
-
-def _excess_ngram_repetition(text: str, n: int) -> float:
-    if n <= 0 or len(text) < n:
-        return 0.0
-    total = len(text) - n + 1
-    seen: set[str] = set()
-    excess = 0
-    for i in range(total):
-        gram = text[i : i + n]
-        if gram in seen:
-            excess += 1
-        else:
-            seen.add(gram)
-    return excess / total
-
-
-def compute_generation_metrics(text: str) -> dict[str, Any]:
-    """Compute lightweight character/CJK and n-gram repetition metrics (pure stdlib)."""
-    char_len = len(text)
-    han_chars = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
-    han_ratio = (han_chars / char_len) if char_len > 0 else 0.0
-    rep4 = _excess_ngram_repetition(text, 4)
-    rep8 = _excess_ngram_repetition(text, 8)
-    return {
-        "char_len": char_len,
-        "han_chars": han_chars,
-        "han_ratio": han_ratio,
-        "rep4": rep4,
-        "rep8": rep8,
-        "non_empty": bool(text.strip()),
-    }
 
 
 DEFAULT_CLASSICAL_EVAL_PANEL: tuple[dict[str, str], ...] = (
@@ -533,10 +506,13 @@ def _benchmark_one(
         torch.cuda.reset_peak_memory_stats()
 
     losses: list[float] = []
+    supervised_tokens = 0
+    initial_step = trainer.global_step
     t0 = time.perf_counter()
     for _ in range(max(steps, 1)):
         metrics = trainer.train_step(batch)
-        losses.append(float(metrics["loss"]))
+        losses.append(float(metrics["micro_loss"]))
+        supervised_tokens += int(metrics["tokens"])
     if device == "cuda":
         torch.cuda.synchronize()
 
@@ -548,7 +524,11 @@ def _benchmark_one(
         "param_count": int(param_count),
         "peak_vram_mb": round(float(peak_vram), 2),
         "tok_s": round(float(micro_batch * seq_len * len(losses) / dt), 4),
+        "supervised_tok_s": round(supervised_tokens / dt, 4),
         "sec_per_step": round(dt / max(len(losses), 1), 6),
+        "step_unit": "micro_batch",
+        "measured_micro_batches": len(losses),
+        "trainer_step_increments": trainer.global_step - initial_step,
         "initial_loss": round(losses[0], 6),
         "final_loss": round(losses[-1], 6),
         "finite": bool(all(math.isfinite(v) for v in losses)),
@@ -571,6 +551,12 @@ def run_benchmark_entries(
     metrics (gpu_name, torch_version, cuda_version, preset, optimizer,
     param_count, peak_vram_mb, tok_s, sec_per_step, initial_loss, final_loss,
     finite, oom, error)."""
+    if type(steps) is not int or steps <= 0:
+        raise ValueError("benchmark steps must be positive")
+    if type(grad_accum) is not int or grad_accum <= 0 or type(chunk_size) is not int or chunk_size <= 0:
+        raise ValueError("benchmark grad_accum and chunk_size must be positive")
+    if not entries:
+        raise ValueError("benchmark requires at least one entry")
     _require_torch()
     import torch  # noqa: F401
 
@@ -602,6 +588,10 @@ def run_benchmark_entries(
             "error": None,
         }
         try:
+            if seq_len < 2 or micro_batch <= 0:
+                raise ValueError("benchmark requires seq_len >= 2 and micro_batch > 0")
+            if optimizer_name not in ("adamw", "adamw8bit", "adafactor", "sgd"):
+                raise ValueError(f"unsupported benchmark optimizer: {optimizer_name!r}")
             metrics = _benchmark_one(
                 spec=spec,
                 optimizer_name=optimizer_name,
@@ -613,6 +603,15 @@ def run_benchmark_entries(
                 device=device,
             )
             entry_result.update(metrics)
+            invalid = [
+                name for name in ("initial_loss", "final_loss", "tok_s", "supervised_tok_s", "sec_per_step", "peak_vram_mb")
+                if name in metrics and finite_metric_or_none(metrics[name]) is None
+            ]
+            for name in invalid:
+                entry_result[name] = None
+            if invalid or not metrics.get("finite"):
+                entry_result["finite"] = False
+                entry_result["error"] = "non-finite or invalid benchmark metrics" + (f": {', '.join(invalid)}" if invalid else "")
         except Exception as exc:  # keep benchmarking the remaining entries
             msg = str(exc).lower()
             oom_cls = getattr(torch.cuda, "OutOfMemoryError", None)
@@ -630,7 +629,9 @@ def run_benchmark_entries(
                 except Exception:
                     pass
         results.append(entry_result)
-    return {"device": device, "num_entries": len(results), "results": results}
+    return {"device": device, "num_entries": len(results),
+            "num_finite_entries": sum(bool(entry["finite"]) for entry in results),
+            "results": results, "quality_passed": False}
 
 
 def _validate_training_batch(micro_batch: int, grad_accum: int) -> None:
@@ -639,6 +640,45 @@ def _validate_training_batch(micro_batch: int, grad_accum: int) -> None:
         raise ValueError("--grad-accum must be positive")
     if micro_batch <= 0:
         raise ValueError("--micro-batch must be positive")
+
+
+def _validate_training_rates(lr: float, min_lr: float) -> None:
+    if finite_metric_or_none(lr) is None or finite_metric_or_none(min_lr) is None:
+        raise ValueError("training lr and min_lr must be finite and non-negative")
+
+
+def _generated_suffix(out, prompt_ids: list[int], budget: int) -> list[int]:
+    all_ids = out[0].tolist()
+    if all_ids[:len(prompt_ids)] != prompt_ids or len(all_ids) - len(prompt_ids) > budget:
+        raise RuntimeError("generation output does not match the input prompt/token budget")
+    return all_ids[len(prompt_ids):]
+
+
+def _training_samples(model, tokenizer: UnicodeCharTokenizer, prompts: list[list[int]], *,
+                      max_new_tokens: int, context_limit: int, device: str) -> tuple[list[str], list[dict]]:
+    texts, diagnostics = [], []
+    special_ids = tokenizer.special_ids
+    model.eval()
+    try:
+        with torch.no_grad(), _cuda_amp_ctx(device):
+            for prompt_ids in prompts:
+                budget = min(max_new_tokens, context_limit - len(prompt_ids))
+                if budget <= 0:
+                    raise ValueError("sample prompt leaves no model context for generation")
+                out = model.generate(
+                    torch.tensor([prompt_ids], dtype=torch.long, device=device),
+                    max_new_tokens=budget, temperature=0.8, top_k=40, eos_token_id=tokenizer.eos_id,
+                )
+                gen_ids = _generated_suffix(out, prompt_ids, budget)
+                metrics = generation_token_metrics(gen_ids, id_to_token=tokenizer.id_to_token,
+                                                   special_ids=special_ids, eos_id=tokenizer.eos_id,
+                                                   unk_id=tokenizer.unk_id)
+                text = tokenizer.decode(gen_ids, skip_special=True)
+                texts.append(text)
+                diagnostics.append({**compute_generation_metrics(text), **metrics})
+    finally:
+        model.train()
+    return texts, diagnostics
 
 
 def run_pretrain(
@@ -668,7 +708,9 @@ def run_pretrain(
 ) -> dict:
     """Run (or resume) a pretraining session on a packed ``train.bin`` file."""
     _validate_training_batch(micro_batch, grad_accum)
+    _validate_training_rates(lr, min_lr)
     _validate_checkpoint_outputs(checkpoint_dir, status_file, keep_checkpoints)
+    reject_report_input_alias(status_file, train_bin, tokenizer_path)
     index = PackedTokenWindowIndex(
         train_bin, seq_len=seq_len, val_windows=val_windows, seed=int(seed), vocab_size=spec.vocab_size
     )
@@ -724,12 +766,17 @@ def run_pretrain(
     step = 0
     window_cursor = 0
     tokens_seen = 0
+    tokens_seen_basis = "shifted_targets"
+    session_target_tokens = 0
     latest_checkpoint: Optional[Path] = None
 
     if latest is not None:
         loaded = trainer.load_checkpoint(latest, weights_only=True)
         step, window_cursor, tokens_seen = resume_progress(
             loaded, seed=int(seed), cursor_key="window_cursor", context=resume_context
+        )
+        tokens_seen, tokens_seen_basis = resume_token_accounting(
+            loaded["meta"], stage="pretrain", cursor=window_cursor, seq_len=seq_len, tokens_seen=tokens_seen
         )
         latest_checkpoint = latest
 
@@ -742,65 +789,45 @@ def run_pretrain(
     start_time = time.perf_counter()
     last_save_time = start_time
     last_metrics: Optional[dict] = None
-    val_nll: Optional[float] = None
-    val_ppl: Optional[float] = None
+    val_metrics = validation_metrics([])
+    val_step: Optional[int] = None
     samples: Optional[list[str]] = None
+    samples_metrics: Optional[list[dict]] = None
+    samples_step: Optional[int] = None
 
     def epoch_of(cursor: int) -> int:
         return cursor // max(index.num_train_windows, 1)
 
     def evaluate() -> None:
-        nonlocal val_nll, val_ppl
-        if index.num_val_windows == 0:
-            val_nll = None
-            val_ppl = None
-            return
-        model.eval()
-        total = 0.0
-        count = 0
-        with torch.no_grad(), _cuda_amp_ctx(device):
-            for vi in range(index.num_val_windows):
-                abs_window = index.num_train_windows + vi
-                if abs_window >= index.num_windows:
-                    break
-                x, y = index.read_window(abs_window)
-                full = x + [y[-1]]
-                input_ids = torch.tensor([full], dtype=torch.long, device=device)
-                labels = torch.tensor([full], dtype=torch.long, device=device)
-                loss, _ = model(input_ids, labels=labels, chunk_size=chunk_size)
-                total += float(loss.detach())
-                count += 1
-        model.train()
-        if count == 0:
-            val_nll = None
-            val_ppl = None
-        else:
-            val_nll = total / count
-            val_ppl = math.exp(min(val_nll, 20.0))
+        nonlocal val_metrics, val_step
+        observations = []
+        if index.num_val_windows:
+            model.eval()
+            try:
+                with torch.no_grad(), _cuda_amp_ctx(device):
+                    for vi in range(index.num_val_windows):
+                        x, y = index.read_window(index.val_window_id(vi))
+                        full = x + [y[-1]]
+                        input_ids = torch.tensor([full], dtype=torch.long, device=device)
+                        labels = torch.tensor([full], dtype=torch.long, device=device)
+                        loss, _ = model(input_ids, labels=labels, chunk_size=chunk_size)
+                        observations.append((float(loss.detach()), len(y)))
+            finally:
+                model.train()
+        val_metrics = validation_metrics(observations)
+        val_step = step
 
     def generate_samples() -> None:
-        nonlocal samples
+        nonlocal samples, samples_metrics, samples_step
         if tokenizer is None:
-            samples = None
+            samples, samples_metrics, samples_step = None, None, None
             return
         prompts = ["春風又綠江南岸，", "月落烏啼霜滿天，", "子曰：學而時習之，"]
-        outs: list[str] = []
-        model.eval()
-        with torch.no_grad(), _cuda_amp_ctx(device):
-            for prompt in prompts:
-                prompt_ids = tokenizer.encode(prompt)
-                input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
-                out = model.generate(
-                    input_ids,
-                    max_new_tokens=32,
-                    temperature=0.8,
-                    top_k=40,
-                    eos_token_id=tokenizer.eos_id,
-                )
-                gen = out[0, len(prompt_ids) :].tolist()
-                outs.append(tokenizer.decode(gen, skip_special=True))
-        model.train()
-        samples = outs
+        samples, samples_metrics = _training_samples(
+            model, tokenizer, [tokenizer.encode(prompt) for prompt in prompts],
+            max_new_tokens=32, context_limit=spec.max_position_embeddings, device=device,
+        )
+        samples_step = step
 
     def save_current() -> None:
         nonlocal last_save_time, latest_checkpoint
@@ -809,6 +836,7 @@ def run_pretrain(
             "step": step,
             "window_cursor": window_cursor,
             "tokens_seen": tokens_seen,
+            "tokens_seen_basis": tokens_seen_basis,
             "seed": int(seed),
             "resume_context": resume_context,
         }
@@ -823,9 +851,9 @@ def run_pretrain(
             tok_s = 0.0
             peak_vram_mb = 0.0
         else:
-            train_loss = float(last_metrics["loss"])
-            tok_s = float(last_metrics["tok_s"])
-            peak_vram_mb = float(last_metrics["peak_vram_mb"])
+            train_loss = finite_metric_or_none(last_metrics.get("loss"))
+            tok_s = finite_metric_or_none(last_metrics.get("tok_s"))
+            peak_vram_mb = finite_metric_or_none(last_metrics.get("peak_vram_mb"))
         payload = {
             "state": state,
             "preset": spec.name,
@@ -835,13 +863,17 @@ def run_pretrain(
             "window_cursor": window_cursor,
             "epoch": epoch_of(window_cursor),
             "tokens_seen": tokens_seen,
+            "tokens_seen_basis": tokens_seen_basis,
+            "session_target_tokens": session_target_tokens,
             "train_loss": train_loss,
-            "val_nll": val_nll,
-            "val_ppl": val_ppl,
-            "lr": float(trainer.optimizer.param_groups[0]["lr"]),
+            **val_metrics,
+            "val_step": val_step,
+            "lr": finite_metric_or_none(trainer.optimizer.param_groups[0]["lr"]),
             "tok_s": tok_s,
             "peak_vram_mb": peak_vram_mb,
             "samples": samples or [],
+            "samples_metrics": samples_metrics or [],
+            "samples_step": samples_step,
             "latest_checkpoint": (
                 str(latest_checkpoint) if latest_checkpoint is not None else None
             ),
@@ -873,7 +905,9 @@ def run_pretrain(
                 }
                 last_metrics = trainer.train_step(batch)
                 step = trainer.global_step
+                validate_training_metrics(last_metrics)
                 tokens_seen += int(last_metrics["tokens"])
+                session_target_tokens += int(last_metrics["tokens"])
                 if last_metrics["stepped"]:
                     do_eval = eval_every_steps > 0 and (
                         step % eval_every_steps == 0 or step == target
@@ -900,10 +934,15 @@ def run_pretrain(
         "window_cursor": window_cursor,
         "epoch": epoch_of(window_cursor),
         "tokens_seen": tokens_seen,
-        "train_loss": float(last_metrics["loss"]) if last_metrics else None,
-        "val_nll": val_nll,
-        "val_ppl": val_ppl,
+        "tokens_seen_basis": tokens_seen_basis,
+        "session_target_tokens": session_target_tokens,
+        "train_loss": finite_metric_or_none(last_metrics.get("loss")) if last_metrics else None,
+        **val_metrics,
+        "val_step": val_step,
         "samples": samples,
+        "samples_metrics": samples_metrics,
+        "samples_step": samples_step,
+        "quality_passed": False,
         "latest_checkpoint": (
             str(latest_checkpoint) if latest_checkpoint is not None else None
         ),
@@ -974,9 +1013,9 @@ def run_sft(
 ) -> dict:
     """Run (or resume) a Classical Chinese SFT session on JSONL chat data."""
     _validate_training_batch(micro_batch, grad_accum)
+    _validate_training_rates(lr, min_lr)
     _validate_checkpoint_outputs(checkpoint_dir, status_file, keep_checkpoints)
-    if init_checkpoint is not None and Path(init_checkpoint).resolve() == Path(status_file).resolve():
-        raise ValueError("status file must not overwrite the initialization checkpoint")
+    reject_report_input_alias(status_file, train_jsonl, val_jsonl, tokenizer_path, init_checkpoint)
     if seq_len < 2:
         raise ValueError("--seq-len must be at least 2 for next-token SFT")
     tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path, target_vocab_size=spec.vocab_size)
@@ -1035,12 +1074,17 @@ def run_sft(
     step = 0
     example_cursor = 0
     tokens_seen = 0
+    tokens_seen_basis = "shifted_targets"
+    session_target_tokens = 0
     latest_checkpoint: Optional[Path] = None
 
     if latest is not None:
         loaded = trainer.load_checkpoint(latest, weights_only=True)
         step, example_cursor, tokens_seen = resume_progress(
             loaded, seed=int(seed), cursor_key="example_cursor", context=resume_context
+        )
+        tokens_seen, tokens_seen_basis = resume_token_accounting(
+            loaded["meta"], stage="sft", cursor=example_cursor, seq_len=seq_len, tokens_seen=tokens_seen
         )
         latest_checkpoint = latest
     elif init_checkpoint is not None:
@@ -1063,67 +1107,47 @@ def run_sft(
     start_time = time.perf_counter()
     last_save_time = start_time
     last_metrics: Optional[dict] = None
-    val_nll: Optional[float] = None
-    val_ppl: Optional[float] = None
+    val_metrics = validation_metrics([])
+    val_step: Optional[int] = None
     samples: Optional[list[str]] = None
+    samples_metrics: Optional[list[dict]] = None
+    samples_step: Optional[int] = None
 
     def epoch_of(cursor: int) -> int:
         return cursor // max(len(train_features), 1)
 
     def evaluate() -> None:
-        nonlocal val_nll, val_ppl
-        if not val_features:
-            val_nll = None
-            val_ppl = None
-            return
-        model.eval()
-        total = 0.0
-        count = 0
-        with torch.no_grad(), _cuda_amp_ctx(device):
-            for feat in val_features:
-                input_ids = torch.tensor(
-                    [feat["input_ids"]], dtype=torch.long, device=device
-                )
-                labels = torch.tensor([feat["labels"]], dtype=torch.long, device=device)
-                loss, _ = model(input_ids, labels=labels, chunk_size=chunk_size)
-                total += float(loss.detach())
-                count += 1
-        model.train()
-        if count == 0:
-            val_nll = None
-            val_ppl = None
-        else:
-            val_nll = total / count
-            val_ppl = math.exp(min(val_nll, 20.0))
+        nonlocal val_metrics, val_step
+        observations = []
+        if val_features:
+            model.eval()
+            try:
+                with torch.no_grad(), _cuda_amp_ctx(device):
+                    for feat in val_features:
+                        target_count = sum(t != -100 for t in feat["labels"][1:])
+                        if not target_count:
+                            continue
+                        input_ids = torch.tensor([feat["input_ids"]], dtype=torch.long, device=device)
+                        labels = torch.tensor([feat["labels"]], dtype=torch.long, device=device)
+                        loss, _ = model(input_ids, labels=labels, chunk_size=chunk_size)
+                        observations.append((float(loss.detach()), target_count))
+            finally:
+                model.train()
+        val_metrics = validation_metrics(observations)
+        val_step = step
 
     def generate_samples() -> None:
-        nonlocal samples
-        conversations = [
-            [{"role": "user", "content": item["prompt"]}]
+        nonlocal samples, samples_metrics, samples_step
+        prompts = [
+            tokenizer.encode(render_conversation([Message(role="user", content=item["prompt"])],
+                                               enable_thinking=False, add_generation_prompt=True))
             for item in DEFAULT_CLASSICAL_EVAL_PANEL
         ]
-        outs: list[str] = []
-        model.eval()
-        with torch.no_grad(), _cuda_amp_ctx(device):
-            for messages in conversations:
-                rendered = render_conversation(
-                    [Message(role=m["role"], content=m["content"]) for m in messages],
-                    enable_thinking=False,
-                    add_generation_prompt=True,
-                )
-                prompt_ids = tokenizer.encode(rendered)
-                input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
-                out = model.generate(
-                    input_ids,
-                    max_new_tokens=48,
-                    temperature=0.8,
-                    top_k=40,
-                    eos_token_id=tokenizer.eos_id,
-                )
-                gen = out[0, len(prompt_ids) :].tolist()
-                outs.append(tokenizer.decode(gen, skip_special=True))
-        model.train()
-        samples = outs
+        samples, samples_metrics = _training_samples(
+            model, tokenizer, prompts, max_new_tokens=48,
+            context_limit=spec.max_position_embeddings, device=device,
+        )
+        samples_step = step
 
     def save_current() -> None:
         nonlocal last_save_time, latest_checkpoint
@@ -1132,6 +1156,7 @@ def run_sft(
             "step": step,
             "example_cursor": example_cursor,
             "tokens_seen": tokens_seen,
+            "tokens_seen_basis": tokens_seen_basis,
             "seed": int(seed),
             "resume_context": resume_context,
         }
@@ -1146,9 +1171,9 @@ def run_sft(
             tok_s = 0.0
             peak_vram_mb = 0.0
         else:
-            train_loss = float(last_metrics["loss"])
-            tok_s = float(last_metrics["tok_s"])
-            peak_vram_mb = float(last_metrics["peak_vram_mb"])
+            train_loss = finite_metric_or_none(last_metrics.get("loss"))
+            tok_s = finite_metric_or_none(last_metrics.get("tok_s"))
+            peak_vram_mb = finite_metric_or_none(last_metrics.get("peak_vram_mb"))
         payload = {
             "state": state,
             "preset": spec.name,
@@ -1158,13 +1183,17 @@ def run_sft(
             "window_cursor": example_cursor,
             "epoch": epoch_of(example_cursor),
             "tokens_seen": tokens_seen,
+            "tokens_seen_basis": tokens_seen_basis,
+            "session_target_tokens": session_target_tokens,
             "train_loss": train_loss,
-            "val_nll": val_nll,
-            "val_ppl": val_ppl,
-            "lr": float(trainer.optimizer.param_groups[0]["lr"]),
+            **val_metrics,
+            "val_step": val_step,
+            "lr": finite_metric_or_none(trainer.optimizer.param_groups[0]["lr"]),
             "tok_s": tok_s,
             "peak_vram_mb": peak_vram_mb,
             "samples": samples or [],
+            "samples_metrics": samples_metrics or [],
+            "samples_step": samples_step,
             "latest_checkpoint": (
                 str(latest_checkpoint) if latest_checkpoint is not None else None
             ),
@@ -1190,7 +1219,9 @@ def run_sft(
                 batch = collator(batch_features)
                 last_metrics = trainer.train_step(batch)
                 step = trainer.global_step
+                validate_training_metrics(last_metrics)
                 tokens_seen += int(last_metrics["tokens"])
+                session_target_tokens += int(last_metrics["tokens"])
                 if last_metrics["stepped"]:
                     do_eval = eval_every_steps > 0 and (
                         step % eval_every_steps == 0 or step == target
@@ -1217,10 +1248,15 @@ def run_sft(
         "window_cursor": example_cursor,
         "epoch": epoch_of(example_cursor),
         "tokens_seen": tokens_seen,
-        "train_loss": float(last_metrics["loss"]) if last_metrics else None,
-        "val_nll": val_nll,
-        "val_ppl": val_ppl,
+        "tokens_seen_basis": tokens_seen_basis,
+        "session_target_tokens": session_target_tokens,
+        "train_loss": finite_metric_or_none(last_metrics.get("loss")) if last_metrics else None,
+        **val_metrics,
+        "val_step": val_step,
         "samples": samples,
+        "samples_metrics": samples_metrics,
+        "samples_step": samples_step,
+        "quality_passed": False,
         "latest_checkpoint": (
             str(latest_checkpoint) if latest_checkpoint is not None else None
         ),
@@ -1243,11 +1279,27 @@ def run_eval_chat(
     seed: int = DEFAULT_SEED,
     device: str = "auto",
 ) -> dict[str, Any]:
-    """Evaluate a checkpoint on Classical Chat prompts using KV-cached generation."""
+    """Evaluate full model weights on a validated, nonempty Classical Chat panel."""
     if preset not in MODEL_PRESETS:
         raise KeyError(f"unknown model preset: {preset!r}")
     spec = MODEL_PRESETS[preset]
+    reject_report_input_alias(output, checkpoint, tokenizer_path, prompts_jsonl)
+    validate_generation_options(max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k,
+                                top_p=top_p, repetition_penalty=repetition_penalty)
+    temperature, top_p, repetition_penalty = float(temperature), float(top_p), float(repetition_penalty)
     tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path, target_vocab_size=spec.vocab_size)
+    panel = load_evaluation_panel(prompts_jsonl, DEFAULT_CLASSICAL_EVAL_PANEL)
+    encoded_panel = []
+    for index, item in enumerate(panel, 1):
+        rendered = render_conversation(
+            [Message(**message) for message in item["messages"]],
+            enable_thinking=False, add_generation_prompt=True,
+        )
+        prompt_ids = tokenizer.encode(rendered)
+        if len(prompt_ids) + max_new_tokens > spec.max_position_embeddings:
+            raise ValueError(f"evaluation prompt {index} plus max_new_tokens exceeds model context limit "
+                             f"{spec.max_position_embeddings}")
+        encoded_panel.append((item, prompt_ids))
 
     _require_torch()
     import torch  # noqa: F401
@@ -1256,86 +1308,66 @@ def run_eval_chat(
 
     resolved_device = _resolve_device(device)
     torch.manual_seed(int(seed))
-
     model = InkcatForCausalLM(spec).to(resolved_device)
-    payload = torch.load(Path(checkpoint), map_location=resolved_device, weights_only=True)
-    state_dict = payload["model_state_dict"] if isinstance(payload, dict) and "model_state_dict" in payload else payload
-    model.load_state_dict(state_dict, strict=False)
+    payload = torch.load(Path(checkpoint), map_location="cpu", weights_only=True)
+    state_dict = payload
+    if isinstance(payload, dict) and "model_state_dict" in payload:
+        state_dict = payload["model_state_dict"]
+        explicit_preset = payload.get("preset")
+        config = payload.get("config")
+        saved_preset = config.get("model_preset") if isinstance(config, dict) else None
+        for declared in (explicit_preset, saved_preset):
+            if declared is not None and declared != preset:
+                raise ValueError(f"checkpoint preset {declared!r} differs from requested preset {preset!r}")
+    validate_model_state(state_dict, model.state_dict())
+    model.load_state_dict(state_dict, strict=True)
     model.eval()
 
-    panel: list[dict[str, str]]
-    if prompts_jsonl is not None:
-        panel = []
-        with Path(prompts_jsonl).open(encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                row = json.loads(line)
-                category = str(row.get("category") or row.get("task") or "chat")
-                if "prompt" in row:
-                    prompt = str(row["prompt"])
-                elif "messages" in row and row["messages"]:
-                    prompt = str(row["messages"][0].get("content", ""))
-                else:
-                    prompt = ""
-                panel.append({"category": category, "prompt": prompt})
-    else:
-        panel = [dict(item) for item in DEFAULT_CLASSICAL_EVAL_PANEL]
-
     items: list[dict[str, Any]] = []
+    id_to_token = tokenizer.id_to_token
+    special_ids = tokenizer.special_ids
     with torch.no_grad(), _cuda_amp_ctx(resolved_device):
-        for item in panel:
-            category = item["category"]
-            prompt = item["prompt"]
-            rendered = render_conversation(
-                [Message(role="user", content=prompt)],
-                enable_thinking=False,
-                add_generation_prompt=True,
-            )
-            prompt_ids = tokenizer.encode(rendered)
+        for item, prompt_ids in encoded_panel:
             input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=resolved_device)
             out = model.generate(
                 input_ids,
-                max_new_tokens=int(max_new_tokens),
-                temperature=float(temperature),
-                top_k=int(top_k),
-                top_p=float(top_p),
-                repetition_penalty=float(repetition_penalty),
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
                 eos_token_id=tokenizer.eos_id,
             )
-            gen_ids = out[0, len(prompt_ids) :].tolist()
-            eos_stopped = bool(gen_ids and gen_ids[-1] == tokenizer.eos_id)
-            response = tokenizer.decode(gen_ids, skip_special=True)
-            metrics = compute_generation_metrics(response)
-            items.append(
-                {
-                    "category": category,
-                    "prompt": prompt,
-                    "response": response,
-                    "eos_stopped": eos_stopped,
-                    **metrics,
-                }
+            gen_ids = _generated_suffix(out, prompt_ids, max_new_tokens)
+            token_metrics = generation_token_metrics(
+                gen_ids, id_to_token=id_to_token, special_ids=special_ids,
+                eos_id=tokenizer.eos_id, unk_id=tokenizer.unk_id,
             )
+            response = tokenizer.decode(gen_ids, skip_special=True)
+            items.append({
+                "category": item["category"],
+                "prompt": item["prompt"],
+                "messages": item["messages"],
+                "response": response,
+                **compute_generation_metrics(response),
+                **token_metrics,
+            })
 
-    n = len(items)
-    summary = {
-        "num_prompts": n,
-        "mean_han_ratio": (sum(x["han_ratio"] for x in items) / n) if n else 0.0,
-        "mean_rep4": (sum(x["rep4"] for x in items) / n) if n else 0.0,
-        "mean_rep8": (sum(x["rep8"] for x in items) / n) if n else 0.0,
-        "eos_rate": (sum(1.0 for x in items if x["eos_stopped"]) / n) if n else 0.0,
-        "non_empty_rate": (sum(1.0 for x in items if x["non_empty"]) / n) if n else 0.0,
-    }
+    categories = sorted({item["category"] for item in items})
     report: dict[str, Any] = {
         "preset": preset,
         "checkpoint": str(checkpoint),
         "device": resolved_device,
-        "summary": summary,
+        "generation": {"max_new_tokens": max_new_tokens, "temperature": temperature, "top_k": top_k,
+                       "top_p": top_p, "repetition_penalty": repetition_penalty, "seed": int(seed)},
+        "summary": generation_summary(items),
+        "by_category": {category: generation_summary([item for item in items if item["category"] == category])
+                        for category in categories},
         "items": items,
         "quality_passed": False,
     }
     if output is not None:
+        reject_report_input_alias(output, checkpoint, tokenizer_path, prompts_jsonl)
         atomic_write_json(Path(output), report)
     return report
 
@@ -1348,6 +1380,8 @@ def export_fp16_weights(
     config_output: Optional[Path | str] = None,
 ) -> dict[str, Any]:
     """Export a checkpoint's model weights as FP16 on CPU, stripping optimizer/scaler state."""
+    reject_report_input_alias(output, checkpoint)
+    reject_report_input_alias(config_output, checkpoint, output)
     _require_torch()
     import torch  # noqa: F401
 
@@ -1580,7 +1614,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 chunk_size=args.chunk_size,
                 device=args.device,
             )
-            result_json = json.dumps(result, indent=2, ensure_ascii=False)
+            result_json = json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False)
             if args.output:
                 atomic_write_json(Path(args.output), result)
             else:
@@ -1612,7 +1646,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 seed=args.seed,
                 device=args.device,
             )
-            print(json.dumps(result, indent=2, ensure_ascii=False))
+            print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
             return 0
         if command == "sft":
             spec = MODEL_PRESETS[args.preset]
@@ -1641,7 +1675,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 seed=args.seed,
                 device=args.device,
             )
-            print(json.dumps(result, indent=2, ensure_ascii=False))
+            print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
             return 0
         if command == "eval-chat":
             result = run_eval_chat(
@@ -1659,7 +1693,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 device=args.device,
             )
             if not args.output:
-                print(json.dumps(result, indent=2, ensure_ascii=False))
+                print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
             return 0
         if command == "export-fp16":
             result = export_fp16_weights(
@@ -1668,7 +1702,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 preset=args.preset,
                 config_output=args.config_output,
             )
-            print(json.dumps(result, indent=2, ensure_ascii=False))
+            print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
             return 0
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
