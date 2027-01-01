@@ -440,6 +440,105 @@ def test_chat_api_validation_and_error_codes() -> None:
         assert headers_405_post["allow"] == "GET"
 
 
+def test_keepalive_connection_safe_after_rejected_post_bodies() -> None:
+    """Rejecting unread POST bodies (413/411/404/405) must close cleanly so HTTP/1.1 never desyncs."""
+    engine = _FakeChatEngine()
+    with _running_server(engine, max_body_bytes=128) as (host, port):
+        conn = http.client.HTTPConnection(host, port, timeout=5.0)
+        try:
+            # 1. Oversized POST /api/chat -> 413 + Connection: close, followed by GET /api/health -> 200
+            big_body = json.dumps({"message": "A" * 256}).encode("utf-8")
+            conn.request(
+                "POST",
+                "/api/chat",
+                body=big_body,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(big_body))},
+            )
+            resp = conn.getresponse()
+            raw = resp.read()
+            assert resp.status == 413
+            assert resp.getheader("Connection", "").lower() == "close"
+            assert "error" in json.loads(raw)
+
+            conn.request("GET", "/api/health")
+            resp_ok = conn.getresponse()
+            health = json.loads(resp_ok.read())
+            assert resp_ok.status == 200
+            assert health["status"] == "ok"
+
+            # 2. Chunked Transfer-Encoding on POST /api/chat -> 411 + Connection: close, then GET /api/health -> 200
+            chunked_body = b"5\r\nhello\r\n0\r\n\r\n"
+            conn.request(
+                "POST",
+                "/api/chat",
+                body=chunked_body,
+                headers={"Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+            )
+            resp_411 = conn.getresponse()
+            assert resp_411.status == 411
+            assert resp_411.getheader("Connection", "").lower() == "close"
+            assert "error" in json.loads(resp_411.read())
+
+            conn.request("GET", "/api/health")
+            resp_ok2 = conn.getresponse()
+            assert resp_ok2.status == 200
+            assert json.loads(resp_ok2.read())["status"] == "ok"
+
+            # 3. Chunked Transfer-Encoding & oversized body on POST /api/reset -> 411/413 + Connection: close
+            conn.request(
+                "POST",
+                "/api/reset",
+                body=chunked_body,
+                headers={"Transfer-Encoding": "chunked"},
+            )
+            resp_reset_411 = conn.getresponse()
+            assert resp_reset_411.status == 411
+            assert resp_reset_411.getheader("Connection", "").lower() == "close"
+            resp_reset_411.read()
+
+            conn.request("GET", "/api/health")
+            resp_ok3 = conn.getresponse()
+            assert resp_ok3.status == 200
+            resp_ok3.read()
+
+            conn.request(
+                "POST",
+                "/api/reset",
+                body=big_body,
+                headers={"Content-Length": str(len(big_body))},
+            )
+            resp_reset_413 = conn.getresponse()
+            assert resp_reset_413.status == 413
+            assert resp_reset_413.getheader("Connection", "").lower() == "close"
+            resp_reset_413.read()
+
+            conn.request("GET", "/api/health")
+            resp_ok4 = conn.getresponse()
+            assert resp_ok4.status == 200
+            resp_ok4.read()
+
+            # 4. POST to 404 and 405 endpoints with an unread body -> Connection: close, then GET /api/health -> 200
+            small_body = b'{"x": 1}'
+            for path, expected_status in (("/api/unknown", 404), ("/api/health", 405)):
+                conn.request(
+                    "POST",
+                    path,
+                    body=small_body,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(small_body))},
+                )
+                r_err = conn.getresponse()
+                assert r_err.status == expected_status
+                assert r_err.getheader("Connection", "").lower() == "close"
+                r_err.read()
+
+                conn.request("GET", "/api/health")
+                r_next = conn.getresponse()
+                assert r_next.status == 200
+                assert json.loads(r_next.read())["status"] == "ok"
+        finally:
+            conn.close()
+
+
 def test_concurrent_chat_requests_are_serialized() -> None:
     engine = _FakeChatEngine(delay_seconds=0.04, max_history_turns=6)
     with _running_server(engine) as (host, port):

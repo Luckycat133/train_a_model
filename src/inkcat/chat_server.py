@@ -1436,12 +1436,17 @@ class _ChatRequestHandler(BaseHTTPRequestHandler):
         payload: dict[str, Any],
         *,
         extra_headers: Optional[dict[str, str]] = None,
+        close_connection: bool = False,
     ) -> None:
         body = _json_bytes(payload)
+        if close_connection:
+            self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
+        if close_connection:
+            self.send_header("Connection", "close")
         self._send_common_security_headers()
         if extra_headers:
             for key, value in extra_headers.items():
@@ -1478,25 +1483,39 @@ class _ChatRequestHandler(BaseHTTPRequestHandler):
             self._send_json(
                 HTTPStatus.LENGTH_REQUIRED,
                 {"error": "chunked transfer encoding is not supported; provide Content-Length"},
+                close_connection=True,
             )
             return None
 
         raw_length = self.headers.get("Content-Length")
         if raw_length is None:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing Content-Length header"})
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "missing Content-Length header"},
+                close_connection=True,
+            )
             return None
         try:
             content_length = int(raw_length)
         except ValueError:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length header"})
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "invalid Content-Length header"},
+                close_connection=True,
+            )
             return None
         if content_length < 0:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "negative Content-Length header"})
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "negative Content-Length header"},
+                close_connection=True,
+            )
             return None
         if content_length > self.server.app.max_body_bytes:
             self._send_json(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                 {"error": f"request body exceeds {self.server.app.max_body_bytes} bytes"},
+                close_connection=True,
             )
             return None
 
@@ -1505,6 +1524,14 @@ class _ChatRequestHandler(BaseHTTPRequestHandler):
             self._send_json(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                 {"error": f"request body exceeds {self.server.app.max_body_bytes} bytes"},
+                close_connection=True,
+            )
+            return None
+        if len(raw_body) < content_length:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "incomplete request body"},
+                close_connection=True,
             )
             return None
         try:
@@ -1551,24 +1578,47 @@ class _ChatRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/reset":
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json(
+                    HTTPStatus.LENGTH_REQUIRED,
+                    {"error": "chunked transfer encoding is not supported; provide Content-Length"},
+                    close_connection=True,
+                )
+                return
             raw_length = self.headers.get("Content-Length")
             if raw_length is not None:
                 try:
                     length = int(raw_length)
                 except ValueError:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length header"})
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "invalid Content-Length header"},
+                        close_connection=True,
+                    )
                     return
                 if length < 0:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "negative Content-Length header"})
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "negative Content-Length header"},
+                        close_connection=True,
+                    )
                     return
                 if length > self.server.app.max_body_bytes:
                     self._send_json(
                         HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                         {"error": f"request body exceeds {self.server.app.max_body_bytes} bytes"},
+                        close_connection=True,
                     )
                     return
                 if length > 0:
-                    self.rfile.read(length)
+                    drained = self.rfile.read(length)
+                    if len(drained) < length:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "incomplete request body"},
+                            close_connection=True,
+                        )
+                        return
             try:
                 response = self.server.app.handle_reset()
             except Exception as exc:
@@ -1582,9 +1632,14 @@ class _ChatRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.METHOD_NOT_ALLOWED,
                 {"error": "method not allowed; use GET"},
                 extra_headers={"Allow": "GET"},
+                close_connection=True,
             )
             return
-        self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+        self._send_json(
+            HTTPStatus.NOT_FOUND,
+            {"error": "not found"},
+            close_connection=True,
+        )
 
 
 def create_chat_server(
