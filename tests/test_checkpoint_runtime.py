@@ -271,7 +271,7 @@ def session_io(monkeypatch, tmp_path):
     ]}), encoding="utf-8")
     records = SimpleNamespace(saved=[], fail_save=False, fail_eval=False, loaded=None,
                               train_bin=inputs, train_jsonl=train_jsonl, batches=[], overflows=0,
-                              fail_micro_at=None)
+                              fail_micro_at=None, concurrent_checkpoint=False)
     torch = SimpleNamespace(manual_seed=lambda *args: None, tensor=lambda x, **kwargs: x,
                             long=object(), no_grad=contextlib.nullcontext)
 
@@ -299,15 +299,20 @@ def session_io(monkeypatch, tmp_path):
             self.global_step = 0
             self.accum = config.grad_accum_steps
             self.pending = 0
+            self.pending_targets = 0
 
         def train_step(self, batch):
             records.batches.append(deepcopy(batch))
             if records.fail_micro_at == len(records.batches):
                 raise RuntimeError("injected microbatch failure")
+            rows = batch["labels"] if isinstance(batch, dict) else [feature["labels"] for feature in batch]
+            tokens = sum(label != -100 for row in rows for label in row[1:])
+            self.pending_targets += tokens
             self.pending += 1
             boundary = self.pending == self.accum
             stepped = False
             reason = None
+            applied = 0
             if boundary:
                 self.pending = 0
                 if records.overflows:
@@ -316,9 +321,13 @@ def session_io(monkeypatch, tmp_path):
                 else:
                     self.global_step += 1
                     stepped = True
-            return {"loss": 1.0, "tok_s": 1.0, "peak_vram_mb": 0.0, "tokens": 2,
+                    applied = self.pending_targets
+                    if records.concurrent_checkpoint:
+                        (ckpts / f"checkpoint_step_{self.global_step:06d}.pt").write_bytes(b"external checkpoint")
+                self.pending_targets = 0
+            return {"loss": 1.0, "tok_s": 1.0, "peak_vram_mb": 0.0, "tokens": tokens,
                     "stepped": stepped, "boundary": boundary, "skip_reason": reason,
-                    "applied_tokens": 2 * self.accum if stepped else 0}
+                    "applied_tokens": applied}
 
         def save_checkpoint(self, path, *, step, meta):
             if records.fail_save:
@@ -433,6 +442,7 @@ def test_legacy_runner_checkpoint_resumes_with_explicit_fingerprint_warning(sess
     legacy_meta = deepcopy(records.saved[-1][1])
     legacy_meta.pop("resume_context")
     legacy_meta.pop("step_basis")
+    legacy_meta.pop("progress_ledger")
     records.loaded = {"step": 1, "meta": legacy_meta}
     with pytest.warns(RuntimeWarning, match="legacy checkpoint has no dataset fingerprint"):
         result = session(stage, max_steps=2)
@@ -470,8 +480,9 @@ def test_skipped_amp_window_replays_exact_samples_and_only_commits_success(sessi
     records.overflows = 1
     result = session(stage, grad_accum=2)
     assert records.batches[:2] == records.batches[2:]
-    assert result["step"] == 1 and result["window_cursor"] == 2 and result["tokens_seen"] == 4
-    assert result["session_target_tokens"] == 8 and result["session_applied_target_tokens"] == 4
+    expected_targets = 8 if stage == "pretrain" else 4  # exact shifted labels for these fixtures
+    assert result["step"] == 1 and result["window_cursor"] == 2 and result["tokens_seen"] == expected_targets
+    assert result["session_target_tokens"] == 2 * expected_targets and result["session_applied_target_tokens"] == expected_targets
     assert result["session_update_attempts"] == 2 and result["session_skipped_updates"] == 1
     assert len(records.saved) == 1 and records.saved[0][0] == 1
     assert list(ckpts.glob("*.pt")) == [ckpts / "checkpoint_step_000001.pt"]
@@ -492,7 +503,7 @@ def test_repeated_overflow_is_bounded_without_cursor_or_checkpoint_drift(session
     report = json.loads(status.read_text())
     assert report["state"] == "failed" and report["checkpoint_step"] is None
     assert report["step"] == report["tokens_seen"] == report["window_cursor"] == 0
-    assert report["session_target_tokens"] == 6 and report["session_applied_target_tokens"] == 0
+    assert report["session_target_tokens"] == (12 if stage == "pretrain" else 6) and report["session_applied_target_tokens"] == 0
 
 
 def test_midwindow_failure_reports_only_committed_progress(session_io):
@@ -506,7 +517,7 @@ def test_midwindow_failure_reports_only_committed_progress(session_io):
     assert report["state"] == "failed" and report["step"] == report["checkpoint_step"] == 1
     assert report["window_cursor"] == records.loaded["meta"]["window_cursor"]
     assert report["tokens_seen"] == records.loaded["meta"]["tokens_seen"]
-    assert report["session_target_tokens"] == 2 and report["session_applied_target_tokens"] == 0
+    assert report["session_target_tokens"] == 4 and report["session_applied_target_tokens"] == 0
     assert list(ckpts.glob("*.pt")) == [ckpts / "checkpoint_step_000001.pt"]
 
 
@@ -520,3 +531,53 @@ def test_runner_rejects_unexpected_early_update_boundary():
     trainer.train_step = premature_step
     with pytest.raises(RuntimeError, match="early accumulation boundary"):
         runner._collect_update_window(trainer, lambda cursor: ({}, cursor + 1), 0, 2, lambda metrics: None)
+
+
+def test_post_update_metric_failure_keeps_runner_cursor_step_consistent(session_io, monkeypatch):
+    records, _, status, session = session_io
+    original = runner.validate_training_metrics
+    def reject(metrics):
+        original(metrics)
+        if metrics.get("stepped"):
+            raise RuntimeError("injected post-update metrics fault")
+    monkeypatch.setattr(runner, "validate_training_metrics", reject)
+    with pytest.raises(RuntimeError, match="post-update metrics fault"):
+        session("pretrain")
+    report = json.loads(status.read_text())
+    assert report["state"] == "failed" and report["phase"] == "training"
+    assert report["step"] == report["window_cursor"] == report["tokens_seen"] == 0
+    assert report["observed_trainer_step"] == 1 and report["checkpoint_step"] is None
+    assert not records.saved
+
+
+def test_resume_rejects_tampered_new_commit_ledger_without_overwriting_prior_status(session_io):
+    records, _, status, session = session_io
+    session("pretrain")
+    prior = status.read_bytes()
+    records.loaded = {"step": 1, "meta": deepcopy(records.saved[-1][1])}
+    records.loaded["meta"]["window_cursor"] += 1
+    with pytest.raises(ValueError, match="cursor"):
+        session("pretrain", max_steps=2)
+    assert status.read_bytes() == prior
+    assert len(records.saved) == 1
+
+
+def test_no_update_requested_distinguished_from_completed_training(session_io):
+    records, _, status, session = session_io
+    report = session("pretrain", max_steps=0)
+    assert report["state"] == "completed" and report["outcome"] == "no_updates_requested"
+    assert report["step"] == 0 and report["checkpoint_step"] is None
+    assert json.loads(status.read_text())["outcome"] == "no_updates_requested"
+    assert not records.saved and not records.batches
+
+
+def test_session_never_overwrites_detected_external_checkpoint_collision(session_io):
+    records, ckpts, status, session = session_io
+    records.concurrent_checkpoint = True
+    with pytest.raises(RuntimeError, match="already-existing session checkpoint"):
+        session("pretrain")
+    assert (ckpts / "checkpoint_step_000001.pt").read_bytes() == b"external checkpoint"
+    report = json.loads(status.read_text())
+    assert report["state"] == "failed" and report["phase"] == "checkpoint_save"
+    assert report["step"] == 1 and report["checkpoint_step"] is None
+    assert not records.saved

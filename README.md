@@ -69,6 +69,12 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 
 `pretrain`、`sft`、`benchmark` 和 `eval-chat` 统一接受 `--device auto/cpu/cuda/cuda:N` 与 `--precision auto/fp16/fp32`。`auto` 在 CUDA 可用时固定当前 GPU 编号，否则 CPU；明确指定不可用 CUDA 不静默降级。CPU 默认 FP32，CUDA 默认 FP16 AMP，显式 FP32 关闭 autocast（不受外部 AMP 上下文影响）。`cuda:N` 的 AMP、优化器、同步、显存统计与设备名统一绑定选定 GPU。报告区分实测 allocator 峰值与 CPU 未测；benchmark 同时提供初始化/预热与计时峰值，`peak_vram_mb` 取二者较大值（单位 MiB），预热须完成真实更新。离线模拟 CUDA 路由不能替代 T4 实机验证。
 
+## 会话进度与恢复
+
+训练选项、输出路径和数据在模型分配前校验。有效请求若在设备/模型/优化器等 setup 阶段失败，状态 JSON 明示 `phase`、失败原因和未验证的 checkpoint candidate，不沿用上次 completed；非法数据、seed 或恢复身份不符仍拒绝且不覆盖旧状态。`step`、`window_cursor` 与 `tokens_seen` 仅在成功且核对过目标数的完整累积窗口一起推进；`observed_trainer_step` 单列实际观察的内部步数，`checkpoint_step` 单列已保存步数。新 checkpoint 记录当前会话 segment ledger，校验数据游标、实际监督 target 数及 saved batch/accum；兼容合法旧游标并标明验证范围。`outcome` 区分目标完成、已在目标及无更新请求。
+
+同一云主机的 checkpoint 目录及 status 路径使用本地进程 advisory lock，相互重叠的 writer 拒绝进入，不在 Drive 留下需手工清理的锁；检测到已有同名新 checkpoint 时拒绝覆盖。这不是跨所有 Colab VM 的分布式锁，仍须为同一 Drive 检查点目录指定唯一 writer。
+
 ## 随机数与续训复现
 
 新完整检查点保存 Python、Torch CPU 与所选 CUDA 设备的 RNG 状态，以及学习率/梯度累积/窗口/梯度检查点等更新配置。合法旧 checkpoint 无 RNG 时仍可恢复，但明确报告 `rng_resume_basis=legacy_rng_unavailable`；跨设备或 Torch 版本变化同样提示限制，修改训练参数时列出 `resume_settings_changes` 而不擅自阻断合理续跑。AMP 溢出重放窗口时恢复该窗口的 RNG，保持同批随机掩码/抽样；状态记录 `session_rng_replayed_windows`。训练样本按种子、阶段、步数与 prompt 派生独立采样 seed；评估按种子、类别与 prompt 派生，固定面板换序不改变同一提示的抽样流。`sampling_seed_hex` 给出精确可复制的 64 位种子。训练、评估及 benchmark 退出时恢复调用方 Python 与 Torch CPU/所选 CUDA RNG，不重新 seed 其他 GPU。仅验证这些 RNG 和更新配置契约，不承诺任意硬件、Torch 版本、并发线程或外部 NumPy/私有生成器的位级复现。

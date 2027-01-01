@@ -32,6 +32,13 @@
 - 训练报告的监督 token 数与 CE 的 `labels[:, 1:]`、`-100` 掩码一致，步内/会话损失按有效目标加权。`tokens_seen_basis` 标明累计口径，旧预训练 L+1 窗口计数仅在能准确核对时换算，否则标记混合旧口径；`session_target_tokens` 包括已完成的重试微批次处理量，`session_applied_target_tokens` 只统计成功更新的目标，累计游标/目标数仅在成功更新后提交。历史 AMP 旧步数不能追溯实际更新，`step_basis` 明示混合旧口径。验证 NLL 按有效目标 token 加权，PPL 为真实 `exp(NLL)`，不可表示时为 null 并标明 `val_ppl_overflow`。状态保留 `val_step` / `samples_step` 区分陈旧评估；benchmark 的 `tok_s` 为输入 token 吞吐，`supervised_tok_s` 为目标 token 吞吐，`sec_per_step` 以微批次计时，warmup 独立结算累积边界后再计时，并报告真实 `optimizer_updates`、跳过窗口与尾部未结算微批次数。
 - `eval-chat` 接受原来的单提示和有效 SFT 多轮 JSONL，末轮助手参考答案不进入生成输入；拒绝空面板、无效角色、控制标记、非法采样参数或越界上下文。评估严格加载完整权重，Han 指标包含当前 Unicode 字库中的扩展/兼容汉字；可见字符串指标之外，报告生成、解码、未知/未映射和非结束控制 token 的个数及覆盖率（排除末尾 EOS 的分母），避免隐藏无效生成。训练样本也记录该诊断。JSON 报告只写有限值并原子替换，禁止覆盖源数据/权重；数值异常不标为通过，始终 `quality_passed=false`。
 
+### 会话预检、提交账本与失败阶段（`session_runtime.py`）
+
+- 在读数据/加载 Torch/构造模型前核对 optimizer、chunk、warmup、整型 batch/accum/窗口、有限 LR、输出路径及模型命名张量规格等无须模型的信息；非法数据与恢复 seed/fingerprint 等契约错误仍保持旧 status 文件不变。有效请求的操作性 setup 故障（设备、目录、模型/优化器/权重恢复等实际运行错误）写 `failed`、具体 `phase` 及仅候选的 checkpoint（区分是否已发现；未验证时 `step/checkpoint_step` 为 null），GPU 能查询时最佳努力记录观察的 allocator peak。实际运行失败另有 `training` / `checkpoint_save` / `checkpoint_retention` / `validation` / `sampling` 阶段。
+- 每个 microbatch 核对合法整数 cursor 增量、实际目标标签数、bool stepped/boundary 与已应用 target 数。Packed 每窗口目标数为 seq_len；SFT 依据 `labels[:,1:]` 的有效目标数及固定 shuffle 顺序用前缀和/循环计算（无需从头迭代巨大 cursor）。`step/cursor/tokens_seen` 只在完整且已验证成功窗口一起提交，`observed_trainer_step` 单独报告已观察的内部 optimizer step；若更新之后的指标校验故障，不把未提交的窗口报告为完整进度。`checkpoint_step` 仍是已验证/成功保存的文件步数。
+- 新 checkpoint `progress_ledger` 绑定本会话起点的 step/cursor/targets 及 micro_batch/grad_accum；保存和续训均核对 segment 的实际成功更新数、cursor 与按原数据预期的 target 增量，shifted_targets 口径还核对累计计数，checkpoint metadata 中 ledger 批次参数须与原 saved update settings 一致。下次会话允许改变批次参数并建立新 segment；旧有可靠 fingerprint 的 shifted 数据仍可核对 target，其他合法旧 checkpoint 明示 `legacy_cursor_only`，不能核对的历史计数保留标记 legacy 混合口径，而不是静默重算。`outcome` 分别标记 `target_completed`、`already_at_target` 与 `no_updates_requested`。
+- 同主机使用本地临时目录 OS advisory lock（实际 Linux 独立进程回归）同时锁 checkpoint 目录及 status canonical path，异常退出释放，不在 Drive 留持久锁标记。检测到新步已有 checkpoint 时拒绝覆写，锁冲突不会覆盖其他会话状态。它不能协调不同 Colab VM 或不遵守锁的外部写者；共享 Drive 必须由用户安排唯一 writer，不能当成分布式事务。
+
 ### 随机性、续训与采样隔离（`randomness.py`）
 
 - `seed` 严格接受 Torch 可表示的整数（`[-2**63, 2**64-1]`），不把布尔/小数静默截断；packed 原有 `random.Random(seed)` 排列不变。新 full-state v1 增加 `rng_state_dict`（Python、本进程 Torch CPU、所选 CUDA 的 byte state 与设备/Torch 版本），恢复前以独立生成器验证格式和状态，不以损坏 RNG 替换 live 权重。完整恢复成功后再设置随机状态，若设置失败尝试恢复先前 RNG，并沿用 trainer 失败后禁止更新/保存的契约。旧 v1 无 RNG 允许但警告，跨 CPU/CUDA 只恢复可用部分、跨索引/版本明确口径；这只保证已保存边界的 RNG 延续，不保证此前历史或 CUDA/其他版本位级一致。

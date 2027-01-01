@@ -222,7 +222,9 @@ def offline_runner(monkeypatch, tmp_path):
 
         def train_step(self, batch):
             self.global_step += 1
-            return {"loss": records.train_loss, "tok_s": 1., "peak_vram_mb": 0., "tokens": 2, "stepped": True}
+            rows = batch["labels"] if isinstance(batch, dict) else [feature["labels"] for feature in batch]
+            tokens = sum(label != -100 for row in rows for label in row[1:])
+            return {"loss": records.train_loss, "tok_s": 1., "peak_vram_mb": 0., "tokens": tokens, "stepped": True}
 
         def save_checkpoint(self, path, *, step, meta):
             path.write_bytes(b"published")

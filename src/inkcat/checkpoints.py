@@ -237,6 +237,13 @@ def validate_training_payload(payload, path, config, model_state, optimizer, *, 
     meta = payload.get("meta", {})
     if not isinstance(meta, Mapping) or ("step" in meta and (type(meta["step"]) is not int or meta["step"] != step)):
         raise ValueError(f"{path}: invalid checkpoint step metadata")
+    if "progress_ledger" in meta:
+        ledger, settings = meta["progress_ledger"], saved_config.get("update_settings")
+        if (not isinstance(ledger, Mapping) or not isinstance(settings, Mapping)
+                or type(ledger.get("micro_batch")) is not int or type(ledger.get("grad_accum")) is not int
+                or ledger["micro_batch"] != settings.get("micro_batch_size")
+                or ledger["grad_accum"] != settings.get("grad_accum_steps")):
+            raise ValueError(f"{path}: checkpoint progress ledger differs from saved update settings")
     if payload.get("scaler_state_dict") is not None and not isinstance(payload["scaler_state_dict"], Mapping):
         raise ValueError(f"{path}: invalid scaler_state_dict")
     validate_model_state(payload.get("model_state_dict"), model_state)
@@ -288,6 +295,8 @@ def resume_progress(restored: dict, *, seed: int, cursor_key: str, context: dict
         raise ValueError(f"checkpoint seed {meta['seed']} differs from requested seed {seed}")
     if step > 0 and (meta[cursor_key] == 0 or meta["tokens_seen"] == 0):
         raise ValueError("checkpoint has a positive step but no consumed training data")
+    if step == 0 and (meta[cursor_key] != 0 or meta["tokens_seen"] != 0):
+        raise ValueError("checkpoint step zero has nonzero committed cursor or target count")
     old_context = meta.get("resume_context")
     if old_context is None:
         warnings.warn(
