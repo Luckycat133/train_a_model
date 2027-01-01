@@ -21,6 +21,7 @@ from .checkpoints import (CHECKPOINT_SCHEMA, legacy_custom_preset_alias, validat
 from .config import ModelSpec, decoder_parameter_shapes, model_spec_payload
 from .data import parse_strict_json
 from .evaluation import reject_report_input_alias
+from .optimizer_state import validate_finite_tensor
 
 FP16_SCHEMA = "inkcat-0.2-fp16-v1"
 FP16_SIDECAR_SCHEMA = "inkcat-0.2-fp16-sidecar-v1"
@@ -154,13 +155,8 @@ def validate_weight_tensors(state, torch_module, *, target_dtype_name: str = "fl
         for key, value in state.items():
             _require_real_tensor(value, key, torch_module)
             target = target_state[key].dtype if target_state is not None else getattr(torch_module, target_dtype_name)
-            limit = torch_module.finfo(target).max
-            if not bool(torch_module.isfinite(value).all()):
-                raise ValueError(f"checkpoint weight {key} must be finite")
-            if torch_module.finfo(value.dtype).max > limit:
-                low, high = torch_module.aminmax(value)
-                if float(low) < -limit or float(high) > limit:
-                    raise ValueError(f"checkpoint weight {key} exceeds finite {target} range")
+            validate_finite_tensor(value, f"checkpoint weight {key}", torch_module,
+                                   target_dtype=target, cpu_only=True)
 
 
 def convert_fp16_weights(state, torch_module) -> dict:

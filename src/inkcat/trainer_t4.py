@@ -26,6 +26,8 @@ from .chat_template import CONTROL_TOKEN_RE, Message
 from .checkpoints import CHECKPOINT_SCHEMA, optimizer_parameter_names, validate_step, validate_training_payload
 from .config import MODEL_PRESETS, SUPPORTED_OPTIMIZERS, ModelSpec, model_spec_payload
 from .kernels import MemoryEfficientAdafactor, build_t4_optimizer
+from .optimizer_state import (live_parameter_layout, validate_finite_tensor,
+                              validate_optimizer_snapshot, validate_scaler_scale, validate_scaler_state)
 from .training_data import encode_final_reply, encode_multi_turn_chat
 from .weight_artifacts import checkpoint_tokenizer_hash, validate_weight_tensors
 from .randomness import capture_rng_state, restore_rng_state, validate_rng_state
@@ -268,6 +270,22 @@ class T4Trainer:
             return torch.amp.GradScaler(device)
         return torch.cuda.amp.GradScaler()
 
+    def _optimizer_kind(self):
+        if isinstance(self.optimizer, MemoryEfficientAdafactor):
+            return "MemoryEfficientAdafactor"
+        optim = getattr(torch, "optim", None)
+        for kind in ("AdamW", "SGD"):
+            if type(self.optimizer) is getattr(optim, kind, None):
+                return kind
+        return None
+
+    def _validate_optimizer_snapshot(self, saved, *, cpu_only=False):
+        kind = self._optimizer_kind()
+        if kind is not None:
+            validate_optimizer_snapshot(saved, kind, torch,
+                                        layout=live_parameter_layout(saved, self.optimizer),
+                                        cpu_only=cpu_only)
+
     def _zero_grad(self) -> None:
         self.optimizer.zero_grad(set_to_none=True)
         if hasattr(self.model, "zero_grad"):
@@ -369,7 +387,7 @@ class T4Trainer:
                     raise RuntimeError("supervised accumulation produced no optimizer gradients")
                 scale_before = None
                 if self.scaler is not None:
-                    scale_before = float(self.scaler.get_scale())
+                    scale_before = validate_scaler_scale(self.scaler.get_scale())
                     self.scaler.unscale_(self.optimizer)
                 with torch.no_grad():
                     for param in params:
@@ -381,11 +399,12 @@ class T4Trainer:
                     # unscale_ has already recorded non-finite gradients for
                     # GradScaler. Update its scale without calling optimizer.step.
                     self.scaler.update()
+                    validate_scaler_scale(self.scaler.get_scale())
                     skip_reason = "amp_overflow"
                 elif self.scaler is not None:
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
-                    if float(self.scaler.get_scale()) < scale_before:
+                    if validate_scaler_scale(self.scaler.get_scale()) < scale_before:
                         skip_reason = "amp_overflow"
                     else:
                         stepped = True
@@ -475,6 +494,11 @@ class T4Trainer:
             },
             "meta": meta or {},
         }
+        self._validate_optimizer_snapshot(payload["optimizer_state_dict"])
+        validate_scaler_state(payload["scaler_state_dict"])
+        if isinstance(getattr(self.model, "spec", None), ModelSpec):
+            for name, value in payload["model_state_dict"].items():
+                validate_finite_tensor(value, f"checkpoint weight {name}", torch)
         if hasattr(self, "compute_precision"):
             payload["config"].update(device=self.device, compute_precision=self.compute_precision)
         rng_state = capture_rng_state(torch, self.device)
@@ -534,8 +558,12 @@ class T4Trainer:
         # external models may also have integer buffers of their own.
         if isinstance(actual_spec, ModelSpec):
             validate_weight_tensors(payload["model_state_dict"], torch, target_state=self.model.state_dict())
-        if isinstance(self.optimizer, MemoryEfficientAdafactor):
-            self.optimizer.validate_state_dict(payload["optimizer_state_dict"])
+        prepared_optimizer_state = optimizer_state_for_device(
+            payload["optimizer_state_dict"], self.optimizer, torch,
+            dispatch_groups=getattr(self, "_optimizer_dispatch_groups", None),
+        )
+        self._validate_optimizer_snapshot(prepared_optimizer_state, cpu_only=True)
+        validate_scaler_state(payload.get("scaler_state_dict"))
         settings_basis, settings_changes = resume_setting_changes(payload["config"], self.config)
         rng_state = payload.get("rng_state_dict")
         if "rng_state_dict" in payload:
@@ -561,10 +589,7 @@ class T4Trainer:
         artifact.check()
         self._checkpoint_restore_failed = True
         self.model.load_state_dict(payload["model_state_dict"], strict=True)
-        self.optimizer.load_state_dict(optimizer_state_for_device(
-            payload["optimizer_state_dict"], self.optimizer, torch,
-            dispatch_groups=getattr(self, "_optimizer_dispatch_groups", None),
-        ))
+        self.optimizer.load_state_dict(prepared_optimizer_state)
         if artifact.mapped:
             detach_mapped_optimizer_storage(self.optimizer, payload["optimizer_state_dict"], torch)
         if self.scaler is not None:

@@ -61,6 +61,8 @@ from .trainer_t4 import (
     encode_multi_turn_chat,
     resume_setting_changes,
 )
+from .optimizer_state import (declared_optimizer_kind, named_parameter_layout,
+                              validate_optimizer_snapshot, validate_scaler_state)
 from .training_data import (
     DEFAULT_SEED, PackedTokenWindowIndex, load_sft_partition, prepare_sft_partitions, read_source_json,
     tokenizer_data_report,
@@ -717,7 +719,8 @@ def _preflight_resume(path, config, spec, *, seed, context, target_counter, toke
     artifact = read_torch_artifact(path, torch, reject_symlink=True)
     payload = artifact.payload
     validate_training_header(payload, path, config, expected_model_spec=spec, warn_legacy=False)
-    validate_model_state_shapes(payload.get("model_state_dict"), decoder_parameter_shapes(spec))
+    expected_shapes = decoder_parameter_shapes(spec)
+    validate_model_state_shapes(payload.get("model_state_dict"), expected_shapes)
     resume_setting_changes(payload["config"], config)
     stage = config.stage
     cursor_key = "window_cursor" if stage == "pretrain" else "example_cursor"
@@ -733,6 +736,15 @@ def _preflight_resume(path, config, spec, *, seed, context, target_counter, toke
     verify_tokenizer_hash(prior_hash, tokenizer_hash)
     if "rng_state_dict" in payload:
         validate_rng_state(payload["rng_state_dict"], torch, device, saved_device=payload["config"].get("device"))
+    # Metadata and numerical state are inspected before allocating the actual
+    # decoder or moving moments to an accelerator.
+    validate_scaler_state(payload.get("scaler_state_dict"))
+    if hasattr(torch, "Tensor"):
+        validate_weight_tensors(payload["model_state_dict"], torch)
+        validate_optimizer_snapshot(
+            payload["optimizer_state_dict"], declared_optimizer_kind(payload["config"]), torch,
+            layout=named_parameter_layout(payload, expected_shapes, torch), cpu_only=True,
+        )
     artifact.check()
     return artifact, {
         "step": step, "cursor": cursor, "tokens": tokens, "token_basis": token_basis,

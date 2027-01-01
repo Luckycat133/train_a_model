@@ -29,7 +29,8 @@ _TORCH_MODULE = nn.Module if _HAS_TORCH else object  # type: ignore[assignment]
 _OPTIMIZER_BASE = torch.optim.Optimizer if _HAS_TORCH else object  # type: ignore[assignment]
 _NO_GRAD = torch.no_grad if _HAS_TORCH else lambda func: func  # type: ignore[assignment]
 
-from .checkpoints import optimizer_state_groups
+from .optimizer_state import (live_parameter_layout, step_number, validate_adafactor_group,
+                              validate_optimizer_snapshot)
 from .config import SUPPORTED_OPTIMIZERS
 
 
@@ -464,29 +465,8 @@ def chunked_cross_entropy(hidden_states, lm_head_weight, labels, *, chunk_size: 
     return total_sum / total_valid
 
 
-def _validate_adafactor_group(group) -> None:
-    for name in ("lr", "weight_decay", "eps", "beta2_decay"):
-        value = group.get(name)
-        if type(value) not in (int, float) or not math.isfinite(value):
-            raise ValueError(f"Adafactor {name} must be finite")
-        if name in ("lr", "weight_decay") and value < 0:
-            raise ValueError(f"Adafactor {name} must be non-negative")
-        if name == "eps" and not torch.finfo(torch.float32).tiny <= value <= torch.finfo(torch.float32).max:
-            raise ValueError("Adafactor eps must be positive and representable as normal FP32")
-        if name == "beta2_decay" and value > 0:
-            raise ValueError("Adafactor beta2_decay must be non-positive")
-
-
 def _adafactor_step_number(value) -> int:
-    if isinstance(value, torch.Tensor):
-        if value.numel() != 1:
-            raise ValueError("Adafactor state step must be a non-negative integer")
-        value = value.item()
-    if type(value) is int and value >= 0:
-        return value
-    if type(value) is float and math.isfinite(value) and value >= 0 and value.is_integer():
-        return int(value)
-    raise ValueError("Adafactor state step must be a non-negative integer")
+    return step_number(value, "Adafactor state step", torch)
 
 
 class MemoryEfficientAdafactor(_OPTIMIZER_BASE):
@@ -502,39 +482,19 @@ class MemoryEfficientAdafactor(_OPTIMIZER_BASE):
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for MemoryEfficientAdafactor")
         defaults = dict(lr=lr, beta2_decay=beta2_decay, eps=eps, weight_decay=weight_decay)
-        _validate_adafactor_group(defaults)
+        validate_adafactor_group(defaults)
         super().__init__(params, defaults)
 
     def add_param_group(self, param_group) -> None:
-        _validate_adafactor_group({**self.defaults, **param_group})
+        validate_adafactor_group({**self.defaults, **param_group})
         super().add_param_group(param_group)
 
     def validate_state_dict(self, state_dict) -> None:
         """Reject malformed stored state before replacing any live moments."""
-        groups = optimizer_state_groups(state_dict)
-        if [len(g["params"]) for g in groups] != [len(g["params"]) for g in self.param_groups]:
-            raise ValueError("Adafactor state parameter groups differ")
-        for saved_group, current_group in zip(groups, self.param_groups):
-            _validate_adafactor_group(saved_group)
-            for param_id, param in zip(saved_group["params"], current_group["params"]):
-                state = state_dict["state"].get(param_id)
-                if not state:
-                    continue  # lazily initialized parameters and step-zero checkpoints
-                moment_shapes = ({"row": (param.shape[0],), "col": (param.shape[1],)}
-                                 if param.dim() == 2 else {"exp_avg_sq": tuple(param.shape)})
-                if set(state) != {"step", *moment_shapes}:
-                    raise ValueError(f"Adafactor state keys differ for parameter {param_id}")
-                _adafactor_step_number(state["step"])
-                for key, shape in moment_shapes.items():
-                    value = state[key]
-                    if (not isinstance(value, torch.Tensor) or not value.is_floating_point()
-                            or value.layout != torch.strided or tuple(value.shape) != shape):
-                        raise ValueError(f"Adafactor state {key} shape/type mismatch for parameter {param_id}")
-                    # Validate the representable FP32 state, not just a wider
-                    # input dtype. A corrupt moment must never poison training.
-                    fp32 = value.to(torch.float32)
-                    if not bool(torch.isfinite(fp32).all()) or not bool((value >= 0).all()):
-                        raise ValueError(f"Adafactor state {key} must be finite and non-negative for parameter {param_id}")
+        validate_optimizer_snapshot(
+            state_dict, "MemoryEfficientAdafactor", torch,
+            layout=live_parameter_layout(state_dict, self),
+        )
 
     def load_state_dict(self, state_dict) -> None:
         # The base Torch loader casts floating moments to parameter dtype.
@@ -576,7 +536,7 @@ class MemoryEfficientAdafactor(_OPTIMIZER_BASE):
         # Group values may have changed since construction (e.g. scheduler).
         # Reject malformed options/sparse grads before touching any parameter.
         for group in self.param_groups:
-            _validate_adafactor_group(group)
+            validate_adafactor_group(group)
             for p in group["params"]:
                 if p.grad is not None and (p.grad.layout != torch.strided or not p.is_floating_point()):
                     raise RuntimeError("MemoryEfficientAdafactor requires dense real floating-point gradients")

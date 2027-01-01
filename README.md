@@ -95,6 +95,8 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 
 完整续训检查点的 schema/模型形状、seed、数据指纹、词表声明、账本与 RNG 格式先于模型分配核对；随后用同一文件快照恢复 live 参数及优化器，不再重复反序列化。标准 Torch ZIP 默认私有 mmap，调用方设置共享映射时安全 eager 读取，均强制 `weights_only=True`。旧非 ZIP 仅在安装的 PyTorch 安全 loader 支持时 eager 读取；PyTorch 2.16 已明确拒绝该容器，Inkcat 提示提供标准 ZIP checkpoint，不退回不安全 pickle。`checkpoint_read_basis` 明示读取方式。恢复后保留的 CPU optimizer storage 与源文件解除别名；检测到恢复期间文件变化即拒绝，部分应用失败的 trainer 禁止继续。保存交给 Torch 逐 storage 序列化，不先复制全模型到 CPU。只验证 CPU 小型张量和文件契约，非生产 T4/Drive 实测；共享目录仍需唯一 writer，不允许原地改写正在读取的文件。
 
+已知 AdamW、SGD 与 Adafactor 的完整 checkpoint 在模型分配前核对已初始化的 moment/step、必要字段及算法参数；实际 live 恢复前再核对参数位置、dtype 和目标有限范围。允许合法空状态及旧标量 step（必须可在计数 dtype 上继续递增），旧无参数名仍在 live 阶段按位置校验；设备派发标志仍按当前设备恢复。GradScaler 保存/恢复验证完整字段、可表示的正 scale、增长/回退及 int32 计数，运行时无效 scale 不再推进更新。保存前拒绝已检测的非有限 Inkcat 权重、已知优化器坏状态或 scaler 坏字段，原 checkpoint 不被替换。moment/权重的有限/范围检查使用标量归约，不复制整份 moment；检查仅在 checkpoint 边界而非每次正常更新，不保证任意数值或外部自定义优化器都安全。8-bit 后端仍按原身份/形状校验，未进行实际 bitsandbytes/CUDA 测试。
+
 ## Zero-FUSE 本地快照同步
 
 `inkcat.colab_sync` 是零第三方依赖的 backend 注入接口；它不自动登录或访问 Drive/S3。训练可在本地磁盘写 committed checkpoint/status，由调用者的 `SyncBackend` 同步临时快照。两类文件均先核对 regular/nonempty、打开文件身份、长度及 ctime/mtime 后 staging，上传不读正在被替换的 live path；rename 同大小同 mtime 也能识别。一个 manager 固定一个 checkpoint 训练根目录，禁止跨流沿用远端指针。新 receipt 仅核验远端字节数（非 hash/readback 保证），核验成功后才轮换并重试已确认被替代的旧 ID，同 ID 不删除。清理失败、待重试 ID、错误计数均可观察；backend 应提供同步读取、稳定对象 ID 与幂等 trash，仍须唯一 writer，不是跨 VM 事务。后台 loop 的 `stop(timeout=...)` 等待同一 worker 的唯一最终 flush；超时明确抛出 `TimeoutError`、worker 仍继续，可再次 stop 获取结果，不并发开启第二次同步。全部回归使用合成文件及假 backend，未操作真实云服务。
