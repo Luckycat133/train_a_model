@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import pickle
 from pathlib import Path
 
 import pytest
@@ -113,7 +114,7 @@ def test_export_sidecar_final_weights_failure_rolls_back_prior_pair(artifact, mo
 def test_raw_and_legacy_wrapped_weights_remain_supported(artifact):
     source, out, cfg, payload, _ = artifact
     raw = source.parent / "raw.pt"
-    torch.save(payload["model_state_dict"], raw, _use_new_zipfile_serialization=False)
+    torch.save(payload["model_state_dict"], raw)
     report = _export(raw, out, cfg)
     assert report["step"] == 0 and report["source_step"] is None
     assert report["source_format"] == "raw_state_dict"
@@ -126,6 +127,29 @@ def test_raw_and_legacy_wrapped_weights_remain_supported(artifact):
     exported = torch.load(out, map_location="cpu", weights_only=True)
     assert all(value.dtype == torch.float16 for value in exported["model_state_dict"].values())
     InkcatForCausalLM(SPEC).load_state_dict(exported["model_state_dict"], strict=True)
+
+
+def test_non_zip_legacy_file_fails_closed_without_weights_only_fallback(artifact, monkeypatch):
+    source, out, cfg, payload, _ = artifact
+    prior_out = out.read_bytes()
+    prior_cfg = cfg.read_bytes()
+    non_zip = source.parent / "non_zip_legacy.pt"
+    torch.save(payload["model_state_dict"], non_zip, _use_new_zipfile_serialization=False)
+    original_load = torch.load
+    calls = []
+    def load(*args, **kwargs):
+        calls.append(kwargs.copy())
+        return original_load(*args, **kwargs)
+    monkeypatch.setattr(torch, "load", load)
+    try:
+        report = _export(non_zip, out, cfg)
+    except pickle.UnpicklingError:
+        assert calls == [{"map_location": "cpu", "weights_only": True}]
+        assert all(call.get("weights_only") is True for call in calls)
+        assert out.read_bytes() == prior_out and cfg.read_bytes() == prior_cfg
+    else:
+        assert calls == [{"map_location": "cpu", "weights_only": True}]
+        assert report["source_format"] == "raw_state_dict"
 
 
 def test_zip_checkpoint_uses_mmap_and_strict_safe_loader(artifact, monkeypatch):

@@ -68,11 +68,11 @@ class TorchArtifact:
 def read_torch_artifact(path, torch_module, *, reject_symlink=False) -> TorchArtifact:
     """Open a stable regular file with weights-only CPU deserialization.
 
-    ZIP tensors use private mmap under the ordinary Torch default, so invalid
-    metadata can be rejected without eagerly allocating all tensor storage.
-    If the caller deliberately configured MAP_SHARED, use a safe eager read
-    rather than allowing restored CPU optimizer tensors to modify the file.
-    Legacy pre-ZIP files remain readable. No unsafe pickle fallback.
+    ZIP artifacts use private mmap=True under default MAP_PRIVATE (or a safe
+    eager weights_only=True read when MAP_SHARED is set). Non-ZIP files omit
+    mmap=True and are handed directly to torch_module.load(..., weights_only=True)
+    so PyTorch 2.6+ fails closed with pickle.UnpicklingError. No unsafe pickle
+    fallback.
     """
     snapshot = ArtifactSnapshot(path, reject_symlink=reject_symlink)
     options = {"map_location": "cpu", "weights_only": True}
