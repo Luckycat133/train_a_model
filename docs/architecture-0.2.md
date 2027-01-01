@@ -32,6 +32,13 @@
 - 训练报告的监督 token 数与 CE 的 `labels[:, 1:]`、`-100` 掩码一致，步内/会话损失按有效目标加权。`tokens_seen_basis` 标明累计口径，旧预训练 L+1 窗口计数仅在能准确核对时换算，否则标记混合旧口径；`session_target_tokens` 包括已完成的重试微批次处理量，`session_applied_target_tokens` 只统计成功更新的目标，累计游标/目标数仅在成功更新后提交。历史 AMP 旧步数不能追溯实际更新，`step_basis` 明示混合旧口径。验证 NLL 按有效目标 token 加权，PPL 为真实 `exp(NLL)`，不可表示时为 null 并标明 `val_ppl_overflow`。状态保留 `val_step` / `samples_step` 区分陈旧评估；benchmark 的 `tok_s` 为输入 token 吞吐，`supervised_tok_s` 为目标 token 吞吐，`sec_per_step` 以微批次计时，warmup 独立结算累积边界后再计时，并报告真实 `optimizer_updates`、跳过窗口与尾部未结算微批次数。
 - `eval-chat` 接受原来的单提示和有效 SFT 多轮 JSONL，末轮助手参考答案不进入生成输入；拒绝空面板、无效角色、控制标记、非法采样参数或越界上下文。评估严格加载完整权重，Han 指标包含当前 Unicode 字库中的扩展/兼容汉字；可见字符串指标之外，报告生成、解码、未知/未映射和非结束控制 token 的个数及覆盖率（排除末尾 EOS 的分母），避免隐藏无效生成。训练样本也记录该诊断。JSON 报告只写有限值并原子替换，禁止覆盖源数据/权重；数值异常不标为通过，始终 `quality_passed=false`。
 
+### 随机性、续训与采样隔离（`randomness.py`）
+
+- `seed` 严格接受 Torch 可表示的整数（`[-2**63, 2**64-1]`），不把布尔/小数静默截断；packed 原有 `random.Random(seed)` 排列不变。新 full-state v1 增加 `rng_state_dict`（Python、本进程 Torch CPU、所选 CUDA 的 byte state 与设备/Torch 版本），恢复前以独立生成器验证格式和状态，不以损坏 RNG 替换 live 权重。完整恢复成功后再设置随机状态，若设置失败尝试恢复先前 RNG，并沿用 trainer 失败后禁止更新/保存的契约。旧 v1 无 RNG 允许但警告，跨 CPU/CUDA 只恢复可用部分、跨索引/版本明确口径；这只保证已保存边界的 RNG 延续，不保证此前历史或 CUDA/其他版本位级一致。
+- `update_settings` 记录实际 LR schedule / warmup / max steps / micro/accum / seq/chunk / clipping / checkpointing / AMP 配置，续训报告 `resume_settings_basis` 与 `resume_settings_changes`。合法的学习率或预算调整可继续，不伪称与原配置等价；旧无完整设置的检查点明确 `legacy_partial_settings`。实际 CPU 随机目标回归对比 uninterrupted 与重启后下一步 loss、权重及 Python/Torch 随机 draws；当前代码默认模型无 dropout 不掩盖旧契约对随机层失效的事实。
+- AMP 每个待结算窗口开头捕获 RNG，overflow 清梯度/退 scale 后重置随机状态；runner 只提交成功窗口的数据游标与目标数，同时记 `session_rng_replayed_windows`。失败的 backward/optimizer 仍要求重新加载有效检查点；随机性隔离不让部分更新可继续。
+- 训练/评估/benchmark 在有效预检后使用所选设备的临时 RNG scope 并在成功/异常退出时恢复调用者 Python/CPU/所选 CUDA 的状态，真实 Torch 不再调用全设备 `manual_seed`。训练评估及样本使用独立派生 seed（稳定 SHA-256 namespace/payload；样本含 seed/阶段/step/prompt IDs，eval 含 seed/category/prompt IDs），每个提示独立 `torch.Generator`，`sampling_seed_hex` 保存完整 64 位值。改变评估频率、prompt 顺序或会话拆分不会把样本 RNG 泄漏到后续训练；默认直接 `model.generate` 未提供 generator 时仍沿用当前全局 RNG。合成 CUDA 单设备调用测试只验证路由，没有真实 GPU 数值/速度结果。此契约面向串行单进程 runner，不保证并发线程共享随机状态、外部 NumPy/私有 RNG 或非确定性内核的复现。
+
 ## 4. 权重产物与可追溯导出（`weight_artifacts.py`）
 
 - `export-fp16`、`eval-chat`、SFT 初始化共用权重读取契约；完整训练续跑仍由 v1 full-state checkpoint 验证独立处理。纯标准库按 `ModelSpec` 生成真实命名张量布局（含最终 norm 和未绑权 LM head），导出校验不分配完整模型。严格核对键、形状、声明 preset/schema/step/模型规格；新 runner 使用实际自定义 spec 名，不再默认错标为 500M。旧 raw state dict、无 schema wrapper 与合法旧 v1 仍可用于权重装载，历史 500M custom alias 只在明确自定义 spec 且无新规格声明时警告后按形状检查。未知来源的模型身份与步数明确记录，不因重新导出生成规格而将旧形状-only 来源升级为已验证规格；旧 FP16 step=0 无标记时不能证明实际 step 零。

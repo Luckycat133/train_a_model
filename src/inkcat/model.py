@@ -224,6 +224,7 @@ class InkcatForCausalLM(_TORCH_MODULE):
         top_p: float = 1.0,
         repetition_penalty: float = 1.0,
         use_amp: Optional[bool] = None,
+        generator=None,
     ):
         """KV-cached generation; rectangular batches fill finished rows with EOS."""
         if not _HAS_TORCH:
@@ -238,6 +239,8 @@ class InkcatForCausalLM(_TORCH_MODULE):
         if eos_token_id is not None and (type(eos_token_id) is not int or not 0 <= eos_token_id < self.spec.vocab_size):
             raise ValueError("eos_token_id must be an integer in the model vocabulary")
         self._validate_input_ids(input_ids)
+        if generator is not None and (not isinstance(generator, torch.Generator) or generator.device != input_ids.device):
+            raise ValueError("sampling generator must be a torch.Generator on the input device")
         if input_ids.shape[1] + max_new_tokens > self.spec.max_position_embeddings:
             raise ValueError(f"prompt and generation budget exceed model context limit {self.spec.max_position_embeddings}")
         if use_amp is not None and type(use_amp) is not bool:
@@ -314,7 +317,7 @@ class InkcatForCausalLM(_TORCH_MODULE):
                     if temperature == 0:
                         selected = torch.argmax(active_logits, dim=-1, keepdim=True)
                     else:
-                        selected = torch.multinomial(F.softmax(active_logits, dim=-1), num_samples=1)
+                        selected = torch.multinomial(F.softmax(active_logits, dim=-1), num_samples=1, generator=generator)
                     if active is None:
                         next_token = selected
                     else:

@@ -27,6 +27,7 @@ from .checkpoints import CHECKPOINT_SCHEMA, optimizer_parameter_names, validate_
 from .config import MODEL_PRESETS, SUPPORTED_OPTIMIZERS, ModelSpec, model_spec_payload
 from .kernels import MemoryEfficientAdafactor, build_t4_optimizer
 from .weight_artifacts import validate_weight_tensors
+from .randomness import capture_rng_state, restore_rng_state, validate_rng_state
 from .device_runtime import (autocast_context, is_cuda_device, optimizer_dispatch_groups, optimizer_state_for_device,
                              peak_allocated_mib, resolve_device)
 
@@ -88,8 +89,8 @@ class T4TrainConfig:
                 raise ValueError("model_spec must describe the configured model_preset")
         elif self.model_preset not in MODEL_PRESETS:
             raise KeyError(f"unknown model preset: {self.model_preset!r}")
-        if type(self.use_amp) is not bool:
-            raise ValueError("use_amp must be a bool")
+        if type(self.use_amp) is not bool or type(self.gradient_checkpointing) is not bool:
+            raise ValueError("use_amp and gradient_checkpointing must be bools")
         if self.stage not in ("pretrain", "sft"):
             raise ValueError(f"unsupported stage: {self.stage!r}")
         if self.optimizer not in SUPPORTED_OPTIMIZERS:
@@ -102,10 +103,43 @@ class T4TrainConfig:
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
-        if not math.isfinite(self.max_grad_norm) or self.max_grad_norm <= 0:
+        if isinstance(self.max_grad_norm, bool) or not math.isfinite(self.max_grad_norm) or self.max_grad_norm <= 0:
             raise ValueError("max_grad_norm must be finite and positive")
-        if any(not math.isfinite(rate) or rate < 0 for rate in (self.lr, self.min_lr)):
+        if any(isinstance(rate, bool) or not math.isfinite(rate) or rate < 0 for rate in (self.lr, self.min_lr)):
             raise ValueError("learning rates must be finite and non-negative")
+
+
+_UPDATE_SETTING_NAMES = ("lr", "min_lr", "warmup_steps", "max_steps", "micro_batch_size",
+                         "grad_accum_steps", "seq_len", "chunk_size", "max_grad_norm",
+                         "gradient_checkpointing", "use_amp")
+
+
+def _update_settings(config: T4TrainConfig) -> dict:
+    return {name: getattr(config, name) for name in _UPDATE_SETTING_NAMES}
+
+
+def _resume_setting_changes(saved_config, current_config) -> tuple[str, list[str]]:
+    current = _update_settings(current_config)
+    if "update_settings" not in saved_config:
+        old = {name: saved_config[name] for name in ("lr", "min_lr") if name in saved_config}
+        return "legacy_partial_settings", sorted(name for name, value in old.items() if value != current[name])
+    saved = saved_config["update_settings"]
+    if not isinstance(saved, dict) or set(saved) != set(current):
+        raise ValueError("checkpoint update_settings fields are invalid")
+    for name, value in saved.items():
+        expected = current[name]
+        if type(expected) is bool:
+            valid = type(value) is bool
+        elif name in ("lr", "min_lr", "max_grad_norm"):
+            try:
+                valid = type(value) in (int, float) and math.isfinite(value) and (value > 0 if name == "max_grad_norm" else value >= 0)
+            except OverflowError:
+                valid = False
+        else:
+            valid = type(value) is int and value >= (0 if name in ("warmup_steps", "max_steps") else 1)
+        if not valid:
+            raise ValueError(f"checkpoint update_settings {name} is invalid")
+    return "saved_update_settings", sorted(name for name in current if saved[name] != current[name])
 
 
 def cosine_lr_with_warmup(step: int, warmup_steps: int, max_steps: int, peak_lr: float, min_lr: float) -> float:
@@ -251,6 +285,7 @@ class T4Trainer:
         self.global_step = 0
         self._micro_step = 0
         self._pending_micro_steps = 0
+        self._window_rng_state = None
         self._loss_normalizer = 1
         self._accumulation_shape = None
         self._update_attempts = 0
@@ -308,6 +343,10 @@ class T4Trainer:
         if type(config.use_amp) is not bool or config.use_amp != getattr(self, "_initial_use_amp", config.use_amp):
             raise RuntimeError("AMP precision cannot change after trainer construction; create a new trainer")
         model = self.model
+        # Capture once per AMP accumulation window. A skipped overflow must
+        # replay stochastic masks/draws as well as the runner's data cursor.
+        if self._pending_micro_steps == 0 and self.scaler is not None:
+            self._window_rng_state = capture_rng_state(torch, self.device)
         model.train()
         input_ids = batch["input_ids"].to(self.device)
         labels = batch["labels"].to(self.device)
@@ -352,6 +391,7 @@ class T4Trainer:
         boundary = flush or self._pending_micro_steps >= config.grad_accum_steps
         stepped = False
         skip_reason = None
+        rng_replayed = False
         applied_tokens = 0
         window_tokens = self._step_tokens
         current_lr = float(self.optimizer.param_groups[0]["lr"])
@@ -399,6 +439,11 @@ class T4Trainer:
             else:
                 self._skipped_updates += 1
             self._zero_grad()
+            if skip_reason == "amp_overflow":
+                snapshot = getattr(self, "_window_rng_state", None)
+                restore_rng_state(snapshot, torch, self.device)
+                rng_replayed = snapshot is not None
+            self._window_rng_state = None
 
         elapsed = time.perf_counter() - self._start_time
         if boundary:
@@ -417,6 +462,7 @@ class T4Trainer:
             "stepped": stepped,
             "boundary": boundary,
             "skip_reason": skip_reason,
+            "rng_replayed": rng_replayed,
             "window_tokens": window_tokens,
             "applied_tokens": applied_tokens,
             "pending_micro_steps": self._pending_micro_steps,
@@ -463,11 +509,15 @@ class T4Trainer:
                 "optimizer_impl": type(self.optimizer).__name__,
                 "lr": config.lr,
                 "min_lr": config.min_lr,
+                "update_settings": _update_settings(config),
             },
             "meta": meta or {},
         }
         if hasattr(self, "compute_precision"):
             payload["config"].update(device=self.device, compute_precision=self.compute_precision)
+        rng_state = capture_rng_state(torch, self.device)
+        if rng_state is not None:
+            payload["rng_state_dict"] = rng_state
         actual_spec = getattr(self.model, "spec", None)
         if isinstance(actual_spec, ModelSpec) and actual_spec.name == config.model_preset:
             if config.model_spec is not None and model_spec_payload(actual_spec) != model_spec_payload(config.model_spec):
@@ -514,6 +564,18 @@ class T4Trainer:
             validate_weight_tensors(payload["model_state_dict"], torch, target_state=self.model.state_dict())
         if isinstance(self.optimizer, MemoryEfficientAdafactor):
             self.optimizer.validate_state_dict(payload["optimizer_state_dict"])
+        settings_basis, settings_changes = _resume_setting_changes(payload["config"], self.config)
+        rng_state = payload.get("rng_state_dict")
+        if "rng_state_dict" in payload:
+            rng_basis = validate_rng_state(rng_state, torch, self.device, saved_device=payload["config"].get("device"))
+            if rng_basis in ("partial_rng_cross_device", "restored_cuda_index_changed", "restored_rng_runtime_version_changed"):
+                warnings.warn(f"checkpoint RNG continuity is limited by runtime/device change: {rng_basis}",
+                              RuntimeWarning, stacklevel=2)
+        else:
+            rng_basis = "legacy_rng_unavailable"
+            if hasattr(torch, "get_rng_state"):
+                warnings.warn("legacy checkpoint has no RNG state; stochastic continuation is not verified",
+                              RuntimeWarning, stacklevel=2)
         saved_precision = payload["config"].get("compute_precision")
         current_precision = getattr(self, "compute_precision", None)
         if saved_precision is not None and saved_precision not in ("fp16", "fp32"):
@@ -541,9 +603,11 @@ class T4Trainer:
             if payload.get("scaler_state_dict") and not precision_changed:
                 self.scaler.load_state_dict(payload["scaler_state_dict"])
         self._zero_grad()
+        restore_rng_state(rng_state, torch, self.device)
         self.global_step = step
         self._micro_step = 0
         self._pending_micro_steps = 0
+        self._window_rng_state = None
         self._loss_normalizer = 1
         self._accumulation_shape = None
         self._update_attempts = 0
@@ -560,4 +624,7 @@ class T4Trainer:
             "missing_keys": [],
             "unexpected_keys": [],
             "meta": payload.get("meta", {}),
+            "rng_resume_basis": rng_basis,
+            "resume_settings_basis": settings_basis,
+            "resume_settings_changes": settings_changes,
         }

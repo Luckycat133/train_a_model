@@ -69,6 +69,10 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 
 `pretrain`、`sft`、`benchmark` 和 `eval-chat` 统一接受 `--device auto/cpu/cuda/cuda:N` 与 `--precision auto/fp16/fp32`。`auto` 在 CUDA 可用时固定当前 GPU 编号，否则 CPU；明确指定不可用 CUDA 不静默降级。CPU 默认 FP32，CUDA 默认 FP16 AMP，显式 FP32 关闭 autocast（不受外部 AMP 上下文影响）。`cuda:N` 的 AMP、优化器、同步、显存统计与设备名统一绑定选定 GPU。报告区分实测 allocator 峰值与 CPU 未测；benchmark 同时提供初始化/预热与计时峰值，`peak_vram_mb` 取二者较大值（单位 MiB），预热须完成真实更新。离线模拟 CUDA 路由不能替代 T4 实机验证。
 
+## 随机数与续训复现
+
+新完整检查点保存 Python、Torch CPU 与所选 CUDA 设备的 RNG 状态，以及学习率/梯度累积/窗口/梯度检查点等更新配置。合法旧 checkpoint 无 RNG 时仍可恢复，但明确报告 `rng_resume_basis=legacy_rng_unavailable`；跨设备或 Torch 版本变化同样提示限制，修改训练参数时列出 `resume_settings_changes` 而不擅自阻断合理续跑。AMP 溢出重放窗口时恢复该窗口的 RNG，保持同批随机掩码/抽样；状态记录 `session_rng_replayed_windows`。训练样本按种子、阶段、步数与 prompt 派生独立采样 seed；评估按种子、类别与 prompt 派生，固定面板换序不改变同一提示的抽样流。`sampling_seed_hex` 给出精确可复制的 64 位种子。训练、评估及 benchmark 退出时恢复调用方 Python 与 Torch CPU/所选 CUDA RNG，不重新 seed 其他 GPU。仅验证这些 RNG 和更新配置契约，不承诺任意硬件、Torch 版本、并发线程或外部 NumPy/私有生成器的位级复现。
+
 ## 权重产物导出与核验
 
 ```bash

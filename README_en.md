@@ -42,6 +42,10 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 
 `pretrain`, `sft`, `benchmark`, and `eval-chat` accept `--device auto/cpu/cuda/cuda:N` and `--precision auto/fp16/fp32`. Auto resolves the current CUDA index (or CPU when no CUDA device is available); explicit unavailable CUDA is an error, not a silent fallback. CUDA defaults to FP16 autocast and CPU to FP32. Explicit FP32 disables ambient autocast. Optimizer routing, CUDA synchronization, and memory queries use the selected indexed GPU. Benchmark reports distinguish setup/warmup and timed allocator peaks (MiB), use the larger as `peak_vram_mb`, and require a successful warmup update. CPU memory is not reported as measured VRAM. Simulated CUDA-call tests do not establish real T4 performance.
 
+## Randomness and session continuation
+
+Full checkpoints now capture Python, Torch CPU, and the selected CUDA RNG, together with the update settings used for scheduling and accumulation. Valid older checkpoints still load with an explicit missing-RNG limitation; device/Torch-version changes and updated training settings are reported, not silently treated as exact reproduction. An AMP overflow rewinds the failed window's RNG before replay. Training sample seeds depend on seed/stage/step/prompt; evaluation seeds depend on seed/category/prompt, independently of panel order. Reports expose the exact 64-bit `sampling_seed_hex`. Training, evaluation, and benchmark scopes restore the caller's Python and Torch CPU/selected-device RNG even on failure, without reseeding other GPUs. This verifies RNG continuity, not bitwise reproducibility across hardware, Torch versions, concurrent threads, or external NumPy/private RNGs.
+
 ## Weight export and verification
 
 ```bash
