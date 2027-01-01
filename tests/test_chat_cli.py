@@ -502,6 +502,53 @@ def test_engine_multiturn_preserves_history_and_trims_context(monkeypatch, tmp_p
     assert r1_again["reply"] == r1["reply"]
 
 
+def test_engine_reset_reproduces_deterministic_sampling_seed_with_temperature(monkeypatch, tmp_path: Path) -> None:
+    _, vocab_path, _, fp16_path, _ = _make_tiny_checkpoints(monkeypatch, tmp_path)
+
+    engine = chat_cli.ClassicalChatEngine(
+        checkpoint=fp16_path,
+        tokenizer_path=vocab_path,
+        preset=TINY_SPEC.name,
+        device="cpu",
+        max_history_turns=4,
+        seed=2027,
+    )
+    gen_opts = dict(max_new_tokens=8, temperature=0.8, top_k=16, top_p=0.9, repetition_penalty=1.1)
+
+    first = engine.reply("春風又綠江南岸", **gen_opts)
+    second = engine.reply("明月秋水", **gen_opts)
+    assert first["generation"]["sampling_seed_hex"] is not None
+    assert second["generation"]["sampling_seed_hex"] is not None
+    assert first["generation"]["sampling_seed_hex"] != second["generation"]["sampling_seed_hex"]
+    assert engine._turn_counter == 2
+
+    engine.reset()
+    assert engine._turn_counter == 0
+    assert engine.session.num_turns == 0
+
+    after_reset = engine.reply("春風又綠江南岸", **gen_opts)
+    assert after_reset["generation"]["sampling_seed_hex"] == first["generation"]["sampling_seed_hex"]
+    assert after_reset["reply"] == first["reply"]
+
+    # REPL /reset must also reset ClassicalChatEngine._turn_counter.
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    inputs = iter(["/reset", "春風又綠江南岸", "/quit"])
+    rc = run_chat_repl(
+        engine,
+        as_json=True,
+        input_fn=lambda _: next(inputs),
+        output_stream=out_buf,
+        error_stream=err_buf,
+        **gen_opts,
+    )
+    assert rc == 0
+    assert err_buf.getvalue() == ""
+    records = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+    assert records[0] == {"event": "reset", "history_turns": 0}
+    assert records[1]["generation"]["sampling_seed_hex"] == first["generation"]["sampling_seed_hex"]
+    assert records[1]["reply"] == first["reply"]
+
+
 def test_engine_rejects_mismatched_tokenizer_hash(monkeypatch, tmp_path: Path) -> None:
     _, vocab_path, _, fp16_path, _ = _make_tiny_checkpoints(monkeypatch, tmp_path)
     data = json.loads(vocab_path.read_text(encoding="utf-8"))

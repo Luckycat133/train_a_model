@@ -7,13 +7,12 @@ from __future__ import annotations
 
 import math
 import os
-import re
 import tempfile
 import time
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 try:
     import torch
@@ -23,19 +22,15 @@ except Exception:  # torch not installed
     _HAS_TORCH = False
 
 from .artifact_io import TorchArtifact, detach_mapped_optimizer_storage, read_torch_artifact
-from .chat_template import Message, render_conversation
+from .chat_template import Message
 from .checkpoints import CHECKPOINT_SCHEMA, optimizer_parameter_names, validate_step, validate_training_payload
 from .config import MODEL_PRESETS, SUPPORTED_OPTIMIZERS, ModelSpec, model_spec_payload
 from .kernels import MemoryEfficientAdafactor, build_t4_optimizer
+from .training_data import _SPECIAL_TOKEN_RE, encode_final_reply, encode_multi_turn_chat
 from .weight_artifacts import checkpoint_tokenizer_hash, validate_weight_tensors
 from .randomness import capture_rng_state, restore_rng_state, validate_rng_state
 from .device_runtime import (autocast_context, is_cuda_device, optimizer_dispatch_groups, optimizer_state_for_device,
                              peak_allocated_mib, resolve_device)
-
-_SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
-# Only actual conversation turns; keep the rendered legacy tool-response role
-# as history. BOS/EOS, modality, thinking and tool-call delimiters are not roles.
-_SFT_MESSAGE_ROLES = frozenset({"user", "assistant", "tool_response"})
 
 
 def _tokenize_text(text: str, vocab: dict) -> list[int]:
@@ -155,57 +150,20 @@ def cosine_lr_with_warmup(step: int, warmup_steps: int, max_steps: int, peak_lr:
     return float(min_lr) + 0.5 * (float(peak_lr) - float(min_lr)) * (1.0 + math.cos(math.pi * progress))
 
 
-def encode_final_reply(messages: list[Message], encode: Callable[[str], list[int]], *, max_len: int,
-                       include_truncation: bool = False) -> dict:
-    """Shared Classical Chat masking for both the legacy and Unicode encoders.
-
-    Only a terminal assistant turn is a target; earlier turns form its prompt.
-    The generation prefix, not markup found inside text, determines that
-    boundary. Omit the template separator *after* the final EOS, since decoding
-    stops at EOS and that newline would consume a real answer slot.
-    """
-    if max_len < 2:
-        raise ValueError("max_len must be at least 2 for next-token SFT")
-    for index, message in enumerate(messages, 1):
-        if not isinstance(message.role, str) or message.role not in _SFT_MESSAGE_ROLES:
-            raise ValueError(f"message {index} has unsupported role {message.role!r}")
-        if not isinstance(message.content, str):
-            raise ValueError(f"message {index} content must be a string")
-        if _SPECIAL_TOKEN_RE.search(message.content):
-            raise ValueError(f"message {index} content must not contain a control token")
-    rendered = render_conversation(messages, enable_thinking=False).removesuffix("\n")
-    ids = encode(rendered)
-    prompt_len = len(ids)
-    if messages and messages[-1].role == "assistant":
-        prefix = render_conversation(messages[:-1], enable_thinking=False, add_generation_prompt=True)
-        prompt_len = len(encode(prefix))
-    original_len = len(ids)
-    original_targets = original_len - max(prompt_len, min(1, original_len))
-    if len(ids) > max_len:
-        trim = len(ids) - max_len
-        ids = ids[trim:]
-        prompt_len = max(0, prompt_len - trim)
-    # The model shifts labels by one; the first retained token is context
-    # even if left-truncation removed the entire original prompt.
-    prompt_len = max(prompt_len, min(1, len(ids)))
-    labels = [-100] * prompt_len + ids[prompt_len:]
-    result = {
-        "input_ids": ids,
-        "labels": labels,
-        "prompt_len": prompt_len,
-        "num_trained_tokens": sum(1 for t in labels if t != -100),
-    }
-    if include_truncation:
-        result["truncation"] = {
-            "dropped_input_tokens": original_len - len(ids),
-            "dropped_supervised_targets": original_targets - result["num_trained_tokens"],
-        }
-    return result
-
-
-def encode_chat_example(messages: list[Message], vocab: dict, *, max_len: int = 2048) -> dict:
+def encode_chat_example(
+    messages: list[Message],
+    vocab: dict,
+    *,
+    max_len: int = 2048,
+    supervise_all_assistant_turns: bool = False,
+) -> dict:
     """Encode legacy whitespace-tokenized Classical Chat examples."""
-    return encode_final_reply(messages, lambda text: _tokenize_text(text, vocab), max_len=max_len)
+    if type(supervise_all_assistant_turns) is not bool:
+        raise ValueError("supervise_all_assistant_turns must be a bool")
+    encoder = lambda text: _tokenize_text(text, vocab)  # noqa: E731
+    if supervise_all_assistant_turns:
+        return encode_multi_turn_chat(messages, encoder, max_len=max_len)
+    return encode_final_reply(messages, encoder, max_len=max_len)
 
 
 class ChatSFTBatchCollator:

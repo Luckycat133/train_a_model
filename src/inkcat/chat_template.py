@@ -22,6 +22,11 @@ SPECIAL_TOKENS: dict[str, str] = {
     "tool_response_end": "<|/tool_response|>",
 }
 
+_ROLE_TOKENS: dict[str, str] = {
+    **SPECIAL_TOKENS,
+    "system": "<|system|>",
+}
+
 _THINK_RE = re.compile(r"<\|think\|>(.*?)<\|/think\|>", re.DOTALL)
 _TOOL_CALL_RE = re.compile(r"<\|tool_call\|>(.*?)<\|/tool_call\|>", re.DOTALL)
 _BLOCK_RE = re.compile(
@@ -84,7 +89,7 @@ def render_conversation(
         parts.append(_render_tools(tools))
     parts.append(SPECIAL_TOKENS["bos"])
     for message in messages:
-        parts.append(f"\n{SPECIAL_TOKENS[message.role]}{message.content}")
+        parts.append(f"\n{_ROLE_TOKENS[message.role]}{message.content}")
         if message.tool_calls:
             for call in message.tool_calls:
                 parts.append(

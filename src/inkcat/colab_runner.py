@@ -54,7 +54,14 @@ from .evaluation import (
     validation_metrics,
 )
 from .kernels import build_t4_optimizer
-from .trainer_t4 import ChatSFTBatchCollator, T4TrainConfig, T4Trainer, encode_final_reply, resume_setting_changes
+from .trainer_t4 import (
+    ChatSFTBatchCollator,
+    T4TrainConfig,
+    T4Trainer,
+    encode_final_reply,
+    encode_multi_turn_chat,
+    resume_setting_changes,
+)
 from .training_data import (
     DEFAULT_SEED, PackedTokenWindowIndex, load_sft_partition, prepare_sft_partitions, read_source_json,
     tokenizer_data_report,
@@ -282,9 +289,20 @@ class UnicodeCharTokenizer:
         return "".join(chars)
 
     def encode_chat(
-        self, messages: list[Message], *, max_len: int = 1024, include_truncation: bool = False
+        self,
+        messages: list[Message],
+        *,
+        max_len: int = 1024,
+        include_truncation: bool = False,
+        supervise_all_assistant_turns: bool = False,
     ) -> dict[str, Any]:
-        """Encode the terminal assistant reply and EOS, masking its context."""
+        """Encode chat messages for SFT, optionally supervising every assistant turn."""
+        if type(supervise_all_assistant_turns) is not bool:
+            raise ValueError("supervise_all_assistant_turns must be a bool")
+        if supervise_all_assistant_turns:
+            return encode_multi_turn_chat(
+                messages, self.encode, max_len=max_len, include_truncation=include_truncation
+            )
         return encode_final_reply(messages, self.encode, max_len=max_len, include_truncation=include_truncation)
 
 
@@ -1192,10 +1210,17 @@ def run_pretrain(
 
 
 def _load_sft_features(
-    path: Path, tokenizer: UnicodeCharTokenizer, seq_len: int, *, limit: Optional[int] = None
+    path: Path,
+    tokenizer: UnicodeCharTokenizer,
+    seq_len: int,
+    *,
+    limit: Optional[int] = None,
+    supervise_all_turns: bool = False,
 ) -> list[dict[str, Any]]:
     """Compatibility wrapper for preflighting a standalone messages JSONL."""
-    return load_sft_partition(path, tokenizer, seq_len, limit=limit).features
+    return load_sft_partition(
+        path, tokenizer, seq_len, limit=limit, supervise_all_turns=supervise_all_turns
+    ).features
 
 
 def run_sft(
@@ -1224,9 +1249,12 @@ def run_sft(
     seed: int = DEFAULT_SEED,
     device: str = "auto",
     precision: Optional[str] = None,
+    supervise_all_turns: bool = False,
 ) -> dict:
     """Run (or resume) a Classical Chinese SFT session on JSONL chat data."""
     seed = validate_seed(seed)
+    if type(supervise_all_turns) is not bool:
+        raise ValueError("supervise_all_turns must be a bool")
     _validate_training_batch(micro_batch, grad_accum)
     _validate_training_rates(lr, min_lr)
     _validate_session_limits(max_steps, session_steps, save_every_steps, save_every_seconds, eval_every_steps)
@@ -1253,7 +1281,9 @@ def run_sft(
     if seq_len > spec.max_position_embeddings:
         raise ValueError(f"SFT seq_len exceeds model context limit {spec.max_position_embeddings}")
     tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path, target_vocab_size=spec.vocab_size)
-    train_features, val_features, data_report = prepare_sft_partitions(train_jsonl, val_jsonl, tokenizer, seq_len)
+    train_features, val_features, data_report = prepare_sft_partitions(
+        train_jsonl, val_jsonl, tokenizer, seq_len, supervise_all_turns=supervise_all_turns
+    )
     rng = random.Random(seed)
     order = list(range(len(train_features)))
     rng.shuffle(order)
@@ -1291,6 +1321,8 @@ def run_sft(
                 "seq_len": seq_len,
                 "num_train_examples": len(train_features),
             }
+            if supervise_all_turns:
+                resume_context["supervise_all_turns"] = True
 
             resume_artifact = resume = None
             if latest is not None:
@@ -1489,6 +1521,7 @@ def run_sft(
                     "resume_settings_basis": resume_settings_basis,
                     "resume_settings_changes": resume_settings_changes,
                     "data_preflight": data_report,
+                    "supervise_all_turns": supervise_all_turns,
                     "initialization": initialization,
                     "train_loss": train_loss,
                     **val_metrics,
@@ -1595,6 +1628,7 @@ def run_sft(
                 "resume_settings_basis": resume_settings_basis,
                 "resume_settings_changes": resume_settings_changes,
                 "data_preflight": data_report,
+                "supervise_all_turns": supervise_all_turns,
                 "initialization": initialization,
                 "train_loss": finite_metric_or_none(last_metrics.get("loss")) if last_metrics else None,
                 **val_metrics,
@@ -1778,6 +1812,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_data.add_argument("--seq-len", type=int, default=1024)
     p_data.add_argument("--val-windows", type=int, default=None, help="Packed tail validation windows (default 32)")
     p_data.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    p_data.add_argument(
+        "--supervise-all-turns",
+        action="store_true",
+        help="Supervise every assistant turn in multi-turn SFT preflight",
+    )
     p_data.add_argument("--output", help="Write report JSON atomically; never overwrite inputs")
 
     p_bench = sub.add_parser("benchmark", help="Benchmark micro-batches on a model preset")
@@ -1843,6 +1882,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sft.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p_sft.add_argument("--device", default="auto")
     p_sft.add_argument("--precision", choices=("auto", "fp16", "fp32"), default="auto")
+    p_sft.add_argument(
+        "--supervise-all-turns",
+        action="store_true",
+        help="Supervise every assistant turn (not only the final reply) in multi-turn SFT",
+    )
 
     p_eval = sub.add_parser("eval-chat", help="Evaluate a checkpoint on Classical Chat prompts")
     p_eval.add_argument("--checkpoint", required=True)
@@ -1890,6 +1934,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             if args.train_bin is not None:
                 if args.val_jsonl is not None:
                     raise ValueError("--val-jsonl is only supported for SFT preflight")
+                if args.supervise_all_turns:
+                    raise ValueError("--supervise-all-turns is only supported for SFT preflight")
                 _, _, report = _prepare_packed_data(
                     spec, args.train_bin, args.seq_len, args.val_windows if args.val_windows is not None else 32,
                     args.seed, args.tokenizer_path,
@@ -1902,7 +1948,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if args.seq_len > spec.max_position_embeddings:
                     raise ValueError(f"SFT seq_len exceeds model context limit {spec.max_position_embeddings}")
                 tokenizer = UnicodeCharTokenizer.from_file(args.tokenizer_path, target_vocab_size=spec.vocab_size)
-                _, _, report = prepare_sft_partitions(args.train_jsonl, args.val_jsonl, tokenizer, args.seq_len)
+                _, _, report = prepare_sft_partitions(
+                    args.train_jsonl,
+                    args.val_jsonl,
+                    tokenizer,
+                    args.seq_len,
+                    supervise_all_turns=args.supervise_all_turns,
+                )
             if args.output:
                 reject_report_input_alias(args.output, *sources)
                 atomic_write_json(args.output, report)
@@ -2014,6 +2066,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 keep_checkpoints=args.keep_checkpoints,
                 seed=args.seed,
                 device=args.device, precision=args.precision,
+                supervise_all_turns=args.supervise_all_turns,
             )
             print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
             return 0

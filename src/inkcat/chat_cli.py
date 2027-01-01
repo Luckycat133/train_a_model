@@ -1,12 +1,14 @@
-"""Interactive local Classical Chinese Chat CLI for Inkcat 0.2 (lazy torch).
+"""Interactive local Classical Chinese Chat CLI for Inkcat 0.2 (optional torch).
 
 Splits into two layers:
 
 * Pure-stdlib layer -- imports and runs with **zero** third-party dependencies
-  on Python 3.9–3.12 without ``torch``: :class:`ChatSession`,
+  on Python 3.9–3.12 even when ``torch`` is not installed (guarded via
+  top-level ``try: import torch``): :class:`ChatSession`,
   :func:`run_chat_repl`, :func:`add_chat_arguments`, :func:`build_parser`.
 
-* Lazy-torch layer -- ``torch`` is imported only when constructing or running
+* Torch-backed layer -- requires ``torch`` at runtime (checked via
+  ``_require_torch()``) when constructing or running
   :class:`ClassicalChatEngine` (or :func:`run_chat` / :func:`main`).
 """
 from __future__ import annotations
@@ -365,8 +367,9 @@ class ClassicalChatEngine:
         self._turn_counter = 0
 
     def reset(self) -> None:
-        """Reset the default conversation session."""
+        """Reset the default conversation session and sampling turn counter."""
         self.session.reset()
+        self._turn_counter = 0
 
     def reply(
         self,
@@ -551,7 +554,10 @@ def run_chat_repl(
         if text in ("/quit", "/exit"):
             return 0
         if text == "/reset":
-            active_session.reset()
+            if active_session is getattr(engine, "session", None) and callable(getattr(engine, "reset", None)):
+                engine.reset()
+            else:
+                active_session.reset()
             if as_json:
                 out.write(json.dumps({"event": "reset", "history_turns": 0}, ensure_ascii=False, allow_nan=False) + "\n")
             else:
