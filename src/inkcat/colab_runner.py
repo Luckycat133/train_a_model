@@ -49,7 +49,7 @@ from .config import ModelSpec, MODEL_PRESETS, SUPPORTED_OPTIMIZERS, decoder_para
 from .device_runtime import (autocast_context, is_cuda_device, peak_allocated_mib, reset_device_peak,
                              resolve_compute_precision, resolve_device, runtime_metadata)
 from .evaluation import (
-    compute_generation_metrics, finite_metric_or_none, generation_summary, generation_token_metrics,
+    compute_generation_metrics, finite_metric_or_none, generation_summary, generation_token_metrics, generated_suffix,
     load_evaluation_panel, reject_report_input_alias, resume_token_accounting, validate_generation_options, validate_training_metrics,
     validation_metrics,
 )
@@ -698,22 +698,6 @@ def _resume_step_basis(meta: dict, step: int) -> str:
     return basis if basis in ("successful_optimizer_updates", "legacy_plus_successful_updates") else "legacy_plus_successful_updates"
 
 
-def _prepare_init_weights(init_checkpoint: Path, spec: ModelSpec, *, tokenizer_hash: Optional[str]):
-    """Load and validate weights-only initialization state before allocating a model."""
-    artifact = load_weight_artifact(init_checkpoint, spec, torch)
-    validate_weight_tensors(artifact.state, torch)
-    verified = verify_tokenizer_hash(artifact.tokenizer_sha256, tokenizer_hash)
-    initialization = {
-        "source_format": artifact.source_format,
-        "source_step": artifact.step,
-        "source_identity_basis": artifact.identity_basis,
-        "origin_identity_basis": artifact.origin_identity_basis,
-        "origin_format": artifact.origin_format,
-        "tokenizer_verified": verified,
-    }
-    return artifact, initialization
-
-
 def _preflight_resume(path, config, spec, *, seed, context, target_counter, tokenizer_hash, device):
     """Resolve persisted session identity before creating any live model/optimizer."""
     artifact = read_torch_artifact(path, torch, reject_symlink=True)
@@ -778,15 +762,8 @@ def _collect_update_window(trainer, make_batch, cursor: int, grad_accum: int, re
     raise RuntimeError("trainer did not reach its gradient accumulation boundary")
 
 
-def _generated_suffix(out, prompt_ids: list[int], budget: int) -> list[int]:
-    all_ids = out[0].tolist()
-    if all_ids[:len(prompt_ids)] != prompt_ids or len(all_ids) - len(prompt_ids) > budget:
-        raise RuntimeError("generation output does not match the input prompt/token budget")
-    return all_ids[len(prompt_ids):]
-
-
 def _training_samples(model, tokenizer: UnicodeCharTokenizer, prompts: list[list[int]], *,
-                      max_new_tokens: int, context_limit: int, device: str, use_amp: bool,
+                      max_new_tokens: int, context_limit: int, vocab_size: int, device: str, use_amp: bool,
                       seed: int, step: int, purpose: str) -> tuple[list[str], list[dict]]:
     texts, diagnostics = [], []
     special_ids = tokenizer.special_ids
@@ -804,7 +781,7 @@ def _training_samples(model, tokenizer: UnicodeCharTokenizer, prompts: list[list
                         max_new_tokens=budget, temperature=0.8, top_k=40, eos_token_id=tokenizer.eos_id, use_amp=use_amp,
                         generator=make_generator(torch, device, sample_seed),
                     )
-                gen_ids = _generated_suffix(out, prompt_ids, budget)
+                gen_ids = generated_suffix(out, prompt_ids, budget, vocab_size=vocab_size)
                 metrics = generation_token_metrics(gen_ids, id_to_token=tokenizer.id_to_token,
                                                    special_ids=special_ids, eos_id=tokenizer.eos_id,
                                                    unk_id=tokenizer.unk_id)
@@ -840,7 +817,6 @@ def run_pretrain(
     optimizer: str,
     train_bin: Path,
     tokenizer_path: Optional[Path] = None,
-    init_checkpoint: Optional[Path | str] = None,
     checkpoint_dir: Path,
     status_file: Path,
     seq_len: int = 1024,
@@ -867,7 +843,7 @@ def run_pretrain(
     _validate_training_rates(lr, min_lr)
     _validate_session_limits(max_steps, session_steps, save_every_steps, save_every_seconds, eval_every_steps)
     _validate_checkpoint_outputs(checkpoint_dir, status_file, keep_checkpoints)
-    reject_report_input_alias(status_file, train_bin, tokenizer_path, init_checkpoint)
+    reject_report_input_alias(status_file, train_bin, tokenizer_path)
     decoder_parameter_shapes(spec)
     config = T4TrainConfig(
         model_preset=spec.name,
@@ -903,9 +879,11 @@ def run_pretrain(
         config.use_amp = use_amp
         reset_device_peak(torch, device)
         with seeded_rng_scope(torch, device, seed):
-            init_checkpoint = Path(init_checkpoint) if init_checkpoint is not None else None
+            setup["phase"] = "output_setup"
             checkpoint_dir = Path(checkpoint_dir)
             status_file = Path(status_file)
+            checkpoint_dir.mkdir(parents=True, exist_ok=True)
+            status_file.parent.mkdir(parents=True, exist_ok=True)
             setup["phase"] = "checkpoint_discovery"
             latest = find_latest_checkpoint(checkpoint_dir)
             setup["candidate_checkpoint"] = latest
@@ -918,33 +896,15 @@ def run_pretrain(
             }
             recorded_tokenizer_hash = data_report.get("tokenizer", {}).get("tokenizer_sha256")
             resume_artifact = resume = None
-            initialization = None
-            init_artifact = None
             if latest is not None:
                 setup["phase"] = "checkpoint_preflight"
                 resume_artifact, resume = _preflight_resume(
                     latest, config, spec, seed=seed, context=resume_context,
                     target_counter=target_counter, tokenizer_hash=recorded_tokenizer_hash, device=device,
                 )
-            elif init_checkpoint is not None:
-                setup["phase"] = "initialization_weights"
-                setup["active"] = False
-                init_artifact, initialization = _prepare_init_weights(
-                    init_checkpoint, spec, tokenizer_hash=recorded_tokenizer_hash,
-                )
-                recorded_tokenizer_hash = recorded_tokenizer_hash or init_artifact.tokenizer_sha256
-                setup["active"] = True
 
-            setup["phase"] = "output_setup"
-            checkpoint_dir.mkdir(parents=True, exist_ok=True)
-            status_file.parent.mkdir(parents=True, exist_ok=True)
             setup["phase"] = "model_initialization"
             model = InkcatForCausalLM(spec).to(device)  # _init_weights ran in __init__
-            if init_artifact is not None:
-                validate_model_state(init_artifact.state, model.state_dict())
-                model.load_state_dict(init_artifact.state, strict=True)
-                init_artifact.check()
-                del init_artifact
             setup["phase"] = "optimizer_initialization"
             optim = build_t4_optimizer(
                 model,
@@ -987,7 +947,6 @@ def run_pretrain(
                 progress_basis = resume["progress_basis"]
                 step_basis = resume["step_basis"]
                 recorded_tokenizer_hash = resume["tokenizer_hash"]
-                initialization = resume["initialization"]
                 latest_checkpoint = latest
 
             initial_step = step
@@ -1041,7 +1000,7 @@ def run_pretrain(
                 prompts = ["春風又綠江南岸，", "月落烏啼霜滿天，", "子曰：學而時習之，"]
                 samples, samples_metrics = _training_samples(
                     model, tokenizer, [tokenizer.encode(prompt) for prompt in prompts],
-                    max_new_tokens=32, context_limit=spec.max_position_embeddings, device=device, use_amp=use_amp,
+                    max_new_tokens=32, context_limit=spec.max_position_embeddings, vocab_size=spec.vocab_size, device=device, use_amp=use_amp,
                     seed=seed, step=step, purpose="pretrain-samples",
                 )
                 samples_step = step
@@ -1063,7 +1022,6 @@ def run_pretrain(
                     "resume_context": resume_context,
                     "progress_ledger": progress_ledger,
                     "tokenizer_sha256": recorded_tokenizer_hash,
-                    "initialization": initialization,
                 }
                 verify_progress_ledger(meta, stage="pretrain", step=step, cursor=window_cursor, tokens=tokens_seen,
                                        target_counter=target_counter, token_basis=tokens_seen_basis)
@@ -1116,7 +1074,6 @@ def run_pretrain(
                     "resume_settings_basis": resume_settings_basis,
                     "resume_settings_changes": resume_settings_changes,
                     "data_preflight": data_report,
-                    "initialization": initialization,
                     "train_loss": train_loss,
                     **val_metrics,
                     "val_step": val_step,
@@ -1230,7 +1187,6 @@ def run_pretrain(
                 "resume_settings_basis": resume_settings_basis,
                 "resume_settings_changes": resume_settings_changes,
                 "data_preflight": data_report,
-                "initialization": initialization,
                 "train_loss": finite_metric_or_none(last_metrics.get("loss")) if last_metrics else None,
                 **val_metrics,
                 "val_step": val_step,
@@ -1374,9 +1330,12 @@ def run_sft(
             artifact = None
             if latest is None and init_checkpoint is not None:
                 setup["phase"] = "initialization_weights"
-                artifact, initialization = _prepare_init_weights(
-                    init_checkpoint, spec, tokenizer_hash=resume_context["tokenizer_sha256"],
-                )
+                artifact = load_weight_artifact(init_checkpoint, spec, torch)
+                validate_weight_tensors(artifact.state, torch)
+                verified = verify_tokenizer_hash(artifact.tokenizer_sha256, resume_context["tokenizer_sha256"])
+                initialization = {"source_format": artifact.source_format, "source_step": artifact.step,
+                                  "source_identity_basis": artifact.identity_basis, "origin_identity_basis": artifact.origin_identity_basis,
+                                  "origin_format": artifact.origin_format, "tokenizer_verified": verified}
             setup["phase"] = "model_initialization"
             model = InkcatForCausalLM(spec).to(device)
             if artifact is not None:
@@ -1481,7 +1440,7 @@ def run_sft(
                 ]
                 samples, samples_metrics = _training_samples(
                     model, tokenizer, prompts, max_new_tokens=48,
-                    context_limit=spec.max_position_embeddings, device=device, use_amp=use_amp,
+                    context_limit=spec.max_position_embeddings, vocab_size=spec.vocab_size, device=device, use_amp=use_amp,
                     seed=seed, step=step, purpose="sft-samples",
                 )
                 samples_step = step
@@ -1758,7 +1717,7 @@ def run_eval_chat(
                         use_amp=use_amp,
                         generator=make_generator(torch, resolved_device, sample_seed),
                     )
-                gen_ids = _generated_suffix(out, prompt_ids, max_new_tokens)
+                gen_ids = generated_suffix(out, prompt_ids, max_new_tokens, vocab_size=spec.vocab_size)
                 token_metrics = generation_token_metrics(
                     gen_ids, id_to_token=id_to_token, special_ids=special_ids,
                     eos_id=tokenizer.eos_id, unk_id=tokenizer.unk_id,
@@ -1871,11 +1830,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--checkpoint-dir", required=True)
     p_pre.add_argument("--status-file", required=True)
     p_pre.add_argument("--tokenizer-path", default=None)
-    p_pre.add_argument(
-        "--init-checkpoint",
-        default=None,
-        help="Optional checkpoint or FP16 weight artifact for fresh weights-only initialization when checkpoint-dir is empty",
-    )
     p_pre.add_argument("--preset", default="inkcat-0.2-t4-500m", choices=sorted(MODEL_PRESETS))
     p_pre.add_argument("--optimizer", default="adamw", choices=_OPTIMIZER_CHOICES)
     p_pre.add_argument("--seq-len", type=int, default=1024)
@@ -2058,7 +2012,6 @@ def main(argv: Optional[list[str]] = None) -> int:
                 optimizer=args.optimizer,
                 train_bin=Path(args.train_bin),
                 tokenizer_path=Path(args.tokenizer_path) if args.tokenizer_path else None,
-                init_checkpoint=Path(args.init_checkpoint) if args.init_checkpoint else None,
                 checkpoint_dir=args.checkpoint_dir,
                 status_file=args.status_file,
                 seq_len=args.seq_len,

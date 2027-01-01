@@ -111,6 +111,23 @@ def compute_generation_metrics(text: str) -> dict:
     }
 
 
+def generated_suffix(out, prompt_ids: list[int], budget: int, *, vocab_size: int) -> list[int]:
+    """Validate a single generated tensor row before decoding or committing it."""
+    try:
+        shape = tuple(out.shape)
+        if len(shape) != 2 or shape[0] != 1:
+            raise RuntimeError("generation output must be a single [1, sequence] token row")
+        all_ids = out[0].tolist()
+    except (AttributeError, IndexError, TypeError) as exc:
+        raise RuntimeError("generation output is not a readable token row") from exc
+    if (not isinstance(all_ids, list) or len(all_ids) != shape[1]
+            or any(type(tid) is not int or not 0 <= tid < vocab_size for tid in all_ids)
+            or all_ids[:len(prompt_ids)] != prompt_ids
+            or not 0 < len(all_ids) - len(prompt_ids) <= budget):
+        raise RuntimeError("generation output does not match prompt, vocabulary, or positive token budget")
+    return all_ids[len(prompt_ids):]
+
+
 def generation_token_metrics(ids: list[int], *, id_to_token: dict, special_ids: set[int],
                              eos_id: int, unk_id: int) -> dict:
     """Expose IDs hidden by decode(skip_special=True), excluding terminal EOS from coverage."""

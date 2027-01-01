@@ -130,6 +130,7 @@ class _Tokens:
 class _Generated:
     def __init__(self, ids):
         self.ids = ids
+        self.shape = (1, len(ids))
 
     def __getitem__(self, index):
         if isinstance(index, tuple):
@@ -482,3 +483,15 @@ def test_benchmark_bad_measurement_budget_fails_before_torch(monkeypatch, kwargs
     monkeypatch.setattr(runner, "_require_torch", lambda: pytest.fail("reached torch"))
     with pytest.raises(ValueError, match="benchmark"):
         runner.run_benchmark_entries([{"spec": MODEL_PRESETS["inkcat-0.2-t4-500m"]}], **kwargs)
+
+
+@pytest.mark.parametrize("bad_ids",[[],[-1],[16576],[4.5]])
+def test_eval_invalid_generated_suffix_preserves_prior_report(offline_runner,tmp_path,bad_ids):
+    records, _, vocab, checkpoint, _, _, _ = offline_runner
+    records.output_ids=bad_ids
+    output=tmp_path/"prior-report.json"
+    output.write_bytes(b"prior report")
+    with pytest.raises(RuntimeError,match="generation output"):
+        runner.run_eval_chat(checkpoint=checkpoint,tokenizer_path=vocab,output=output,
+                             max_new_tokens=8,device="cpu")
+    assert output.read_bytes()==b"prior report"

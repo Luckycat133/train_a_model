@@ -14,9 +14,13 @@ Splits into two layers:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import re
 import sys
+import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, TextIO
 
@@ -40,6 +44,7 @@ from .device_runtime import (
 from .evaluation import (
     compute_generation_metrics,
     generation_token_metrics,
+    generated_suffix,
     validate_generation_options,
 )
 from .randomness import (
@@ -62,6 +67,8 @@ DEFAULT_CHAT_TOP_K = 40
 DEFAULT_CHAT_TOP_P = 0.9
 DEFAULT_CHAT_REPETITION_PENALTY = 1.15
 DEFAULT_MAX_HISTORY_TURNS = 8
+_CONTROL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
+_CHAT_NUMERIC_LOCK = threading.RLock()
 
 
 def _require_torch() -> None:
@@ -80,7 +87,23 @@ def _validate_max_history_turns(value: int) -> int:
 def _validate_nonblank_text(value: str, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be a nonblank string")
+    if _CONTROL_TOKEN_RE.search(value):
+        raise ValueError(f"{label} must not contain a control token")
     return value
+
+
+def _validate_assistant_text(value: str, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    if _CONTROL_TOKEN_RE.search(value):
+        raise ValueError(f"{label} must not contain a control token")
+    return value
+
+
+def _copy_message(message: Message) -> Message:
+    # ChatSession owns text-only user/assistant records, never caller-owned
+    # mutable Message objects (including nested modality/tool attachments).
+    return Message(role=message.role, content=message.content)
 
 
 def _trim_messages_by_turns(messages: list[Message], max_turns: int) -> list[Message]:
@@ -124,8 +147,18 @@ def _drop_oldest_turn(messages: list[Message]) -> list[Message]:
 # Pure-stdlib layer
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class _PreparedReply:
+    revision: int
+    turn_index: int
+    user_text: str
+    prompt_ids: tuple[int, ...]
+    trimmed_history_turns: int
+    context_history_turns: int
+
+
 class ChatSession:
-    """Pure-stdlib multi-turn chat state manager with sliding context window."""
+    """Text-only chat history with per-session seed index and optimistic commit."""
 
     def __init__(
         self,
@@ -138,6 +171,9 @@ class ChatSession:
             raise ValueError("max_context_tokens must be a positive integer")
         self._max_context_tokens = max_context_tokens
         self._messages: list[Message] = []
+        self._completed_turns = 0
+        self._revision = 0
+        self._lock = threading.RLock()
 
     @property
     def max_history_turns(self) -> int:
@@ -149,123 +185,145 @@ class ChatSession:
 
     @property
     def messages(self) -> list[Message]:
-        return list(self._messages)
+        with self._lock:
+            return [_copy_message(message) for message in self._messages]
 
     @property
     def num_turns(self) -> int:
-        """Number of completed (user, assistant) turns currently retained."""
-        completed = self._messages[:-1] if self._messages and self._messages[-1].role == "user" else self._messages
-        return sum(1 for msg in completed if msg.role == "assistant")
+        """Number of completed turns currently retained for history."""
+        with self._lock:
+            return sum(1 for msg in self._messages if msg.role == "assistant")
+
+    @property
+    def completed_turns(self) -> int:
+        """Absolute committed turn count since reset, even in stateless mode."""
+        with self._lock:
+            return self._completed_turns
 
     def reset(self) -> None:
-        """Clear all conversation history."""
-        self._messages.clear()
+        with self._lock:
+            self._messages.clear()
+            self._completed_turns = 0
+            self._revision += 1
 
     def add_user_message(self, content: str) -> Message:
-        """Append a user message, trimming prior history to ``max_history_turns``."""
         _validate_nonblank_text(content, "user message")
-        if self._messages and self._messages[-1].role == "user":
-            raise ValueError("cannot append two consecutive user messages without an assistant reply")
-        message = Message(role="user", content=content)
-        self._messages.append(message)
-        self._messages = _trim_messages_by_turns(self._messages, self._max_history_turns)
-        return message
+        with self._lock:
+            if self._messages and self._messages[-1].role == "user":
+                raise ValueError("cannot append two consecutive user messages without an assistant reply")
+            message = Message(role="user", content=content)
+            self._messages = _trim_messages_by_turns([*self._messages, message], self._max_history_turns)
+            self._revision += 1
+            return _copy_message(message)
 
     def add_assistant_message(self, content: str) -> Message:
-        """Append an assistant reply to complete the current turn and trim history."""
-        if not isinstance(content, str):
-            raise ValueError("assistant message must be a string")
-        if not self._messages or self._messages[-1].role != "user":
-            raise ValueError("assistant message must follow a user message")
-        message = Message(role="assistant", content=content)
-        self._messages.append(message)
-        self._messages = _trim_messages_by_turns(self._messages, self._max_history_turns)
-        return message
+        _validate_assistant_text(content, "assistant message")
+        with self._lock:
+            if not self._messages or self._messages[-1].role != "user":
+                raise ValueError("assistant message must follow a user message")
+            message = Message(role="assistant", content=content)
+            self._messages = _trim_messages_by_turns([*self._messages, message], self._max_history_turns)
+            self._completed_turns += 1
+            self._revision += 1
+            return _copy_message(message)
+
+    def _candidate_locked(self, user_text: Optional[str]) -> list[Message]:
+        base = [_copy_message(message) for message in self._messages]
+        pending = bool(base and base[-1].role == "user")
+        if user_text is None:
+            if not pending:
+                raise ValueError("chat prompt requires a pending user message")
+        else:
+            _validate_nonblank_text(user_text, "user_text")
+            if pending and base[-1].content != user_text:
+                raise ValueError("pending user message differs; complete it or reset the session first")
+            if not pending:
+                base.append(Message(role="user", content=user_text))
+        return _trim_messages_by_turns(base, self._max_history_turns)
+
+    def _record_locked(self, user_text: str, assistant_text: str) -> None:
+        _validate_nonblank_text(user_text, "user_text")
+        _validate_assistant_text(assistant_text, "assistant_text")
+        candidate = self._candidate_locked(user_text)
+        candidate.append(Message(role="assistant", content=assistant_text))
+        self._messages = _trim_messages_by_turns(candidate, self._max_history_turns)
+        self._completed_turns += 1
+        self._revision += 1
 
     def record_turn(self, user_text: str, assistant_text: str) -> None:
-        """Record one completed (user, assistant) exchange and apply turn trimming."""
-        _validate_nonblank_text(user_text, "user_text")
-        if not isinstance(assistant_text, str):
-            raise ValueError("assistant_text must be a string")
-        if self._messages and self._messages[-1].role == "user":
-            self._messages.pop()
-        self._messages.append(Message(role="user", content=user_text))
-        self._messages.append(Message(role="assistant", content=assistant_text))
-        self._messages = _trim_messages_by_turns(self._messages, self._max_history_turns)
+        with self._lock:
+            self._record_locked(user_text, assistant_text)
 
-    def _candidate_messages(self, user_text: Optional[str]) -> list[Message]:
-        if user_text is not None:
-            _validate_nonblank_text(user_text, "user_text")
-            base = self._messages[:-1] if self._messages and self._messages[-1].role == "user" else self._messages
-            return _trim_messages_by_turns(list(base) + [Message(role="user", content=user_text)], self._max_history_turns)
-        return _trim_messages_by_turns(self._messages, self._max_history_turns)
-
-    def prepare_prompt(
-        self,
-        user_text: Optional[str],
-        tokenizer: Any,
-        *,
-        max_prompt_tokens: Optional[int] = None,
-    ) -> tuple[list[Message], str, list[int], int]:
-        """Render and tokenize a prompt, dropping oldest history turns to fit budget.
-
-        Returns ``(kept_messages, rendered_prompt, prompt_ids, trimmed_history_turns)``.
-        """
-        budget = max_prompt_tokens if max_prompt_tokens is not None else self._max_context_tokens
-        if budget is not None and (type(budget) is not int or budget <= 0):
+    def _prompt_budget(self, requested: Optional[int]) -> Optional[int]:
+        if requested is not None and (type(requested) is not int or requested <= 0):
             raise ValueError("max_prompt_tokens must be a positive integer")
-        candidate = self._candidate_messages(user_text)
+        if self._max_context_tokens is None:
+            return requested
+        return self._max_context_tokens if requested is None else min(self._max_context_tokens, requested)
+
+    def _render_prompt(self, candidate, tokenizer, budget):
         trimmed_turns = 0
         while True:
-            rendered = render_conversation(
-                candidate,
-                enable_thinking=False,
-                add_generation_prompt=True,
-            )
+            rendered = render_conversation(candidate, enable_thinking=False, add_generation_prompt=True)
             prompt_ids = tokenizer.encode(rendered)
+            if not isinstance(prompt_ids, list) or not prompt_ids or any(type(tid) is not int or tid < 0 for tid in prompt_ids):
+                raise ValueError("tokenizer must produce a nonempty list of nonnegative integer prompt IDs")
             if budget is None or len(prompt_ids) <= budget:
                 return candidate, rendered, prompt_ids, trimmed_turns
             if len(candidate) <= 1:
-                raise ValueError(
-                    f"prompt ({len(prompt_ids)} tokens) exceeds available context budget ({budget} tokens)"
-                )
+                raise ValueError(f"prompt ({len(prompt_ids)} tokens) exceeds available context budget ({budget} tokens)")
             candidate = _drop_oldest_turn(candidate)
             trimmed_turns += 1
 
+    def prepare_prompt(
+        self, user_text: Optional[str], tokenizer: Any, *, max_prompt_tokens: Optional[int] = None,
+    ) -> tuple[list[Message], str, list[int], int]:
+        """Render a snapshot, dropping whole oldest turns for this prompt only."""
+        budget = self._prompt_budget(max_prompt_tokens)
+        with self._lock:
+            candidate = self._candidate_locked(user_text)
+        return self._render_prompt(candidate, tokenizer, budget)
+
+    def _prepare_reply(self, user_text: str, tokenizer: Any, *, max_prompt_tokens: int) -> _PreparedReply:
+        budget = self._prompt_budget(max_prompt_tokens)
+        with self._lock:
+            revision, turn_index = self._revision, self._completed_turns
+            candidate = self._candidate_locked(user_text)
+        kept, _, prompt_ids, trimmed = self._render_prompt(candidate, tokenizer, budget)
+        return _PreparedReply(revision, turn_index, user_text, tuple(prompt_ids), trimmed,
+                              sum(message.role == "assistant" for message in kept))
+
+    def _commit_reply(self, prepared: _PreparedReply, assistant_text: str) -> int:
+        with self._lock:
+            if self._revision != prepared.revision or self._completed_turns != prepared.turn_index:
+                raise ValueError("chat session changed during generation; stale reply was not committed")
+            self._record_locked(prepared.user_text, assistant_text)
+            return sum(message.role == "assistant" for message in self._messages)
+
     def build_prompt(
-        self,
-        user_text: Optional[str] = None,
-        *,
-        tokenizer: Any = None,
-        max_prompt_tokens: Optional[int] = None,
+        self, user_text: Optional[str] = None, *, tokenizer: Any = None, max_prompt_tokens: Optional[int] = None,
     ) -> str:
-        """Render the current conversation (plus optional ``user_text``) into a prompt."""
         if tokenizer is not None:
-            _, rendered, _, _ = self.prepare_prompt(
-                user_text, tokenizer, max_prompt_tokens=max_prompt_tokens
-            )
+            _, rendered, _, _ = self.prepare_prompt(user_text, tokenizer, max_prompt_tokens=max_prompt_tokens)
             return rendered
-        candidate = self._candidate_messages(user_text)
-        return render_conversation(
-            candidate,
-            enable_thinking=False,
-            add_generation_prompt=True,
-        )
+        if max_prompt_tokens is not None:
+            raise ValueError("tokenizer is required to enforce a prompt token budget")
+        with self._lock:
+            candidate = self._candidate_locked(user_text)
+        return render_conversation(candidate, enable_thinking=False, add_generation_prompt=True)
 
     def format_history(self) -> str:
-        """Render retained multi-turn history for human-readable ``/history`` output."""
-        if not self._messages:
+        messages = self.messages
+        if not messages:
             return "(对话历史为空)"
-        lines: list[str] = []
+        lines = []
         turn_idx = 0
-        for msg in self._messages:
+        for msg in messages:
             if msg.role == "user":
                 turn_idx += 1
                 lines.append(f"[{turn_idx}] 你: {msg.content}")
-            elif msg.role == "assistant":
-                lines.append(f"[{turn_idx}] 灵猫: {msg.content}")
             else:
-                lines.append(f"[{turn_idx}] {msg.role}: {msg.content}")
+                lines.append(f"[{turn_idx}] 灵猫: {msg.content}")
         return "\n".join(lines)
 
 
@@ -273,23 +331,26 @@ class ChatSession:
 # Lazy-torch layer
 # ---------------------------------------------------------------------------
 
-def _generated_suffix(out, prompt_ids: list[int], budget: int) -> list[int]:
-    all_ids = out[0].tolist()
-    if all_ids[:len(prompt_ids)] != prompt_ids or len(all_ids) - len(prompt_ids) > budget:
-        raise RuntimeError("generation output does not match the input prompt/token budget")
-    return all_ids[len(prompt_ids):]
-
-
-def _make_sampling_generator(torch_module, input_device, seed: int):
+@contextlib.contextmanager
+def _sampling_generator_scope(torch_module, input_device, seed: int):
+    """Local generator if supported; MPS fallback snapshots/restores its RNG."""
     try:
-        return make_generator(torch_module, input_device, seed)
+        generator = make_generator(torch_module, input_device, seed)
     except RuntimeError:
-        if is_mps_device(input_device):
-            mps = getattr(torch_module, "mps", None)
-            if mps is not None and callable(getattr(mps, "manual_seed", None)):
-                mps.manual_seed(seed)
-            return None
-        raise
+        if not is_mps_device(input_device):
+            raise
+        mps = getattr(torch_module, "mps", None)
+        if mps is None or not all(callable(getattr(mps, name, None))
+                                  for name in ("get_rng_state", "set_rng_state", "manual_seed")):
+            raise RuntimeError("MPS seeded sampling requires a generator or restorable MPS RNG state") from None
+        prior = mps.get_rng_state().clone()
+        try:
+            mps.manual_seed(seed)
+            yield None, "mps_global_rng_restored"
+        finally:
+            mps.set_rng_state(prior)
+    else:
+        yield generator, "device_generator" if generator is not None else "runtime_rng_scope"
 
 
 class ClassicalChatEngine:
@@ -306,6 +367,8 @@ class ClassicalChatEngine:
         precision: Optional[str] = None,
         max_history_turns: int = DEFAULT_MAX_HISTORY_TURNS,
         seed: Optional[int] = None,
+        _initial_prompt: Optional[str] = None,
+        _initial_max_new_tokens: Optional[int] = None,
     ) -> None:
         _validate_max_history_turns(max_history_turns)
         if seed is not None:
@@ -322,6 +385,15 @@ class ClassicalChatEngine:
 
         tokenizer = UnicodeCharTokenizer.from_file(tokenizer_path, target_vocab_size=spec.vocab_size)
         tokenizer_hash = tokenizer_data_report(tokenizer)["tokenizer_sha256"]
+        # A single-prompt CLI call must reject an impossible prompt before
+        # deserializing weights or allocating the production model.
+        if _initial_prompt is not None:
+            if type(_initial_max_new_tokens) is not int or not 0 < _initial_max_new_tokens < spec.max_position_embeddings:
+                raise ValueError("initial generation budget must leave model context for the prompt")
+            limit = spec.max_position_embeddings - _initial_max_new_tokens
+            ChatSession(max_context_tokens=spec.max_position_embeddings).prepare_prompt(
+                _initial_prompt, tokenizer, max_prompt_tokens=limit,
+            )
 
         _require_torch()
         from .model import InkcatForCausalLM
@@ -335,10 +407,13 @@ class ClassicalChatEngine:
         validate_weight_tensors(artifact.state, torch)
         tokenizer_verified = verify_tokenizer_hash(artifact.tokenizer_sha256, tokenizer_hash)
 
-        model = InkcatForCausalLM(spec).to(resolved_device)
-        validate_model_state(artifact.state, model.state_dict())
-        model.load_state_dict(artifact.state, strict=True)
-        artifact.check()
+        # Random CPU initialization is overwritten by checkpoint weights; it
+        # must not consume the embedding caller's global Python/CPU RNG.
+        with _CHAT_NUMERIC_LOCK, seeded_rng_scope(torch, "cpu", 0):
+            model = InkcatForCausalLM(spec).to(resolved_device)
+            validate_model_state(artifact.state, model.state_dict())
+            model.load_state_dict(artifact.state, strict=True)
+            artifact.check()
         artifact.state = {}  # release mapped source tensors after load_state_dict copy
         model.eval()
 
@@ -364,12 +439,15 @@ class ClassicalChatEngine:
             max_history_turns=max_history_turns,
             max_context_tokens=spec.max_position_embeddings,
         )
-        self._turn_counter = 0
+
+    @property
+    def _turn_counter(self) -> int:
+        # Compatibility for callers observing the default session counter.
+        return self.session.completed_turns
 
     def reset(self) -> None:
-        """Reset the default conversation session and sampling turn counter."""
+        """Reset the default conversation and its sampling turn counter."""
         self.session.reset()
-        self._turn_counter = 0
 
     def reply(
         self,
@@ -384,40 +462,58 @@ class ClassicalChatEngine:
         seed: Optional[int] = None,
     ) -> dict[str, Any]:
         """Generate one assistant reply, update session history, and return metrics."""
-        _validate_nonblank_text(user_text, "user_text")
-        validate_generation_options(
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            top_k=top_k,
-            top_p=top_p,
-            repetition_penalty=repetition_penalty,
-        )
-        temperature = float(temperature)
-        top_p = float(top_p)
-        repetition_penalty = float(repetition_penalty)
-
-        effective_seed = self.seed if seed is None else validate_seed(seed)
-        active_session = self.session if session is None else session
-        max_prompt_tokens = self.spec.max_position_embeddings - max_new_tokens
-        if max_prompt_tokens <= 0:
-            raise ValueError(
-                f"max_new_tokens ({max_new_tokens}) leaves no context for prompt in model context limit "
-                f"{self.spec.max_position_embeddings}"
+        # Model mode/cache and RNG scope are not concurrently reentrant.
+        with _CHAT_NUMERIC_LOCK:
+            _validate_nonblank_text(user_text, "user_text")
+            validate_generation_options(
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
             )
+            temperature = float(temperature)
+            top_p = float(top_p)
+            repetition_penalty = float(repetition_penalty)
 
-        _, _, prompt_ids, trimmed_history_turns = active_session.prepare_prompt(
-            user_text, self.tokenizer, max_prompt_tokens=max_prompt_tokens
-        )
-        input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=self.device)
+            effective_seed = self.seed if seed is None else validate_seed(seed)
+            active_session = self.session if session is None else session
+            if not isinstance(active_session, ChatSession):
+                raise TypeError("session must be a ChatSession")
+            context_limit = min(self.spec.max_position_embeddings,
+                                active_session.max_context_tokens or self.spec.max_position_embeddings)
+            max_prompt_tokens = context_limit - max_new_tokens
+            if max_prompt_tokens <= 0:
+                raise ValueError(f"max_new_tokens ({max_new_tokens}) leaves no context budget for prompt (limit {context_limit})")
 
-        t0 = time.perf_counter()
-        sampling_seed_hex: Optional[str] = None
-        with torch.no_grad(), autocast_context(torch, self.device, use_amp=self.use_amp):
-            if effective_seed is not None:
-                turn_seed = derive_seed(effective_seed, "chat-reply", self._turn_counter, prompt_ids)
-                sampling_seed_hex = f"{turn_seed:016x}"
-                with seeded_rng_scope(torch, self.device, turn_seed):
-                    gen = _make_sampling_generator(torch, input_ids.device, turn_seed)
+            prepared = active_session._prepare_reply(user_text, self.tokenizer, max_prompt_tokens=max_prompt_tokens)
+            prompt_ids = list(prepared.prompt_ids)
+            if any(tid >= self.spec.vocab_size for tid in prompt_ids):
+                raise ValueError("prompt token ID is outside model vocabulary")
+            input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=self.device)
+
+            t0 = time.perf_counter()
+            sampling_seed_hex: Optional[str] = None
+            sampling_generator_basis: Optional[str] = None
+            with torch.no_grad(), autocast_context(torch, self.device, use_amp=self.use_amp):
+                if effective_seed is not None:
+                    turn_seed = derive_seed(effective_seed, "chat-reply", prepared.turn_index, prompt_ids)
+                    sampling_seed_hex = f"{turn_seed:016x}"
+                    with seeded_rng_scope(torch, self.device, turn_seed), _sampling_generator_scope(
+                        torch, input_ids.device, turn_seed,
+                    ) as (gen, sampling_generator_basis):
+                        out = self.model.generate(
+                            input_ids,
+                            max_new_tokens=max_new_tokens,
+                            temperature=temperature,
+                            top_k=top_k,
+                            top_p=top_p,
+                            repetition_penalty=repetition_penalty,
+                            eos_token_id=self.tokenizer.eos_id,
+                            use_amp=self.use_amp,
+                            generator=gen,
+                        )
+                else:
                     out = self.model.generate(
                         input_ids,
                         max_new_tokens=max_new_tokens,
@@ -427,72 +523,62 @@ class ClassicalChatEngine:
                         repetition_penalty=repetition_penalty,
                         eos_token_id=self.tokenizer.eos_id,
                         use_amp=self.use_amp,
-                        generator=gen,
                     )
-            else:
-                out = self.model.generate(
-                    input_ids,
-                    max_new_tokens=max_new_tokens,
-                    temperature=temperature,
-                    top_k=top_k,
-                    top_p=top_p,
-                    repetition_penalty=repetition_penalty,
-                    eos_token_id=self.tokenizer.eos_id,
-                    use_amp=self.use_amp,
-                )
-        elapsed_s = max(time.perf_counter() - t0, 1e-9)
+            gen_ids = generated_suffix(out, prompt_ids, max_new_tokens, vocab_size=self.spec.vocab_size)
+            # Converting the generated row to host IDs synchronizes its actual work
+            # before stopping the timer (also on asynchronous accelerators).
+            elapsed_s = max(time.perf_counter() - t0, 1e-9)
+            token_metrics = generation_token_metrics(
+                gen_ids,
+                id_to_token=self.tokenizer.id_to_token,
+                special_ids=self.tokenizer.special_ids,
+                eos_id=self.tokenizer.eos_id,
+                unk_id=self.tokenizer.unk_id,
+            )
+            response = self.tokenizer.decode(gen_ids, skip_special=True)
+            text_metrics = compute_generation_metrics(response)
 
-        gen_ids = _generated_suffix(out, prompt_ids, max_new_tokens)
-        token_metrics = generation_token_metrics(
-            gen_ids,
-            id_to_token=self.tokenizer.id_to_token,
-            special_ids=self.tokenizer.special_ids,
-            eos_id=self.tokenizer.eos_id,
-            unk_id=self.tokenizer.unk_id,
-        )
-        response = self.tokenizer.decode(gen_ids, skip_special=True)
-        text_metrics = compute_generation_metrics(response)
-
-        active_session.record_turn(user_text, response)
-        self._turn_counter += 1
-
-        result: dict[str, Any] = {
-            **self.execution_info,
-            "preset": self.preset,
-            "checkpoint": self.checkpoint,
-            "checkpoint_step": self.checkpoint_step,
-            "checkpoint_format": self.checkpoint_format,
-            "checkpoint_identity_basis": self.checkpoint_identity_basis,
-            "checkpoint_origin_identity_basis": self.checkpoint_origin_identity_basis,
-            "checkpoint_origin_format": self.checkpoint_origin_format,
-            "checkpoint_tokenizer_sha256": self.checkpoint_tokenizer_sha256,
-            "tokenizer_sha256": self.tokenizer_sha256,
-            "tokenizer_verified": self.tokenizer_verified,
-            "prompt": user_text,
-            "reply": response,
-            "eos_stopped": token_metrics["eos_stopped"],
-            "metrics": {
-                **text_metrics,
-                **token_metrics,
-                "prompt_tokens": len(prompt_ids),
-                "trimmed_history_turns": trimmed_history_turns,
-                "history_turns": active_session.num_turns,
-                "elapsed_seconds": round(elapsed_s, 6),
-                "tokens_per_second": round(token_metrics["generated_tokens"] / elapsed_s, 4),
-            },
-            "generation": {
-                "max_new_tokens": max_new_tokens,
-                "temperature": temperature,
-                "top_k": top_k,
-                "top_p": top_p,
-                "repetition_penalty": repetition_penalty,
-                "seed": effective_seed,
-                "sampling_seed_basis": SAMPLING_SEED_BASIS if effective_seed is not None else None,
-                "sampling_seed_hex": sampling_seed_hex,
-            },
-            "quality_passed": False,
-        }
-        return result
+            result: dict[str, Any] = {
+                **self.execution_info,
+                "preset": self.preset,
+                "checkpoint": self.checkpoint,
+                "checkpoint_step": self.checkpoint_step,
+                "checkpoint_format": self.checkpoint_format,
+                "checkpoint_identity_basis": self.checkpoint_identity_basis,
+                "checkpoint_origin_identity_basis": self.checkpoint_origin_identity_basis,
+                "checkpoint_origin_format": self.checkpoint_origin_format,
+                "checkpoint_tokenizer_sha256": self.checkpoint_tokenizer_sha256,
+                "tokenizer_sha256": self.tokenizer_sha256,
+                "tokenizer_verified": self.tokenizer_verified,
+                "prompt": user_text,
+                "reply": response,
+                "eos_stopped": token_metrics["eos_stopped"],
+                "metrics": {
+                    **text_metrics,
+                    **token_metrics,
+                    "prompt_tokens": len(prompt_ids),
+                    "trimmed_history_turns": prepared.trimmed_history_turns,
+                    "context_history_turns": prepared.context_history_turns,
+                    "session_context_limit": context_limit,
+                    "session_turn_index": prepared.turn_index,
+                    "elapsed_seconds": round(elapsed_s, 6),
+                    "tokens_per_second": round(token_metrics["generated_tokens"] / elapsed_s, 4),
+                },
+                "generation": {
+                    "max_new_tokens": max_new_tokens,
+                    "temperature": temperature,
+                    "top_k": top_k,
+                    "top_p": top_p,
+                    "repetition_penalty": repetition_penalty,
+                    "seed": effective_seed,
+                    "sampling_seed_basis": SAMPLING_SEED_BASIS if effective_seed is not None else None,
+                    "sampling_seed_hex": sampling_seed_hex,
+                    "sampling_generator_basis": sampling_generator_basis,
+                },
+                "quality_passed": False,
+            }
+            result["metrics"]["history_turns"] = active_session._commit_reply(prepared, response)
+            return result
 
 
 # ---------------------------------------------------------------------------
@@ -604,6 +690,14 @@ def run_chat_repl(
                 repetition_penalty=repetition_penalty,
                 seed=seed,
             )
+        except KeyboardInterrupt:
+            if as_json:
+                out.write(json.dumps({"event": "cancelled", "history_turns": active_session.num_turns},
+                                     ensure_ascii=False, allow_nan=False) + "\n")
+            else:
+                out.write("\n本次生成已取消。\n")
+            out.flush()
+            continue
         except ValueError as exc:
             if as_json:
                 out.write(json.dumps({"event": "error", "error": str(exc)}, ensure_ascii=False, allow_nan=False) + "\n")
@@ -649,6 +743,10 @@ def run_chat(
         top_p=top_p,
         repetition_penalty=repetition_penalty,
     )
+    if preset not in MODEL_PRESETS:
+        raise ValueError(f"unknown model preset: {preset!r}")
+    if max_new_tokens >= MODEL_PRESETS[preset].max_position_embeddings:
+        raise ValueError("max_new_tokens leaves no model context budget for the prompt")
     if prompt is not None:
         _validate_nonblank_text(prompt, "--prompt")
     if seed is not None:
@@ -662,6 +760,8 @@ def run_chat(
         precision=precision,
         max_history_turns=max_history_turns,
         seed=seed,
+        _initial_prompt=prompt,
+        _initial_max_new_tokens=max_new_tokens,
     )
     out = output_stream if output_stream is not None else sys.stdout
     if prompt is not None:

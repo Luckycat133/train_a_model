@@ -65,13 +65,18 @@ def resolve_compute_precision(precision, device: str) -> str:
 
 def autocast_context(torch_module, device, *, use_amp: bool):
     """Explicitly enable CUDA AMP or disable ambient autocast in FP32 mode."""
-    device_type = "cuda" if is_cuda_device(device) else "cpu"
+    device_type = "cuda" if is_cuda_device(device) else ("mps" if is_mps_device(device) else "cpu")
     if use_amp and device_type != "cuda":
         raise ValueError("FP16 AMP requires CUDA")
     factory = getattr(torch_module, "autocast", None)
     if factory is None:
         factory = getattr(getattr(torch_module, "amp", None), "autocast", None)
     if factory is not None:
+        if device_type == "mps":
+            mode = getattr(getattr(torch_module, "amp", None), "autocast_mode", None)
+            available = getattr(mode, "is_autocast_available", None)
+            if callable(available) and not available("mps"):
+                return contextlib.nullcontext()
         if use_amp:
             return factory(device_type, dtype=torch_module.float16, enabled=True)
         return factory(device_type, enabled=False)

@@ -52,6 +52,12 @@
 - Runner 在模型分配前检查 v1 完整封装、step/阶段/模型/optimizer 声明、命名模型形状、saved update settings、seed、训练数据 fingerprint、游标/目标 ledger、全部已知词表声明及 RNG 格式；仅读取一次 artifact，把同一已检快照传给 trainer。Live 阶段仍严格核对实际参数组/状态形状、模型值/目标 dtype、optimizer/scaler 及 RNG，防止对不同模型误恢复。源文件变化在加载、进入/完成 state 应用边界检查；若已发生部分应用，trainer 保持阻断。旧合法缺失字段的兼容与警告不变。
 - Private mmap 是写时复制，不代表外部原地改写后的不可变内容。恢复后仅复制实际 optimizer 仍引用的 CPU 源 storage，已转入 CUDA 的大矩无需再复制；共享 backing storage 的 view 保持同一新 storage。在真实 CPU 小型回归中，旧映射直用会让外部改写的 moment 变为 999，解除别名后原值不变。小型 48 MiB 三 storage 文件只读 metadata 的 Linux RSS 增量，eager 为 50,832 KiB、mmap 为 1,668 KiB（非完整恢复峰值或 CUDA/Drive 性能结果）。保存不显式构造整模型 CPU 副本，交给 Torch ZIP 按 storage 序列化；实际 GPU→CPU 传输/峰值尚未实测。快照不是防恶意并发或底层文件系统错误的事务/hash 保证，禁止读取中原地覆盖，跨 VM 仍须唯一 writer。
 
+### 本地古文聊天会话与生成边界（`chat_cli.py`）
+
+- `ChatSession` 的内部历史只含文本 user/assistant；所有暴露的 Message 对象独立复制，拒绝正文保留控制 token（包括普通字符生成后拼成保留标记）及不同的 pending user，空/已完成历史不伪造无 user 的 assistant prompt。单轮 prepare 由模型与 session context 较小上限扣除 generation budget，按完整最旧轮裁剪，保留用户 history 上限内的数据。prepare 捕获 revision 与本 session 的绝对已完成轮数；只有同一 revision 的合法完整回复才能提交，reset/并发改历史导致旧回复明确拒绝。
+- 固定 seed 仍使用原 SHA 派生口径，但轮数来自当前 session 而非 engine 全局；stateless 也独立累计，session.reset 清零。聊天引擎加串行数值/RNG scope（不声称隔离任意外部 Torch 线程），checkpoint 模型 CPU 初始化不消耗调用者 RNG。MPS FP32 autocast 指向 MPS（无支持时无需禁用），本地 generator 不支持时先 snapshot MPS RNG，再 seeded sampling，成功/异常均恢复；缺状态恢复 API 明确拒绝。只做 CPU 真数值与合成 MPS 路由/状态调用验证，未运行 Mac。
+- `chat` 单轮 CLI 在加载完整模型前核对生成预算及实际可见 prompt token 数。chat、eval-chat、训练固定样本共用 `generated_suffix`，核对单行 shape、整数 ID、完整原 prompt、模型 vocab 范围及至少一个生成 token/预算；合法未映射的词表 ID 仍计未知，不把无效输出伪装成文学质量。chat 计时包含生成结果读回 host 后的设备同步；REPL 生成中 Ctrl-C 取消本轮，输入阶段退出。所有离线报告 `quality_passed=false`。
+
 ### Zero-FUSE 同步生命周期（`colab_sync.py`）
 
 - `SyncBackend` 仍是调用者注入的纯标准库协议，无内置云端鉴权/网络访问。状态 JSON 及 checkpoint 均先用受控临时文件复制，校验源 lstat/fstat regular、非空、dev/ino/size/mtime/ctime 与实际写入字节，支持时以 O_NOFOLLOW/O_NONBLOCK 防 symlink/FIFO 替换。复制过程中察觉修改/删除时不上传，下次重试；复制结束后 live 原文件即使被正常 prune/replace，backend 仍读同一快照。status dedup 按路径、远端名及完整文件身份，不只 mtime/size。后台快照临时文件不进入候选 checkpoint 编号。

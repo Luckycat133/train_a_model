@@ -73,6 +73,10 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 
 `generate` 的 prefill 只计算最后一个位置的 final norm 和 LM head logits（公开 `forward` 默认仍返回所有位置；可用 `logits_to_keep=N` 请求尾部 N 个位置），不减少完整 prompt 的 Transformer/KV 计算。6:1 GQA 公共缓存实际只占 K/V 自身 storage，不再让 V view 持有整个 fused QKV；原生生成使用会话内压缩 KV buffer，容量按需几何扩展且受 prompt + generation budget 限制，避免每个 token 重拷全缓存。生成结果一次分配，重复惩罚增量维护 seen-token mask，已结束行停止采样；混合子模块 train/eval 状态在成功/异常后逐个恢复。旧 forward override 与公共 tuple cache 保留兼容。真实 CPU 小张量已验证 logits、缓存、固定种子抽样等价与实际 storage 缩减；尚非 T4 峰值显存、速度或文学质量实测。
 
+## 本地古文聊天 CLI
+
+`python -m inkcat.chat_cli --checkpoint model_fp16.pt --tokenizer-path vocab.json --device auto`（或 `python -m inkcat.colab_runner chat ...`）可开启本地 REPL；用 `--prompt "春風何處？"` 单轮输出，`--json` 输出结构化诊断。支持 `/history`、`/reset`、`/quit`，输入阶段 Ctrl-C 退出、生成阶段取消本轮。历史仅保存纯文本 user/assistant，拒绝正文保留控制标记及不一致的 pending user；一次生成核对 prompt/单行整数 ID/词表范围/正预算后才提交，重置或历史改变期间的旧回复不覆盖新会话。每个 session 单独累计 seed turn index，`/reset` 可复现固定 seed 首轮；上下文按模型与 session 较小上限扣除生成预算，仅按完整旧轮裁剪本次 prompt，不丢弃尚在 history 上限内的记录。CPU/CUDA/MPS 设备路由显式；MPS 固定 FP32，若设备 generator 不支持则仅在可保存恢复 MPS RNG 时做 seeded fallback。MPS 调用路径仅合成测试，未作 Mac/GPU 实测；所有生成诊断仍 `quality_passed=false`。
+
 ## 会话进度与恢复
 
 训练选项、输出路径和数据在模型分配前校验。有效请求若在设备/模型/优化器等 setup 阶段失败，状态 JSON 明示 `phase`、失败原因和未验证的 checkpoint candidate，不沿用上次 completed；非法数据、seed 或恢复身份不符仍拒绝且不覆盖旧状态。`step`、`window_cursor` 与 `tokens_seen` 仅在成功且核对过目标数的完整累积窗口一起推进；`observed_trainer_step` 单列实际观察的内部步数，`checkpoint_step` 单列已保存步数。新 checkpoint 记录当前会话 segment ledger，校验数据游标、实际监督 target 数及 saved batch/accum；兼容合法旧游标并标明验证范围。`outcome` 区分目标完成、已在目标及无更新请求。
