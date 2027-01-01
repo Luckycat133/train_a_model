@@ -39,6 +39,7 @@ except Exception:  # torch not installed
     _HAS_TORCH = False
 
 from .artifact_io import read_torch_artifact
+from .chat_cli import add_chat_arguments, run_chat
 from .chat_template import Message, render_conversation
 from .checkpoints import (
     checkpoint_candidates, checkpoint_filename_step, resume_progress, validate_model_state,
@@ -1858,6 +1859,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--device", default="auto")
     p_eval.add_argument("--precision", choices=("auto", "fp16", "fp32"), default="auto")
 
+    p_chat = sub.add_parser("chat", help="Interactive or single-prompt local Classical Chinese chat")
+    add_chat_arguments(p_chat)
+
     p_exp = sub.add_parser("export-fp16", help="Export FP16 model weights from a checkpoint")
     p_exp.add_argument("--checkpoint", required=True)
     p_exp.add_argument("--output", required=True)
@@ -2030,6 +2034,24 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
             if not args.output:
                 print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
+            return 0
+        if command == "chat":
+            run_chat(
+                checkpoint=args.checkpoint,
+                tokenizer_path=args.tokenizer_path,
+                preset=args.preset,
+                prompt=args.prompt,
+                max_new_tokens=args.max_new_tokens,
+                temperature=args.temperature,
+                top_k=args.top_k,
+                top_p=args.top_p,
+                repetition_penalty=args.repetition_penalty,
+                max_history_turns=args.max_history_turns,
+                seed=args.seed,
+                device=args.device,
+                precision=args.precision,
+                as_json=args.as_json,
+            )
             return 0
         if command == "verify-export":
             result = verify_fp16_sidecar(args.weights, args.config)

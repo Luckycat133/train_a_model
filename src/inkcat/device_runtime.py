@@ -11,18 +11,36 @@ def is_cuda_device(device) -> bool:
     return bool(_CUDA_RE.fullmatch(str(device)))
 
 
-def resolve_device(device, torch_module) -> str:
-    """Pin an explicit CUDA index once; never silently downgrade explicit CUDA."""
+def is_mps_device(device) -> bool:
+    return str(device) in ("mps", "mps:0")
+
+
+def _mps_is_available(torch_module) -> bool:
+    backends = getattr(torch_module, "backends", None)
+    mps = getattr(backends, "mps", None)
+    return bool(mps is not None and callable(getattr(mps, "is_available", None)) and mps.is_available())
+
+
+def resolve_device(device, torch_module, *, allow_mps: bool = False) -> str:
+    """Pin an explicit accelerator once; never silently downgrade explicit CUDA/MPS."""
     requested = str(device)
     if requested in ("cpu", "cpu:0"):
         return "cpu"
     if requested == "auto":
-        if torch_module is None or not torch_module.cuda.is_available():
+        if torch_module is not None and torch_module.cuda.is_available():
+            requested = "cuda"
+        elif allow_mps and torch_module is not None and _mps_is_available(torch_module):
+            return "mps"
+        else:
             return "cpu"
-        requested = "cuda"
+    if allow_mps and is_mps_device(requested):
+        if torch_module is None or not _mps_is_available(torch_module):
+            raise RuntimeError(f"MPS device {requested!r} requested but MPS is unavailable")
+        return "mps"
     match = _CUDA_RE.fullmatch(requested)
     if match is None:
-        raise ValueError(f"unsupported device {requested!r}; use auto, cpu, cuda or cuda:N")
+        supported = "auto, cpu, mps, cuda or cuda:N" if allow_mps else "auto, cpu, cuda or cuda:N"
+        raise ValueError(f"unsupported device {requested!r}; use {supported}")
     if torch_module is None or not torch_module.cuda.is_available():
         raise RuntimeError(f"CUDA device {requested!r} requested but CUDA is unavailable")
     index = int(match.group(1)) if match.group(1) is not None else torch_module.cuda.current_device()
@@ -32,13 +50,15 @@ def resolve_device(device, torch_module) -> str:
 
 
 def resolve_compute_precision(precision, device: str) -> str:
-    """FP16 autocast on CUDA by default, explicit no-autocast FP32 on CPU."""
+    """FP16 autocast on CUDA by default, explicit no-autocast FP32 on CPU/MPS."""
     cuda = is_cuda_device(device)
     if precision is None or precision == "auto":
         return "fp16" if cuda else "fp32"
     if precision not in ("fp16", "fp32"):
         raise ValueError(f"unsupported runtime precision {precision!r}; use fp16 or fp32")
     if precision == "fp16" and not cuda:
+        if is_mps_device(device):
+            raise ValueError("fp16 autocast is unsupported by the current MPS runner; use fp32")
         raise ValueError("fp16 autocast is unsupported by the current CPU runner; use fp32")
     return precision
 
@@ -64,10 +84,11 @@ def autocast_context(torch_module, device, *, use_amp: bool):
 
 def runtime_metadata(torch_module, device: str, precision: str) -> dict:
     cuda = is_cuda_device(device)
+    mps = is_mps_device(device)
     return {
-        "device": device, "device_type": "cuda" if cuda else "cpu",
-        "device_index": int(device.split(":", 1)[1]) if cuda else None,
-        "gpu_name": torch_module.cuda.get_device_name(device) if cuda else "cpu",
+        "device": device, "device_type": "cuda" if cuda else ("mps" if mps else "cpu"),
+        "device_index": int(device.split(":", 1)[1]) if cuda else (0 if mps else None),
+        "gpu_name": torch_module.cuda.get_device_name(device) if cuda else ("mps" if mps else "cpu"),
         "compute_capability": list(torch_module.cuda.get_device_capability(device)) if cuda else None,
         "device_total_memory_mb": torch_module.cuda.get_device_properties(device).total_memory / (1024 ** 2) if cuda else None,
         "precision": precision, "compute_precision": precision,
