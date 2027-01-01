@@ -23,6 +23,7 @@
 - **Zero-FUSE 同步安全与生命周期**：status/ckpt 统一身份快照、拒绝 symlink/跨训练根轮换、可观测清理及待重试旧 ID，慢 I/O 不阻塞状态观察，同一 worker 单次最终 flush 且 stop timeout 有界；纯本地 fake backend 回归。
 - **本地古文聊天会话契约**：文本保留标记校验、Message 防御性复制、session 独立 seed/预算与 revision 提交，模型加载前 prompt 预检，chat/eval/样本共享生成输出校验；CPU/MPS RNG 与 FP32 路由、生成取消边界回归（MPS 仅合成）。
 - **Web Playground / 并行初始化合并**：恢复 pretrain weights-only init CLI 与完整 provenance，保留 R22 生成校验；同源/Host/HTTP framing 安全、严格 JSON、浏览器独立有界会话、草稿/错误边界、runner serve 别名。
+- **多轮 SFT 模板、目标与切分契约**：统一 Unicode/legacy 模板和掩码，防止半截控制标记吞 EOS，拒绝结构化 payload 注入及文本 JSONL 静默丢附件；全轮监督按实际可见前缀/监督段检查 train/val 泄漏，新增有效正文/未知/仅 EOS 诊断，eval 支持 system 历史及严格文本 JSON，正常旧特征与恢复指纹保持一致。
 - **双轨 CI 验证**：纯标准库 76 项回归在 Python 3.9/3.11/3.12 全绿；新增 `.github/workflows/ci.yml` `torch-cpu-kernels` 作业，在真实 PyTorch CPU 上验证分块 CE 梯度等价、融合算子前反向、KV Cache 一致性、Adafactor 与原子检查点恢复（恒保 `quality_passed=false`）。
 
 ## [inkcat-v0.1] - 2026-12-29（归档发布 · 基于 `v0.10.38`）

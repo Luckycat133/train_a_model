@@ -1,15 +1,15 @@
 """Pure-standard-library evaluation, aggregation and report guardrails."""
 from __future__ import annotations
 
-import json
 import math
-import re
 import unicodedata
 from pathlib import Path
 from typing import Iterable, Optional
 
-_CONTROL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
-_DIALOGUE_ROLES = frozenset({"user", "assistant", "tool_response"})
+from .chat_template import CONTROL_TOKEN_RE
+from .data import parse_strict_json
+
+_DIALOGUE_ROLES = frozenset({"system", "user", "assistant", "tool_response"})
 
 
 def reject_report_input_alias(output: Optional[Path | str], *inputs: Optional[Path | str]) -> None:
@@ -235,6 +235,9 @@ def _panel_row(row) -> dict:
             content = message.get("content")
             if not isinstance(content, str):
                 raise ValueError(f"message {index} content must be a string")
+            for field in ("images", "tool_calls"):
+                if message.get(field) not in (None, []):
+                    raise ValueError(f"message {index} {field} are unsupported in text-only evaluation")
             messages.append({"role": role, "content": content})
         # A held-out SFT row's final assistant message is a reference answer,
         # not part of the prompt. Earlier assistant replies are real history.
@@ -246,7 +249,11 @@ def _panel_row(row) -> dict:
     if not prompt.strip():
         raise ValueError("prompt must be a nonblank string")
     for index, message in enumerate(messages, 1):
-        if _CONTROL_TOKEN_RE.search(message["content"]):
+        try:
+            message["content"].encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"message {index} content must contain valid Unicode") from exc
+        if CONTROL_TOKEN_RE.search(message["content"]):
             raise ValueError(f"message {index} content contains a control token")
     return {"category": category, "prompt": prompt, "messages": messages}
 
@@ -261,7 +268,7 @@ def load_evaluation_panel(path: Optional[Path | str], default: Iterable[dict]) -
             if not line.strip():
                 continue
             try:
-                panel.append(_panel_row(json.loads(line)))
+                panel.append(_panel_row(parse_strict_json(line)))
             except ValueError as exc:
                 raise ValueError(f"{path}:{lineno}: {exc}") from exc
     if not panel:

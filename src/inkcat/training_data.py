@@ -7,28 +7,20 @@ import hashlib
 import json
 import os
 import random
-import re
 import stat
 import sys
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .chat_template import SPECIAL_TOKENS, Message, render_conversation
+from .chat_template import CONTROL_TOKEN_RE, SPECIAL_TOKENS, Message, render_message_parts
 from .data import parse_strict_json
 
 DEFAULT_SEED = 20261230
 
-_SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
 # Actual conversation turns only; keep system and legacy tool-response roles
 # as masked context. BOS/EOS, modality, thinking and tool-call delimiters are not roles.
 _SFT_MESSAGE_ROLES = frozenset({"system", "user", "assistant", "tool_response"})
-_SFT_ROLE_TOKENS: dict[str, str] = {
-    "system": "<|system|>",
-    "user": SPECIAL_TOKENS["user"],
-    "assistant": SPECIAL_TOKENS["assistant"],
-    "tool_response": SPECIAL_TOKENS["tool_response"],
-}
 
 
 def _validate_sft_messages(messages: list[Message], max_len: int) -> None:
@@ -39,24 +31,84 @@ def _validate_sft_messages(messages: list[Message], max_len: int) -> None:
             raise ValueError(f"message {index} has unsupported role {message.role!r}")
         if not isinstance(message.content, str):
             raise ValueError(f"message {index} content must be a string")
-        if _SPECIAL_TOKEN_RE.search(message.content):
+        try:
+            message.content.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"message {index} content must contain valid Unicode") from exc
+        if CONTROL_TOKEN_RE.search(message.content):
             raise ValueError(f"message {index} content must not contain a control token")
+        if message.images:
+            raise ValueError(f"message {index} images are unsupported in text-only SFT")
 
 
-def _render_message_body(message: Message) -> str:
-    if not message.tool_calls:
-        return message.content
-    parts = [message.content]
-    for call in message.tool_calls:
-        parts.append(
-            f"{SPECIAL_TOKENS['tool_call']}"
-            + json.dumps(
-                {"name": call.name, "arguments": call.arguments},
-                ensure_ascii=False,
-            )
-            + f"{SPECIAL_TOKENS['tool_call_end']}"
-        )
-    return "".join(parts)
+def _encode_sft(
+    messages: list[Message],
+    encode: Callable[[str], list[int]],
+    *,
+    max_len: int,
+    include_truncation: bool,
+    supervise_all_turns: bool,
+) -> dict[str, Any]:
+    """Single template/masking boundary for both native text encoders.
+
+    Template markers are atomic in both encoders. Flush masked text at the
+    assistant header, supervise exactly its body/EOS, and mask separators.
+    Accumulate masked pieces so the historical whole-text whitespace and NFC
+    tokenization remain unchanged.
+    """
+    _validate_sft_messages(messages, max_len)
+    ids: list[int] = []
+    labels: list[int] = []
+    masked_parts = [SPECIAL_TOKENS["bos"]]
+
+    def flush_masked() -> None:
+        if masked_parts:
+            chunk_ids = encode("".join(masked_parts))
+            ids.extend(chunk_ids)
+            labels.extend([-100] * len(chunk_ids))
+            masked_parts.clear()
+
+    last_index = len(messages) - 1
+    for idx, message in enumerate(messages):
+        try:
+            header, body, eos = render_message_parts(message, strict_sft=True)
+        except ValueError as exc:
+            raise ValueError(f"message {idx + 1}: {exc}") from exc
+        masked_parts.append(header)
+        if message.role == "assistant" and (supervise_all_turns or idx == last_index):
+            flush_masked()
+            reply_ids = encode(body + eos)
+            ids.extend(reply_ids)
+            labels.extend(reply_ids)
+        else:
+            masked_parts.extend((body, eos))
+        if idx != last_index:
+            masked_parts.append("\n")
+    flush_masked()
+
+    if labels:
+        labels[0] = -100
+    original_len = len(ids)
+    original_targets = sum(t != -100 for t in labels)
+    if original_len > max_len:
+        ids = ids[-max_len:]
+        labels = labels[-max_len:]
+    # A shifted loss never predicts the first retained input token.
+    if labels:
+        labels[0] = -100
+    num_trained_tokens = sum(t != -100 for t in labels)
+    result: dict[str, Any] = {
+        "input_ids": ids,
+        "labels": labels,
+        "prompt_len": next((i for i, t in enumerate(labels) if t != -100), len(ids)),
+        "num_trained_tokens": num_trained_tokens,
+    }
+    if include_truncation:
+        result["truncation"] = {
+            "dropped_input_tokens": original_len - len(ids),
+            "dropped_supervised_targets": original_targets - num_trained_tokens,
+        }
+    return result
 
 
 def encode_final_reply(
@@ -66,42 +118,11 @@ def encode_final_reply(
     max_len: int,
     include_truncation: bool = False,
 ) -> dict[str, Any]:
-    """Shared Classical Chat masking for both the legacy and Unicode encoders.
-
-    Only a terminal assistant turn is a target; earlier turns form its prompt.
-    The generation prefix, not markup found inside text, determines that
-    boundary. Omit the template separator *after* the final EOS, since decoding
-    stops at EOS and that newline would consume a real answer slot.
-    """
-    _validate_sft_messages(messages, max_len)
-    rendered = render_conversation(messages, enable_thinking=False).removesuffix("\n")
-    ids = encode(rendered)
-    prompt_len = len(ids)
-    if messages and messages[-1].role == "assistant":
-        prefix = render_conversation(messages[:-1], enable_thinking=False, add_generation_prompt=True)
-        prompt_len = len(encode(prefix))
-    original_len = len(ids)
-    original_targets = original_len - max(prompt_len, min(1, original_len))
-    if len(ids) > max_len:
-        trim = len(ids) - max_len
-        ids = ids[trim:]
-        prompt_len = max(0, prompt_len - trim)
-    # The model shifts labels by one; the first retained token is context
-    # even if left-truncation removed the entire original prompt.
-    prompt_len = max(prompt_len, min(1, len(ids)))
-    labels = [-100] * prompt_len + ids[prompt_len:]
-    result: dict[str, Any] = {
-        "input_ids": ids,
-        "labels": labels,
-        "prompt_len": prompt_len,
-        "num_trained_tokens": sum(1 for t in labels if t != -100),
-    }
-    if include_truncation:
-        result["truncation"] = {
-            "dropped_input_tokens": original_len - len(ids),
-            "dropped_supervised_targets": original_targets - result["num_trained_tokens"],
-        }
-    return result
+    """Supervise only a terminal assistant body and EOS (legacy default)."""
+    return _encode_sft(
+        messages, encode, max_len=max_len, include_truncation=include_truncation,
+        supervise_all_turns=False,
+    )
 
 
 def encode_multi_turn_chat(
@@ -111,72 +132,11 @@ def encode_multi_turn_chat(
     max_len: int = 1024,
     include_truncation: bool = False,
 ) -> dict[str, Any]:
-    """Encode multi-turn chat supervising every assistant reply and its trailing EOS.
-
-    Every ``<|bos|>``, ``<|system|>``, ``<|user|>``, ``<|tool_response|>``, and
-    ``<|assistant|>`` header token, all non-assistant turn bodies/EOS markers,
-    and inter-turn template newlines are masked with ``-100``. Each assistant
-    turn's content (plus any rendered tool calls) and its trailing ``<|eos|>``
-    are supervised. Left-truncation preserves exact alignment and masks index 0
-    for next-token shift parity.
-    """
-    _validate_sft_messages(messages, max_len)
-    ids: list[int] = []
-    labels: list[int] = []
-    masked_parts: list[str] = [SPECIAL_TOKENS["bos"]]
-    eos_token = SPECIAL_TOKENS["eos"]
-
-    def flush_masked() -> None:
-        if not masked_parts:
-            return
-        chunk_ids = encode_fn("".join(masked_parts))
-        ids.extend(chunk_ids)
-        labels.extend([-100] * len(chunk_ids))
-        masked_parts.clear()
-
-    last_index = len(messages) - 1
-    for idx, message in enumerate(messages):
-        role_token = _SFT_ROLE_TOKENS[message.role]
-        body = _render_message_body(message)
-        trailing_nl = "" if idx == last_index else "\n"
-        if message.role == "assistant":
-            masked_parts.append(f"\n{role_token}")
-            flush_masked()
-            reply_ids = encode_fn(f"{body}{eos_token}")
-            ids.extend(reply_ids)
-            labels.extend(reply_ids)
-            if trailing_nl:
-                masked_parts.append(trailing_nl)
-        else:
-            masked_parts.append(f"\n{role_token}{body}{eos_token}{trailing_nl}")
-    flush_masked()
-
-    if labels:
-        labels[0] = -100
-    original_len = len(ids)
-    original_targets = sum(1 for t in labels if t != -100)
-    if len(ids) > max_len:
-        trim = len(ids) - max_len
-        ids = ids[trim:]
-        labels = labels[trim:]
-    # The model shifts labels by one; the first retained token is context
-    # even if left-truncation sliced into an assistant turn.
-    if labels:
-        labels[0] = -100
-    num_trained_tokens = sum(1 for t in labels if t != -100)
-    prompt_len = next((i for i, t in enumerate(labels) if t != -100), len(ids))
-    result: dict[str, Any] = {
-        "input_ids": ids,
-        "labels": labels,
-        "prompt_len": prompt_len,
-        "num_trained_tokens": num_trained_tokens,
-    }
-    if include_truncation:
-        result["truncation"] = {
-            "dropped_input_tokens": original_len - len(ids),
-            "dropped_supervised_targets": original_targets - num_trained_tokens,
-        }
-    return result
+    """Supervise every assistant body and EOS, never its header/separator."""
+    return _encode_sft(
+        messages, encode_fn, max_len=max_len, include_truncation=include_truncation,
+        supervise_all_turns=True,
+    )
 
 
 class _FileSnapshot:
@@ -376,6 +336,45 @@ def _feature_bytes(feature: dict) -> bytes:
     return json.dumps([feature["input_ids"], feature["labels"]], separators=(",", ":")).encode()
 
 
+def _supervised_span_keys(feature: dict):
+    """Fingerprint each contiguous target span with its actual causal prefix.
+
+    Hash each input token at most once per feature. The absolute span indices
+    bind which prefix positions contributed to the loss; earlier labels do
+    not affect model-visible context. Hashes are in-memory only.
+    """
+    ids = array.array("Q", feature["input_ids"])
+    raw = ids.tobytes()
+    width = ids.itemsize
+    labels = feature["labels"]
+    digest = hashlib.sha256()
+    previous_end = 0
+    index = 0
+    while index < len(labels):
+        if labels[index] == -100:
+            index += 1
+            continue
+        start = index
+        while index < len(labels) and labels[index] != -100:
+            index += 1
+        digest.update(raw[previous_end * width:index * width])
+        previous_end = index
+        yield (start, index, digest.digest())
+
+
+def _supervised_span_index(partition: "SFTPartition") -> dict:
+    """Build an exact collision-verified index, retaining feature references."""
+    spans: dict = {}
+    for line, feature in partition.index.values():
+        for key in _supervised_span_keys(feature):
+            end = key[1]
+            bucket = spans.setdefault(key, [])
+            prefix = feature["input_ids"][:end]
+            if not any(other["input_ids"][:end] == prefix for _, other in bucket):
+                bucket.append((line, feature))
+    return spans
+
+
 class SFTPartition:
     def __init__(self, path: Path | str):
         self.path = Path(path)
@@ -399,7 +398,15 @@ def load_sft_partition(path: Path | str, tokenizer, seq_len: int, *, limit: Opti
     source_sha = hashlib.sha256()
     feature_sha = hashlib.sha256()
     seen: set[bytes] = set()
+    # Final-only mode already compares the only supervised span plus its full
+    # prefix via the existing whole-feature fingerprint. Multi-turn mode
+    # additionally compares earlier assistant spans, including against a
+    # short row ending at that reply.
+    forbidden_spans = (
+        _supervised_span_index(forbidden) if forbidden is not None and supervise_all_turns else {}
+    )
     count = duplicates = targets = unknown_targets = unknown_content = lineno = 0
+    content_targets = unknown_content_targets = effective_all_unknown = eos_only = 0
     truncated_examples = dropped_input = dropped_targets = selected_targets = 0
     with snapshot.open() as handle:
         for chunk in handle:
@@ -422,8 +429,20 @@ def load_sft_partition(path: Path | str, tokenizer, seq_len: int, *, limit: Opti
                             raise ValueError(f"message {index} must have a string role")
                         if not isinstance(message.get("content"), str):
                             raise ValueError(f"message {index} content must be a string")
-                        message["content"].encode("utf-8")  # reject unpaired JSON surrogate escapes
+                        for field in ("images", "tool_calls"):
+                            if message.get(field) not in (None, []):
+                                raise ValueError(
+                                    f"message {index} {field} are unsupported in text-only SFT JSONL"
+                                )
                         messages.append(Message(role=message["role"], content=message["content"]))
+                    if messages[-1].role != "assistant":
+                        raise ValueError("expected a final assistant reply")
+                    if not messages[-1].content.strip():
+                        raise ValueError("final assistant reply must be nonblank")
+                    if supervise_all_turns:
+                        for idx, msg in enumerate(messages[:-1], 1):
+                            if msg.role == "assistant" and not msg.content.strip():
+                                raise ValueError(f"assistant message {idx} must be nonblank")
                     if supervise_all_turns:
                         feature = tokenizer.encode_chat(
                             messages,
@@ -434,14 +453,6 @@ def load_sft_partition(path: Path | str, tokenizer, seq_len: int, *, limit: Opti
                     else:
                         feature = tokenizer.encode_chat(messages, max_len=seq_len, include_truncation=True)
                     truncation = feature.pop("truncation")
-                    if messages[-1].role != "assistant":
-                        raise ValueError("expected a final assistant reply")
-                    if not messages[-1].content.strip():
-                        raise ValueError("final assistant reply must be nonblank")
-                    if supervise_all_turns:
-                        for idx, msg in enumerate(messages[:-1], 1):
-                            if msg.role == "assistant" and not msg.content.strip():
-                                raise ValueError(f"assistant message {idx} must be nonblank")
                     if feature["num_trained_tokens"] == 0:
                         raise ValueError("no supervised next-token targets")
                     encoded = _feature_bytes(feature)
@@ -450,6 +461,15 @@ def load_sft_partition(path: Path | str, tokenizer, seq_len: int, *, limit: Opti
                         train_line, train_feature = forbidden.index[fingerprint]
                         if _feature_bytes(train_feature) == encoded:
                             raise ValueError(f"exact encoded train/validation overlap with {forbidden.path}:{train_line}")
+                    if forbidden is not None and forbidden_spans:
+                        for key in _supervised_span_keys(feature):
+                            end = key[1]
+                            for train_line, train_feature in forbidden_spans.get(key, ()):
+                                if train_feature["input_ids"][:end] == feature["input_ids"][:end]:
+                                    raise ValueError(
+                                        "exact supervised span train/validation overlap with "
+                                        f"{forbidden.path}:{train_line} (target positions {key[0]}:{end})"
+                                    )
                 except (ValueError, KeyError) as exc:
                     raise ValueError(f"{partition.path}:{lineno}: {exc}") from exc
                 feature_sha.update(encoded)
@@ -465,6 +485,17 @@ def load_sft_partition(path: Path | str, tokenizer, seq_len: int, *, limit: Opti
                 labels = feature["labels"][1:]
                 targets += sum(value != -100 for value in labels)
                 unknown_targets += sum(value == tokenizer.unk_id for value in labels)
+                # Historical all_unknown_reply_examples describes the source
+                # replies before truncation. These counters describe the
+                # actual retained shifted loss, excluding the EOS targets.
+                effective_content = [value for value in labels if value not in (-100, tokenizer.eos_id)]
+                effective_unknown = sum(value == tokenizer.unk_id for value in effective_content)
+                content_targets += len(effective_content)
+                unknown_content_targets += effective_unknown
+                if not effective_content:
+                    eos_only += 1
+                elif effective_unknown == len(effective_content):
+                    effective_all_unknown += 1
                 if supervise_all_turns:
                     reply_token_ids = [
                         tid
@@ -490,6 +521,10 @@ def load_sft_partition(path: Path | str, tokenizer, seq_len: int, *, limit: Opti
         "excluded_examples": count - len(partition.features), "selected_supervised_targets": selected_targets,
         "supervised_targets": targets, "unknown_supervised_targets": unknown_targets,
         "all_unknown_reply_examples": unknown_content,
+        "effective_reply_content_targets": content_targets,
+        "effective_unknown_reply_content_targets": unknown_content_targets,
+        "effective_all_unknown_reply_examples": effective_all_unknown,
+        "eos_only_supervised_examples": eos_only,
         "truncated_examples": truncated_examples, "dropped_input_tokens": dropped_input,
         "dropped_supervised_targets": dropped_targets,
     }
@@ -528,6 +563,8 @@ def prepare_sft_partitions(
         "supervise_all_turns": supervise_all_turns,
         "train": train.report, "validation": val.report if val else None,
         "tokenizer": tokenizer_data_report(tokenizer),
-        "exact_encoded_overlap_checked": val is not None, "document_disjoint_verified": False,
+        "exact_encoded_overlap_checked": val is not None,
+        "exact_supervised_span_overlap_checked": val is not None and supervise_all_turns,
+        "document_disjoint_verified": False,
     }
     return train.features, val.features if val else [], report

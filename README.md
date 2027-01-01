@@ -81,6 +81,12 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 
 `python -m inkcat.chat_server --checkpoint model_fp16.pt --tokenizer-path vocab.json --device auto`（同样可用 `python -m inkcat.colab_runner serve ...`），默认仅监听 `http://127.0.0.1:8765/`。每次打开页面获得独立、有界、仅内存的会话 token；刷新是新会话，旧会话可能淘汰。浏览器以 `X-Inkcat-Session` 传递 token，直接 API 可先 GET `/api/session` 再调用 `/api/chat`、`/api/reset`、`/api/health`；原无 token 的回环调用仍使用默认会话。拒绝不匹配 Host/Origin/Fetch-Site、歧义长度、非严格 JSON 与无效 Unicode，不把错误请求写入对话。页面成功回复后才加入 transcript，失败保留输入；连接中断可能已提交，需重置或刷新新会话。显式 `--allow-remote` 仅用于可信网络，非回环 API 需 session token，但它**不是认证或 TLS**，勿公开互联网。CPU tiny 与回环 fake backend 验证，不是生产部署、Mac GPU 或文学质量验收。
 
+## 多轮古文 SFT 与可见目标预检
+
+`sft` / `preflight-data` 默认只监督末轮助手回复；显式 `--supervise-all-turns` 监督每一轮助手正文及 EOS，system/user/tool_response、助手头及模板分隔符始终掩码。Unicode 与旧 whitespace 编码共用模板边界，普通未闭合的 `<|` 文本不会吞掉后续 EOS；合法旧特征及 hash 保持一致。文本 JSONL 支持纯文本角色历史，非空 images/tool_calls 明确拒绝（不是静默丢弃或实现 0.3 多模态）；直接 Message API 仍可渲染原有合法结构化 tool call，拒绝其 JSON 中的控制标记、非有限数和无效 Unicode。评估面板支持 system 历史并排除最终参考答案，严格解析文本 JSON。
+
+全轮监督预检除完整编码样本重叠外，还检查实际左截断后相同因果前缀及同一监督段（包括短对话是长对话已监督前缀的情况），第 64 条之后的验证数据也检查；仅拒绝确切重叠，不保证近重复/作品来源独立。保留历史 source-level `all_unknown_reply_examples`，新增 `effective_reply_content_targets`、`effective_unknown_reply_content_targets`、`effective_all_unknown_reply_examples`、`eos_only_supervised_examples` 反映实际保留的正文目标，避免把仅 EOS 的损失误作正文训练。所有报告仍为 `quality_passed=false`。
+
 ## 会话进度与恢复
 
 空 checkpoint 目录时，`pretrain --init-checkpoint <weights.pt>` 或 SFT 同名选项仅初始化权重，重新开始 step/cursor/optimizer，记录源 artifact provenance；已有完整续训 checkpoint 优先，不把 init 的源 optimizer/步数当作续训。训练选项、输出路径和数据在模型分配前校验。有效请求若在设备/模型/优化器等 setup 阶段失败，状态 JSON 明示 `phase`、失败原因和未验证的 checkpoint candidate，不沿用上次 completed；非法数据、seed 或恢复身份不符仍拒绝且不覆盖旧状态。`step`、`window_cursor` 与 `tokens_seen` 仅在成功且核对过目标数的完整累积窗口一起推进；`observed_trainer_step` 单列实际观察的内部步数，`checkpoint_step` 单列已保存步数。新 checkpoint 记录当前会话 segment ledger，校验数据游标、实际监督 target 数及 saved batch/accum；兼容合法旧游标并标明验证范围。`outcome` 区分目标完成、已在目标及无更新请求。

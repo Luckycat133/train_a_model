@@ -21,7 +21,6 @@ import json
 import math
 import os
 import random
-import re
 import sys
 import stat
 import tempfile
@@ -40,7 +39,7 @@ except Exception:  # torch not installed
 
 from .artifact_io import read_torch_artifact
 from .chat_cli import add_chat_arguments, run_chat
-from .chat_template import Message, render_conversation
+from .chat_template import CONTROL_TOKEN_RE, Message, render_conversation
 from .checkpoints import (
     checkpoint_candidates, checkpoint_filename_step, resume_progress, validate_model_state,
     validate_model_state_shapes, validate_training_header,
@@ -73,7 +72,6 @@ from .weight_artifacts import (
     verify_fp16_sidecar, verify_tokenizer_hash,
 )
 
-_SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
 
 DEFAULT_TARGET_VOCAB_SIZE = 16576
 MAX_CONSECUTIVE_AMP_OVERFLOWS = 16
@@ -265,7 +263,7 @@ class UnicodeCharTokenizer:
         normalized and encoded character by character."""
         ids: list[int] = []
         pos = 0
-        for match in _SPECIAL_TOKEN_RE.finditer(text):
+        for match in CONTROL_TOKEN_RE.finditer(text):
             if match.start() > pos:
                 span = unicodedata.normalize("NFC", text[pos:match.start()])
                 ids.extend(self._vocab.get(ch, self.unk_id) for ch in span)

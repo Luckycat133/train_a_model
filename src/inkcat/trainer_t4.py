@@ -22,11 +22,11 @@ except Exception:  # torch not installed
     _HAS_TORCH = False
 
 from .artifact_io import TorchArtifact, detach_mapped_optimizer_storage, read_torch_artifact
-from .chat_template import Message
+from .chat_template import CONTROL_TOKEN_RE, Message
 from .checkpoints import CHECKPOINT_SCHEMA, optimizer_parameter_names, validate_step, validate_training_payload
 from .config import MODEL_PRESETS, SUPPORTED_OPTIMIZERS, ModelSpec, model_spec_payload
 from .kernels import MemoryEfficientAdafactor, build_t4_optimizer
-from .training_data import _SPECIAL_TOKEN_RE, encode_final_reply, encode_multi_turn_chat
+from .training_data import encode_final_reply, encode_multi_turn_chat
 from .weight_artifacts import checkpoint_tokenizer_hash, validate_weight_tensors
 from .randomness import capture_rng_state, restore_rng_state, validate_rng_state
 from .device_runtime import (autocast_context, is_cuda_device, optimizer_dispatch_groups, optimizer_state_for_device,
@@ -41,7 +41,7 @@ def _tokenize_text(text: str, vocab: dict) -> list[int]:
     unk_id = vocab.get("<|unk|>", 0)
     ids: list[int] = []
     pos = 0
-    for match in _SPECIAL_TOKEN_RE.finditer(text):
+    for match in CONTROL_TOKEN_RE.finditer(text):
         if match.start() > pos:
             ids.extend(vocab.get(tok, unk_id) for tok in text[pos:match.start()].split())
         ids.append(vocab.get(match.group(0), unk_id))

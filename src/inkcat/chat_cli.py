@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
-import re
 import sys
 import threading
 import time
@@ -31,7 +30,7 @@ except Exception:  # torch not installed
     torch = None  # type: ignore[assignment]
     _HAS_TORCH = False
 
-from .chat_template import Message, render_conversation
+from .chat_template import CONTROL_TOKEN_RE, Message, render_conversation
 from .checkpoints import validate_model_state
 from .config import MODEL_PRESETS, ModelSpec
 from .device_runtime import (
@@ -67,7 +66,6 @@ DEFAULT_CHAT_TOP_K = 40
 DEFAULT_CHAT_TOP_P = 0.9
 DEFAULT_CHAT_REPETITION_PENALTY = 1.15
 DEFAULT_MAX_HISTORY_TURNS = 8
-_CONTROL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
 _CHAT_NUMERIC_LOCK = threading.RLock()
 
 
@@ -91,7 +89,7 @@ def _validate_nonblank_text(value: str, label: str) -> str:
         value.encode("utf-8")
     except UnicodeEncodeError:
         raise ValueError(f"{label} must contain valid Unicode") from None
-    if _CONTROL_TOKEN_RE.search(value):
+    if CONTROL_TOKEN_RE.search(value):
         raise ValueError(f"{label} must not contain a control token")
     return value
 
@@ -103,7 +101,7 @@ def _validate_assistant_text(value: str, label: str) -> str:
         value.encode("utf-8")
     except UnicodeEncodeError:
         raise ValueError(f"{label} must contain valid Unicode") from None
-    if _CONTROL_TOKEN_RE.search(value):
+    if CONTROL_TOKEN_RE.search(value):
         raise ValueError(f"{label} must not contain a control token")
     return value
 

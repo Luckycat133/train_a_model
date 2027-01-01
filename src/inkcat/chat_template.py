@@ -27,6 +27,10 @@ _ROLE_TOKENS: dict[str, str] = {
     "system": "<|system|>",
 }
 
+# A literal, incomplete opening marker in content must never consume the
+# following real template marker. Stop at any new opening angle bracket.
+CONTROL_TOKEN_RE = re.compile(r"<\|[^<>]+\|>")
+
 _THINK_RE = re.compile(r"<\|think\|>(.*?)<\|/think\|>", re.DOTALL)
 _TOOL_CALL_RE = re.compile(r"<\|tool_call\|>(.*?)<\|/tool_call\|>", re.DOTALL)
 _BLOCK_RE = re.compile(
@@ -76,6 +80,39 @@ def _render_tools(tools: list[dict[str, Any]] | None) -> str:
     )
 
 
+def render_message_parts(message: Message, *, strict_sft: bool = False) -> tuple[str, str, str]:
+    """Return the canonical header, body and EOS (no following separator).
+
+    The 0.2 SFT path validates structured direct-API tool payloads before
+    rendering; the general 0.3 template retains its existing serialization.
+    """
+    header = f"\n{_ROLE_TOKENS[message.role]}"
+    body = [message.content]
+    for call in message.tool_calls or ():
+        try:
+            if strict_sft and (
+                not isinstance(call, ToolCall)
+                or not isinstance(call.name, str)
+                or not call.name.strip()
+                or not isinstance(call.arguments, dict)
+            ):
+                raise ValueError("expected a nonblank name and JSON object arguments")
+            payload = json.dumps(
+                {"name": call.name, "arguments": call.arguments},
+                ensure_ascii=False, allow_nan=not strict_sft,
+            )
+            if strict_sft:
+                payload.encode("utf-8")
+                if CONTROL_TOKEN_RE.search(payload):
+                    raise ValueError("payload must not contain a control token")
+        except (TypeError, ValueError, AttributeError) as exc:
+            if not strict_sft:
+                raise
+            raise ValueError(f"invalid tool call: {exc}") from exc
+        body.extend((SPECIAL_TOKENS["tool_call"], payload, SPECIAL_TOKENS["tool_call_end"]))
+    return header, "".join(body), SPECIAL_TOKENS["eos"]
+
+
 def render_conversation(
     messages: list[Message],
     *,
@@ -89,18 +126,8 @@ def render_conversation(
         parts.append(_render_tools(tools))
     parts.append(SPECIAL_TOKENS["bos"])
     for message in messages:
-        parts.append(f"\n{_ROLE_TOKENS[message.role]}{message.content}")
-        if message.tool_calls:
-            for call in message.tool_calls:
-                parts.append(
-                    f"{SPECIAL_TOKENS['tool_call']}"
-                    + json.dumps(
-                        {"name": call.name, "arguments": call.arguments},
-                        ensure_ascii=False,
-                    )
-                    + f"{SPECIAL_TOKENS['tool_call_end']}"
-                )
-        parts.append(f"{SPECIAL_TOKENS['eos']}\n")
+        parts.extend(render_message_parts(message))
+        parts.append("\n")
     if add_generation_prompt:
         parts.append(f"\n{SPECIAL_TOKENS['assistant']}")
         if enable_thinking:
