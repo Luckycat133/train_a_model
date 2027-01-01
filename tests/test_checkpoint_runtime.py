@@ -12,7 +12,7 @@ import pytest
 
 from inkcat import colab_runner as runner
 from inkcat import trainer_t4 as training
-from inkcat.config import MODEL_PRESETS
+from inkcat.config import MODEL_PRESETS, decoder_parameter_shapes
 
 
 def test_checkpoint_selection_refuses_ambiguous_or_broken_higher_step(tmp_path):
@@ -122,7 +122,7 @@ class _Optimizer:
 
 
 @pytest.fixture
-def checkpoint_io(monkeypatch):
+def checkpoint_io(monkeypatch, tmp_path):
     """Exercise the real save/load methods with an injected serializer boundary."""
     trainer = object.__new__(training.T4Trainer)
     trainer.config = training.T4TrainConfig(model_preset="inkcat-0.2-t4-500m", grad_accum_steps=2)
@@ -149,6 +149,8 @@ def checkpoint_io(monkeypatch):
                    "lr": 0.001, "min_lr": 0.0001},
         "meta": {"step": 3, "window_cursor": 12, "tokens_seen": 60, "seed": 7},
     })
+
+    (tmp_path / "checkpoint_step_000003.pt").write_bytes(b"published")
 
     def load(path, *, map_location, weights_only):
         record.loads.append((path, map_location, weights_only))
@@ -336,9 +338,10 @@ def session_io(monkeypatch, tmp_path):
             path.write_bytes(b"published")
             return path
 
-        def load_checkpoint(self, path, *, weights_only):
-            self.global_step = records.loaded["step"]
-            return deepcopy(records.loaded)
+        def restore_checkpoint(self, artifact):
+            artifact.check()
+            self.global_step = artifact.payload["step"]
+            return {"step": self.global_step, "meta": deepcopy(artifact.payload["meta"])}
 
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "inkcat.model", SimpleNamespace(InkcatForCausalLM=Model))
@@ -349,6 +352,28 @@ def session_io(monkeypatch, tmp_path):
     monkeypatch.setattr(runner, "ChatSFTBatchCollator", lambda **k: lambda x: x)
     ckpts, status = tmp_path / "ckpts", tmp_path / "status.json"
     spec = MODEL_PRESETS["inkcat-0.2-t4-500m"]
+
+    def load(path, *, map_location, weights_only):
+        assert map_location == "cpu" and weights_only is True
+        payload = deepcopy(records.loaded)
+        meta = payload["meta"]
+        ledger = meta.get("progress_ledger")
+        saved_config = {"model_preset": spec.name, "optimizer": "adamw",
+                        "stage": "pretrain" if "window_cursor" in records.saved[-1][1] else "sft"}
+        # This stub represents validated serializer metadata, not numerical
+        # optimizer storage; retain the original runner ledger/cursor inputs.
+        if ledger:
+            current = training.T4TrainConfig(spec.name, stage=ledger["stage"],
+                                              micro_batch_size=ledger["micro_batch"],
+                                              grad_accum_steps=ledger["grad_accum"])
+            saved_config["update_settings"] = training._update_settings(current)
+            saved_config["stage"] = ledger["stage"]
+        payload.update(schema_version="inkcat-t4-checkpoint-v1", config=saved_config,
+                       model_state_dict={name: _Tensor(shape) for name, shape in decoder_parameter_shapes(spec).items()},
+                       optimizer_state_dict={"state": {}, "param_groups": []})
+        return payload
+    torch.load = load
+
 
     def session(stage, **overrides):
         settings = dict(optimizer="adamw", checkpoint_dir=ckpts, status_file=status,
@@ -581,3 +606,14 @@ def test_session_never_overwrites_detected_external_checkpoint_collision(session
     assert report["state"] == "failed" and report["phase"] == "checkpoint_save"
     assert report["step"] == 1 and report["checkpoint_step"] is None
     assert not records.saved
+
+
+def test_save_does_not_materialize_full_cpu_model_before_serializer(checkpoint_io, tmp_path):
+    trainer, record = checkpoint_io
+    def fail_cpu():
+        pytest.fail("save eagerly copied a model tensor before the serializer")
+    for tensor in trainer.model.state.values():
+        tensor.cpu = fail_cpu
+    path = trainer.save_checkpoint(tmp_path / "checkpoint_step_000003.pt")
+    assert path.read_bytes() == b"new-checkpoint"
+    assert record.saves[0]["model_state_dict"] == trainer.model.state

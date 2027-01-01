@@ -75,6 +75,8 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 
 同一云主机的 checkpoint 目录及 status 路径使用本地进程 advisory lock，相互重叠的 writer 拒绝进入，不在 Drive 留下需手工清理的锁；检测到已有同名新 checkpoint 时拒绝覆盖。这不是跨所有 Colab VM 的分布式锁，仍须为同一 Drive 检查点目录指定唯一 writer。
 
+完整续训检查点的 schema/模型形状、seed、数据指纹、词表声明、账本与 RNG 格式先于模型分配核对；随后用同一文件快照恢复 live 参数及优化器，不再重复反序列化。标准 Torch ZIP 默认私有 mmap，旧非 ZIP 或调用方已设置共享映射时安全 eager 读取，均强制 `weights_only=True`；`checkpoint_read_basis` 明示读取方式。恢复后保留的 CPU optimizer storage 与源文件解除别名；检测到恢复期间文件变化即拒绝，部分应用失败的 trainer 禁止继续。保存交给 Torch 逐 storage 序列化，不先复制全模型到 CPU。只验证 CPU 小型张量和文件契约，非生产 T4/Drive 实测；共享目录仍需唯一 writer，不允许原地改写正在读取的文件。
+
 ## 随机数与续训复现
 
 新完整检查点保存 Python、Torch CPU 与所选 CUDA 设备的 RNG 状态，以及学习率/梯度累积/窗口/梯度检查点等更新配置。合法旧 checkpoint 无 RNG 时仍可恢复，但明确报告 `rng_resume_basis=legacy_rng_unavailable`；跨设备或 Torch 版本变化同样提示限制，修改训练参数时列出 `resume_settings_changes` 而不擅自阻断合理续跑。AMP 溢出重放窗口时恢复该窗口的 RNG，保持同批随机掩码/抽样；状态记录 `session_rng_replayed_windows`。训练样本按种子、阶段、步数与 prompt 派生独立采样 seed；评估按种子、类别与 prompt 派生，固定面板换序不改变同一提示的抽样流。`sampling_seed_hex` 给出精确可复制的 64 位种子。训练、评估及 benchmark 退出时恢复调用方 Python 与 Torch CPU/所选 CUDA RNG，不重新 seed 其他 GPU。仅验证这些 RNG 和更新配置契约，不承诺任意硬件、Torch 版本、并发线程或外部 NumPy/私有生成器的位级复现。

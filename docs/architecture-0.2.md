@@ -39,6 +39,12 @@
 - 新 checkpoint `progress_ledger` 绑定本会话起点的 step/cursor/targets 及 micro_batch/grad_accum；保存和续训均核对 segment 的实际成功更新数、cursor 与按原数据预期的 target 增量，shifted_targets 口径还核对累计计数，checkpoint metadata 中 ledger 批次参数须与原 saved update settings 一致。下次会话允许改变批次参数并建立新 segment；旧有可靠 fingerprint 的 shifted 数据仍可核对 target，其他合法旧 checkpoint 明示 `legacy_cursor_only`，不能核对的历史计数保留标记 legacy 混合口径，而不是静默重算。`outcome` 分别标记 `target_completed`、`already_at_target` 与 `no_updates_requested`。
 - 同主机使用本地临时目录 OS advisory lock（实际 Linux 独立进程回归）同时锁 checkpoint 目录及 status canonical path，异常退出释放，不在 Drive 留持久锁标记。检测到新步已有 checkpoint 时拒绝覆写，锁冲突不会覆盖其他会话状态。它不能协调不同 Colab VM 或不遵守锁的外部写者；共享 Drive 必须由用户安排唯一 writer，不能当成分布式事务。
 
+### 完整续训 artifact IO 与预检（`artifact_io.py`）
+
+- 全量训练续跑、权重读取共用源文件 regular/nonempty、ZIP magic、inode/size/mtime/ctime 快照和 CPU `weights_only=True` 反序列化；直接 trainer API 明确拒绝关闭 weights-only。标准 ZIP 默认 private mmap，不为拒绝无效 metadata 而预先复制全部权重/optimizer；旧非 ZIP 保留兼容，调用方把 Torch 全局 mmap 设为共享时安全 eager，不改变全局配置。新状态/返回 `checkpoint_read_basis=private_mmap/eager_cpu`，fresh 时为 null。
+- Runner 在模型分配前检查 v1 完整封装、step/阶段/模型/optimizer 声明、命名模型形状、saved update settings、seed、训练数据 fingerprint、游标/目标 ledger、全部已知词表声明及 RNG 格式；仅读取一次 artifact，把同一已检快照传给 trainer。Live 阶段仍严格核对实际参数组/状态形状、模型值/目标 dtype、optimizer/scaler 及 RNG，防止对不同模型误恢复。源文件变化在加载、进入/完成 state 应用边界检查；若已发生部分应用，trainer 保持阻断。旧合法缺失字段的兼容与警告不变。
+- Private mmap 是写时复制，不代表外部原地改写后的不可变内容。恢复后仅复制实际 optimizer 仍引用的 CPU 源 storage，已转入 CUDA 的大矩无需再复制；共享 backing storage 的 view 保持同一新 storage。在真实 CPU 小型回归中，旧映射直用会让外部改写的 moment 变为 999，解除别名后原值不变。小型 48 MiB 三 storage 文件只读 metadata 的 Linux RSS 增量，eager 为 50,832 KiB、mmap 为 1,668 KiB（非完整恢复峰值或 CUDA/Drive 性能结果）。保存不显式构造整模型 CPU 副本，交给 Torch ZIP 按 storage 序列化；实际 GPU→CPU 传输/峰值尚未实测。快照不是防恶意并发或底层文件系统错误的事务/hash 保证，禁止读取中原地覆盖，跨 VM 仍须唯一 writer。
+
 ### 随机性、续训与采样隔离（`randomness.py`）
 
 - `seed` 严格接受 Torch 可表示的整数（`[-2**63, 2**64-1]`），不把布尔/小数静默截断；packed 原有 `random.Random(seed)` 排列不变。新 full-state v1 增加 `rng_state_dict`（Python、本进程 Torch CPU、所选 CUDA 的 byte state 与设备/Torch 版本），恢复前以独立生成器验证格式和状态，不以损坏 RNG 替换 live 权重。完整恢复成功后再设置随机状态，若设置失败尝试恢复先前 RNG，并沿用 trainer 失败后禁止更新/保存的契约。旧 v1 无 RNG 允许但警告，跨 CPU/CUDA 只恢复可用部分、跨索引/版本明确口径；这只保证已保存边界的 RNG 延续，不保证此前历史或 CUDA/其他版本位级一致。

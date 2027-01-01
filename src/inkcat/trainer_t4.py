@@ -22,11 +22,12 @@ except Exception:  # torch not installed
     torch = None  # type: ignore[assignment]
     _HAS_TORCH = False
 
+from .artifact_io import TorchArtifact, detach_mapped_optimizer_storage, read_torch_artifact
 from .chat_template import Message, render_conversation
 from .checkpoints import CHECKPOINT_SCHEMA, optimizer_parameter_names, validate_step, validate_training_payload
 from .config import MODEL_PRESETS, SUPPORTED_OPTIMIZERS, ModelSpec, model_spec_payload
 from .kernels import MemoryEfficientAdafactor, build_t4_optimizer
-from .weight_artifacts import validate_weight_tensors
+from .weight_artifacts import checkpoint_tokenizer_hash, validate_weight_tensors
 from .randomness import capture_rng_state, restore_rng_state, validate_rng_state
 from .device_runtime import (autocast_context, is_cuda_device, optimizer_dispatch_groups, optimizer_state_for_device,
                              peak_allocated_mib, resolve_device)
@@ -118,7 +119,7 @@ def _update_settings(config: T4TrainConfig) -> dict:
     return {name: getattr(config, name) for name in _UPDATE_SETTING_NAMES}
 
 
-def _resume_setting_changes(saved_config, current_config) -> tuple[str, list[str]]:
+def resume_setting_changes(saved_config, current_config) -> tuple[str, list[str]]:
     current = _update_settings(current_config)
     if "update_settings" not in saved_config:
         old = {name: saved_config[name] for name in ("lr", "min_lr") if name in saved_config}
@@ -497,7 +498,10 @@ class T4Trainer:
         payload = {
             "schema_version": CHECKPOINT_SCHEMA,
             "step": saved_step,
-            "model_state_dict": {k: v.detach().cpu() for k, v in self.model.state_dict().items()},
+            # Torch ZIP serialization stages each non-CPU storage itself.
+            # Keep only detached live references here, rather than allocating
+            # an entire second model in host memory before serializing.
+            "model_state_dict": {k: v.detach() for k, v in self.model.state_dict().items()},
             "optimizer_state_dict": self.optimizer.state_dict(),
             "scaler_state_dict": (
                 self.scaler.state_dict() if self.scaler is not None else None
@@ -550,13 +554,23 @@ class T4Trainer:
         """
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for T4Trainer.load_checkpoint")
-        payload = torch.load(path, map_location="cpu", weights_only=weights_only)
+        if weights_only is not True:
+            raise ValueError("training checkpoint restore requires weights_only=True")
+        return self.restore_checkpoint(read_torch_artifact(path, torch))
+
+    def restore_checkpoint(self, artifact: TorchArtifact) -> dict:
+        """Apply the same source snapshot used by runner preflight; never reload it."""
+        if not _HAS_TORCH:
+            raise RuntimeError("torch is required for T4Trainer.restore_checkpoint")
+        artifact.check()
+        payload, path = artifact.payload, artifact.snapshot.path
         actual_spec = getattr(self.model, "spec", None)
         step = validate_training_payload(
             payload, path, self.config, self.model.state_dict(), self.optimizer,
             parameter_names=optimizer_parameter_names(self.model, self.optimizer),
             expected_model_spec=actual_spec if isinstance(actual_spec, ModelSpec) else None,
         )
+        checkpoint_tokenizer_hash(payload)
         # Inkcat decoder weights are all real floating tensors; check the
         # actual destination dtype before any live state mutation. Generic
         # external models may also have integer buffers of their own.
@@ -564,7 +578,7 @@ class T4Trainer:
             validate_weight_tensors(payload["model_state_dict"], torch, target_state=self.model.state_dict())
         if isinstance(self.optimizer, MemoryEfficientAdafactor):
             self.optimizer.validate_state_dict(payload["optimizer_state_dict"])
-        settings_basis, settings_changes = _resume_setting_changes(payload["config"], self.config)
+        settings_basis, settings_changes = resume_setting_changes(payload["config"], self.config)
         rng_state = payload.get("rng_state_dict")
         if "rng_state_dict" in payload:
             rng_basis = validate_rng_state(rng_state, torch, self.device, saved_device=payload["config"].get("device"))
@@ -586,12 +600,15 @@ class T4Trainer:
                           RuntimeWarning, stacklevel=2)
         # From this point a loader may have partially mutated state even if it
         # raises. Leave the trainer blocked unless every component restores.
+        artifact.check()
         self._checkpoint_restore_failed = True
         self.model.load_state_dict(payload["model_state_dict"], strict=True)
         self.optimizer.load_state_dict(optimizer_state_for_device(
             payload["optimizer_state_dict"], self.optimizer, torch,
             dispatch_groups=getattr(self, "_optimizer_dispatch_groups", None),
         ))
+        if artifact.mapped:
+            detach_mapped_optimizer_storage(self.optimizer, payload["optimizer_state_dict"], torch)
         if self.scaler is not None:
             # A failure between unscale_/step/update may leave private scaler
             # per-optimizer stages unusable. Recreate the public torch scaler
@@ -602,6 +619,9 @@ class T4Trainer:
                 self.scaler = self._new_grad_scaler("cpu")
             if payload.get("scaler_state_dict") and not precision_changed:
                 self.scaler.load_state_dict(payload["scaler_state_dict"])
+        # A replacement detected after any application leaves the trainer
+        # blocked, exactly like a partially failed optimizer restore.
+        artifact.check()
         self._zero_grad()
         restore_rng_state(rng_state, torch, self.device)
         self.global_step = step
@@ -624,6 +644,7 @@ class T4Trainer:
             "missing_keys": [],
             "unexpected_keys": [],
             "meta": payload.get("meta", {}),
+            "checkpoint_read_basis": "private_mmap" if artifact.mapped else "eager_cpu",
             "rng_resume_basis": rng_basis,
             "resume_settings_basis": settings_basis,
             "resume_settings_changes": settings_changes,

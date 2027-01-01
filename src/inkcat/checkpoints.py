@@ -186,8 +186,8 @@ def _validate_optimizer_shapes(saved_state, saved_groups, optimizer) -> None:
                 )
 
 
-def validate_training_payload(payload, path, config, model_state, optimizer, *, parameter_names=None, expected_model_spec=None) -> int:
-    """Validate a full training resume, not inference/init-only weights."""
+def validate_training_header(payload, path, config, *, expected_model_spec=None, warn_legacy=True) -> int:
+    """Validate the full-state envelope without creating a model/optimizer."""
     if not isinstance(payload, Mapping) or payload.get("schema_version") != CHECKPOINT_SCHEMA:
         raise ValueError(f"{path}: unsupported training checkpoint schema; use a full {CHECKPOINT_SCHEMA} checkpoint")
     step = validate_step(payload.get("step"), path)
@@ -198,17 +198,42 @@ def validate_training_payload(payload, path, config, model_state, optimizer, *, 
         if saved_config.get(name) != getattr(config, name):
             if (name == "model_preset" and getattr(config, "model_spec", None) is not None
                     and legacy_custom_preset_alias(saved_config.get(name), config.model_preset, "model_spec" in payload)):
-                warnings.warn("legacy custom checkpoint used the 500M preset alias; checking actual tensor shapes",
-                              RuntimeWarning, stacklevel=2)
+                if warn_legacy:
+                    warnings.warn("legacy custom checkpoint used the 500M preset alias; checking actual tensor shapes",
+                                  RuntimeWarning, stacklevel=2)
             else:
                 raise ValueError(f"{path}: checkpoint {name} {saved_config.get(name)!r} differs from {getattr(config, name)!r}")
     expected_model_spec = expected_model_spec or getattr(config, "model_spec", None)
     if "model_spec" in payload and expected_model_spec is not None:
         validate_model_spec_declaration(payload["model_spec"], expected_model_spec, path)
-    if "optimizer_impl" in saved_config and saved_config["optimizer_impl"] != type(optimizer).__name__:
-        raise ValueError(f"{path}: checkpoint optimizer implementation differs from {type(optimizer).__name__}")
     if "optimizer_state_dict" not in payload:
         raise ValueError(f"{path}: checkpoint is missing optimizer_state_dict")
+    optimizer_state_groups(payload["optimizer_state_dict"])
+    meta = payload.get("meta", {})
+    if not isinstance(meta, Mapping) or ("step" in meta and (type(meta["step"]) is not int or meta["step"] != step)):
+        raise ValueError(f"{path}: invalid checkpoint step metadata")
+    if "progress_ledger" in meta:
+        ledger, settings = meta["progress_ledger"], saved_config.get("update_settings")
+        if (not isinstance(ledger, Mapping) or not isinstance(settings, Mapping)
+                or type(ledger.get("micro_batch")) is not int or type(ledger.get("grad_accum")) is not int
+                or ledger["micro_batch"] != settings.get("micro_batch_size")
+                or ledger["grad_accum"] != settings.get("grad_accum_steps")):
+            raise ValueError(f"{path}: checkpoint progress ledger differs from saved update settings")
+    if payload.get("scaler_state_dict") is not None and not isinstance(payload["scaler_state_dict"], Mapping):
+        raise ValueError(f"{path}: invalid scaler_state_dict")
+    if saved_config.get("compute_precision") not in (None, "fp16", "fp32"):
+        raise ValueError("checkpoint compute_precision is invalid")
+    return step
+
+
+def validate_training_payload(payload, path, config, model_state, optimizer, *, parameter_names=None,
+                              expected_model_spec=None, warn_legacy=True) -> int:
+    """Validate a full training resume against the actual live parameter topology."""
+    step = validate_training_header(payload, path, config, expected_model_spec=expected_model_spec,
+                                    warn_legacy=warn_legacy)
+    saved_config = payload["config"]
+    if "optimizer_impl" in saved_config and saved_config["optimizer_impl"] != type(optimizer).__name__:
+        raise ValueError(f"{path}: checkpoint optimizer implementation differs from {type(optimizer).__name__}")
     saved_groups = optimizer_state_groups(payload["optimizer_state_dict"])
     # The old in-memory optimizer state may itself be damaged by a failed
     # update. A valid checkpoint must be able to replace it; only compare the
@@ -234,18 +259,6 @@ def validate_training_payload(payload, path, config, model_state, optimizer, *, 
             if not ((is_factored and not is_quantized and impl == "MemoryEfficientAdafactor")
                     or (is_quantized and not is_factored and impl == "AdamW8bit")):
                 raise ValueError(f"{path}: legacy adamw8bit checkpoint optimizer implementation cannot be verified as {impl}")
-    meta = payload.get("meta", {})
-    if not isinstance(meta, Mapping) or ("step" in meta and (type(meta["step"]) is not int or meta["step"] != step)):
-        raise ValueError(f"{path}: invalid checkpoint step metadata")
-    if "progress_ledger" in meta:
-        ledger, settings = meta["progress_ledger"], saved_config.get("update_settings")
-        if (not isinstance(ledger, Mapping) or not isinstance(settings, Mapping)
-                or type(ledger.get("micro_batch")) is not int or type(ledger.get("grad_accum")) is not int
-                or ledger["micro_batch"] != settings.get("micro_batch_size")
-                or ledger["grad_accum"] != settings.get("grad_accum_steps")):
-            raise ValueError(f"{path}: checkpoint progress ledger differs from saved update settings")
-    if payload.get("scaler_state_dict") is not None and not isinstance(payload["scaler_state_dict"], Mapping):
-        raise ValueError(f"{path}: invalid scaler_state_dict")
     validate_model_state(payload.get("model_state_dict"), model_state)
     return step
 

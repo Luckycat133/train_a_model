@@ -4,7 +4,6 @@ No Torch dependency at import time. Resume remains a separate full-state contrac
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -16,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from .artifact_io import ArtifactSnapshot, file_signature, read_torch_artifact
 from .checkpoints import (CHECKPOINT_SCHEMA, legacy_custom_preset_alias, validate_model_spec_declaration,
                           validate_model_state_shapes, validate_step)
 from .config import ModelSpec, decoder_parameter_shapes, model_spec_payload
@@ -26,52 +26,6 @@ FP16_SCHEMA = "inkcat-0.2-fp16-v1"
 FP16_SIDECAR_SCHEMA = "inkcat-0.2-fp16-sidecar-v1"
 _IDENTITY_BASES = frozenset({"shape_only_legacy", "declared_preset_and_shape", "model_spec_and_shape"})
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
-
-
-def _signature(info):
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-
-class ArtifactSnapshot:
-    """Check a single regular artifact identity before/after reads and publication."""
-    def __init__(self, path: Path | str, *, reject_symlink: bool = False):
-        self.path = Path(path)
-        self.reject_symlink = reject_symlink
-        if reject_symlink and self.path.is_symlink():
-            raise ValueError(f"refusing to manifest symlink: {self.path}")
-        self.info = self.path.stat()
-        if not stat.S_ISREG(self.info.st_mode) or self.info.st_size <= 0:
-            raise ValueError(f"{self.path}: checkpoint must be a nonempty regular file")
-
-    def check(self, info=None) -> None:
-        if self.reject_symlink and self.path.is_symlink():
-            raise ValueError(f"{self.path}: checkpoint changed to a symlink")
-        try:
-            current = self.path.stat() if info is None else info
-        except FileNotFoundError as exc:
-            raise ValueError(f"{self.path}: checkpoint changed or disappeared") from exc
-        if _signature(current) != _signature(self.info):
-            raise ValueError(f"{self.path}: checkpoint changed after opening the snapshot")
-
-    def zip_serialized(self) -> bool:
-        self.check()
-        with self.path.open("rb") as handle:
-            self.check(os.fstat(handle.fileno()))
-            magic = handle.read(4)
-            self.check(os.fstat(handle.fileno()))
-        self.check()
-        return magic == b"PK\x03\x04"
-
-    def sha256(self) -> str:
-        digest = hashlib.sha256()
-        self.check()
-        with self.path.open("rb") as handle:
-            self.check(os.fstat(handle.fileno()))
-            for block in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(block)
-            self.check(os.fstat(handle.fileno()))
-        self.check()
-        return digest.hexdigest()
 
 
 def checkpoint_tokenizer_hash(payload) -> Optional[str]:
@@ -114,14 +68,8 @@ class WeightArtifact:
 
 def load_weight_artifact(checkpoint: Path | str, spec: ModelSpec, torch_module, *, allow_raw=True) -> WeightArtifact:
     """Safely load only the validated state reference; don't retain optimizer/scaler payloads."""
-    snapshot = ArtifactSnapshot(checkpoint)
-    # torch.save's ZIP layout supports mapping CPU storages without eagerly
-    # copying the full optimizer state. Pre-ZIP legacy files still load safely.
-    options = {"map_location": "cpu", "weights_only": True}
-    if snapshot.zip_serialized():
-        options["mmap"] = True
-    payload = torch_module.load(snapshot.path, **options)
-    snapshot.check()
+    artifact = read_torch_artifact(checkpoint, torch_module)
+    snapshot, payload = artifact.snapshot, artifact.payload
     step = None
     basis = "shape_only_legacy"
     tokenizer_hash = None
@@ -236,7 +184,7 @@ def _destination_signature(path: Path):
         return None
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"export destination {path} must be a regular file, not a symlink/directory")
-    return _signature(info)
+    return file_signature(info)
 
 
 def _stage(path: Path, writer, *, binary: bool) -> Path:

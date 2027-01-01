@@ -38,9 +38,11 @@ except Exception:  # torch not installed
     torch = None  # type: ignore[assignment]
     _HAS_TORCH = False
 
+from .artifact_io import read_torch_artifact
 from .chat_template import Message, render_conversation
 from .checkpoints import (
     checkpoint_candidates, checkpoint_filename_step, resume_progress, validate_model_state,
+    validate_model_state_shapes, validate_training_header,
 )
 from .config import ModelSpec, MODEL_PRESETS, SUPPORTED_OPTIMIZERS, decoder_parameter_shapes
 from .device_runtime import (autocast_context, is_cuda_device, peak_allocated_mib, reset_device_peak,
@@ -51,12 +53,12 @@ from .evaluation import (
     validation_metrics,
 )
 from .kernels import build_t4_optimizer
-from .trainer_t4 import ChatSFTBatchCollator, T4TrainConfig, T4Trainer, encode_final_reply
+from .trainer_t4 import ChatSFTBatchCollator, T4TrainConfig, T4Trainer, encode_final_reply, resume_setting_changes
 from .training_data import (
     DEFAULT_SEED, PackedTokenWindowIndex, load_sft_partition, prepare_sft_partitions, read_source_json,
     tokenizer_data_report,
 )
-from .randomness import SAMPLING_SEED_BASIS, derive_seed, make_generator, seeded_rng_scope, validate_seed
+from .randomness import SAMPLING_SEED_BASIS, derive_seed, make_generator, seeded_rng_scope, validate_rng_state, validate_seed
 from .session_runtime import CyclicTargetCounter, new_progress_ledger, session_writer_lock, verify_progress_ledger
 from .weight_artifacts import (
     checkpoint_tokenizer_hash, export_weight_artifact, load_weight_artifact, validate_weight_tensors,
@@ -677,6 +679,35 @@ def _resume_step_basis(meta: dict, step: int) -> str:
     return basis if basis in ("successful_optimizer_updates", "legacy_plus_successful_updates") else "legacy_plus_successful_updates"
 
 
+def _preflight_resume(path, config, spec, *, seed, context, target_counter, tokenizer_hash, device):
+    """Resolve persisted session identity before creating any live model/optimizer."""
+    artifact = read_torch_artifact(path, torch, reject_symlink=True)
+    payload = artifact.payload
+    validate_training_header(payload, path, config, expected_model_spec=spec, warn_legacy=False)
+    validate_model_state_shapes(payload.get("model_state_dict"), decoder_parameter_shapes(spec))
+    resume_setting_changes(payload["config"], config)
+    stage = config.stage
+    cursor_key = "window_cursor" if stage == "pretrain" else "example_cursor"
+    step, cursor, tokens = resume_progress(payload, seed=seed, cursor_key=cursor_key, context=context)
+    meta = payload["meta"]
+    tokens, token_basis = resume_token_accounting(meta, stage=stage, cursor=cursor,
+                                                   seq_len=config.seq_len, tokens_seen=tokens)
+    progress_basis = verify_progress_ledger(meta, stage=stage, step=step, cursor=cursor,
+                                            tokens=tokens, target_counter=target_counter, token_basis=token_basis)
+    if progress_basis == "legacy_cursor_only" and token_basis == "shifted_targets" and tokens != target_counter(cursor):
+        token_basis = "legacy_plus_shifted_targets"
+    prior_hash = checkpoint_tokenizer_hash(payload)
+    verify_tokenizer_hash(prior_hash, tokenizer_hash)
+    if "rng_state_dict" in payload:
+        validate_rng_state(payload["rng_state_dict"], torch, device, saved_device=payload["config"].get("device"))
+    artifact.check()
+    return artifact, {
+        "step": step, "cursor": cursor, "tokens": tokens, "token_basis": token_basis,
+        "progress_basis": progress_basis, "step_basis": _resume_step_basis(meta, step),
+        "tokenizer_hash": tokenizer_hash or prior_hash, "initialization": meta.get("initialization"),
+    }
+
+
 def _collect_update_window(trainer, make_batch, cursor: int, grad_accum: int, record_micro, *,
                            micro_batch: Optional[int] = None, target_counter=None):
     """Validate a complete update attempt without committing its input cursor."""
@@ -852,6 +883,13 @@ def run_pretrain(
                 "num_train_windows": index.num_train_windows,
             }
             recorded_tokenizer_hash = data_report.get("tokenizer", {}).get("tokenizer_sha256")
+            resume_artifact = resume = None
+            if latest is not None:
+                setup["phase"] = "checkpoint_preflight"
+                resume_artifact, resume = _preflight_resume(
+                    latest, config, spec, seed=seed, context=resume_context,
+                    target_counter=target_counter, tokenizer_hash=recorded_tokenizer_hash, device=device,
+                )
 
             setup["phase"] = "model_initialization"
             model = InkcatForCausalLM(spec).to(device)  # _init_weights ran in __init__
@@ -883,26 +921,20 @@ def run_pretrain(
             resume_settings_changes: list[str] = []
             progress_basis = "fresh_commit_ledger"
 
-            if latest is not None:
+            checkpoint_read_basis = None
+            if resume_artifact is not None:
                 setup["phase"] = "checkpoint_restore"
-                loaded = trainer.load_checkpoint(latest, weights_only=True)
+                loaded = trainer.restore_checkpoint(resume_artifact)
+                del resume_artifact
+                checkpoint_read_basis = loaded.get("checkpoint_read_basis")
                 rng_resume_basis = loaded.get("rng_resume_basis", "legacy_rng_unavailable")
                 resume_settings_basis = loaded.get("resume_settings_basis", "legacy_partial_settings")
                 resume_settings_changes = loaded.get("resume_settings_changes", [])
-                step, window_cursor, tokens_seen = resume_progress(
-                    loaded, seed=seed, cursor_key="window_cursor", context=resume_context
-                )
-                tokens_seen, tokens_seen_basis = resume_token_accounting(
-                    loaded["meta"], stage="pretrain", cursor=window_cursor, seq_len=seq_len, tokens_seen=tokens_seen
-                )
-                progress_basis = verify_progress_ledger(loaded["meta"], stage="pretrain", step=step, cursor=window_cursor,
-                                                       tokens=tokens_seen, target_counter=target_counter, token_basis=tokens_seen_basis)
-                if progress_basis == "legacy_cursor_only" and tokens_seen_basis == "shifted_targets" and tokens_seen != target_counter(window_cursor):
-                    tokens_seen_basis = "legacy_plus_shifted_targets"
-                step_basis = _resume_step_basis(loaded["meta"], step)
-                prior_hash = checkpoint_tokenizer_hash({"meta": loaded["meta"]})
-                verify_tokenizer_hash(prior_hash, recorded_tokenizer_hash)
-                recorded_tokenizer_hash = recorded_tokenizer_hash or prior_hash
+                step, window_cursor, tokens_seen = resume["step"], resume["cursor"], resume["tokens"]
+                tokens_seen_basis = resume["token_basis"]
+                progress_basis = resume["progress_basis"]
+                step_basis = resume["step_basis"]
+                recorded_tokenizer_hash = resume["tokenizer_hash"]
                 latest_checkpoint = latest
 
             initial_step = step
@@ -1025,6 +1057,7 @@ def run_pretrain(
                     "step_basis": step_basis,
                     "seed": seed,
                     "sampling_seed_basis": SAMPLING_SEED_BASIS,
+                    "checkpoint_read_basis": checkpoint_read_basis,
                     "rng_resume_basis": rng_resume_basis,
                     "resume_settings_basis": resume_settings_basis,
                     "resume_settings_changes": resume_settings_changes,
@@ -1137,6 +1170,7 @@ def run_pretrain(
                 "step_basis": step_basis,
                 "seed": seed,
                 "sampling_seed_basis": SAMPLING_SEED_BASIS,
+                "checkpoint_read_basis": checkpoint_read_basis,
                 "rng_resume_basis": rng_resume_basis,
                 "resume_settings_basis": resume_settings_basis,
                 "resume_settings_changes": resume_settings_changes,
@@ -1257,6 +1291,14 @@ def run_sft(
                 "num_train_examples": len(train_features),
             }
 
+            resume_artifact = resume = None
+            if latest is not None:
+                setup["phase"] = "checkpoint_preflight"
+                resume_artifact, resume = _preflight_resume(
+                    latest, config, spec, seed=seed, context=resume_context,
+                    target_counter=target_counter, tokenizer_hash=resume_context["tokenizer_sha256"], device=device,
+                )
+
             collator = ChatSFTBatchCollator(pad_token_id=tokenizer.pad_id)
             initialization = None
             artifact = None
@@ -1303,24 +1345,20 @@ def run_sft(
             resume_settings_changes: list[str] = []
             progress_basis = "fresh_commit_ledger"
 
-            if latest is not None:
+            checkpoint_read_basis = None
+            if resume_artifact is not None:
                 setup["phase"] = "checkpoint_restore"
-                loaded = trainer.load_checkpoint(latest, weights_only=True)
+                loaded = trainer.restore_checkpoint(resume_artifact)
+                del resume_artifact
+                checkpoint_read_basis = loaded.get("checkpoint_read_basis")
                 rng_resume_basis = loaded.get("rng_resume_basis", "legacy_rng_unavailable")
                 resume_settings_basis = loaded.get("resume_settings_basis", "legacy_partial_settings")
                 resume_settings_changes = loaded.get("resume_settings_changes", [])
-                step, example_cursor, tokens_seen = resume_progress(
-                    loaded, seed=seed, cursor_key="example_cursor", context=resume_context
-                )
-                tokens_seen, tokens_seen_basis = resume_token_accounting(
-                    loaded["meta"], stage="sft", cursor=example_cursor, seq_len=seq_len, tokens_seen=tokens_seen
-                )
-                progress_basis = verify_progress_ledger(loaded["meta"], stage="sft", step=step, cursor=example_cursor,
-                                                       tokens=tokens_seen, target_counter=target_counter, token_basis=tokens_seen_basis)
-                if progress_basis == "legacy_cursor_only" and tokens_seen_basis == "shifted_targets" and tokens_seen != target_counter(example_cursor):
-                    tokens_seen_basis = "legacy_plus_shifted_targets"
-                step_basis = _resume_step_basis(loaded["meta"], step)
-                initialization = loaded["meta"].get("initialization")
+                step, example_cursor, tokens_seen = resume["step"], resume["cursor"], resume["tokens"]
+                tokens_seen_basis = resume["token_basis"]
+                progress_basis = resume["progress_basis"]
+                step_basis = resume["step_basis"]
+                initialization = resume["initialization"]
                 latest_checkpoint = latest
 
             initial_step = step
@@ -1445,6 +1483,7 @@ def run_sft(
                     "step_basis": step_basis,
                     "seed": seed,
                     "sampling_seed_basis": SAMPLING_SEED_BASIS,
+                    "checkpoint_read_basis": checkpoint_read_basis,
                     "rng_resume_basis": rng_resume_basis,
                     "resume_settings_basis": resume_settings_basis,
                     "resume_settings_changes": resume_settings_changes,
@@ -1550,6 +1589,7 @@ def run_sft(
                 "step_basis": step_basis,
                 "seed": seed,
                 "sampling_seed_basis": SAMPLING_SEED_BASIS,
+                "checkpoint_read_basis": checkpoint_read_basis,
                 "rng_resume_basis": rng_resume_basis,
                 "resume_settings_basis": resume_settings_basis,
                 "resume_settings_changes": resume_settings_changes,
