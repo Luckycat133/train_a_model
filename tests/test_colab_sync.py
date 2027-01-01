@@ -392,3 +392,298 @@ def test_background_sync_loop_context_manager(tmp_path: Path) -> None:
     assert manager.last_uploaded_step == 5
     assert manager.status_upload_count >= 1
     assert list(staging_dir.iterdir()) == []
+
+
+def test_status_atomic_replacement_with_same_mtime_and_size_is_uploaded(tmp_path):
+    backend = FakeCloudBackend()
+    status = tmp_path / "status.json"
+    status.write_bytes(b'{"step":1}')
+    manager = ZeroFuseSyncManager(backend, status_path=status)
+    assert manager.sync_status_if_changed()
+    old = status.stat()
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b'{"step":2}')
+    os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+    os.replace(replacement, status)
+    assert status.stat().st_size == old.st_size and status.stat().st_mtime_ns == old.st_mtime_ns
+    assert manager.sync_status_if_changed()
+    assert [data for _, data in backend.status_uploads] == [b'{"step":1}', b'{"step":2}']
+
+
+def test_status_upload_reads_immutable_snapshot_while_writer_replaces_live_file(tmp_path):
+    status = tmp_path / "status.json"
+    status.write_bytes(b'{"step":1}')
+    staged = []
+    def change_live(path, name):
+        staged.append(path)
+        assert name == "status.json"
+        replacement = tmp_path / "new-status"
+        replacement.write_bytes(b'{"step":2}')
+        os.replace(replacement, status)
+    backend = FakeCloudBackend(on_upload_status=change_live)
+    manager = ZeroFuseSyncManager(backend, status_path=status)
+    assert manager.sync_status_if_changed()
+    assert backend.status_uploads == [("status.json", b'{"step":1}')]
+    assert staged[0] != status and not staged[0].exists()
+    backend._on_upload_status = None
+    assert manager.sync_status_if_changed()
+    assert backend.status_uploads[-1] == ("status.json", b'{"step":2}')
+
+
+def test_replaced_checkpoint_symlink_is_never_uploaded(tmp_path, monkeypatch):
+    import inkcat.colab_sync as sync
+    root, stage = tmp_path / "ckpt", tmp_path / "staging"
+    candidate = _write_checkpoint(root, 1, b"safe committed checkpoint")
+    unrelated = tmp_path / "unrelated"
+    unrelated.write_bytes(b"unrelated synthetic private bytes")
+    original = sync.checkpoint_candidates
+    def replace_after_discovery(path):
+        result = original(path)
+        candidate.unlink()
+        candidate.symlink_to(unrelated)
+        return result
+    monkeypatch.setattr(sync, "checkpoint_candidates", replace_after_discovery)
+    backend = FakeCloudBackend()
+    manager = ZeroFuseSyncManager(backend, checkpoint_dir=root, staging_dir=stage)
+    assert manager.sync_latest_checkpoint() is None
+    assert backend.checkpoint_uploads == [] and backend.trashed_ids == []
+    assert manager.last_uploaded_step is None and manager.checkpoint_error_count == 1
+    assert not list(stage.glob("*"))
+
+
+def test_checkpoint_manager_cannot_rotate_an_unrelated_training_root(tmp_path):
+    backend = FakeCloudBackend()
+    a, b, stage = tmp_path / "run-a", tmp_path / "run-b", tmp_path / "staging"
+    _write_checkpoint(a, 1, b"a")
+    _write_checkpoint(b, 2, b"b")
+    manager = ZeroFuseSyncManager(backend, checkpoint_dir=a, staging_dir=stage)
+    first = manager.sync_latest_checkpoint()
+    with pytest.raises(ValueError, match="checkpoint.*root"):
+        manager.sync_latest_checkpoint(b, stage)
+    assert manager.last_remote_id == first.remote_id
+    assert backend.trashed_ids == []
+    assert len(backend.checkpoint_uploads) == 1
+
+
+def test_pending_trash_retries_without_uploading_another_checkpoint(tmp_path):
+    root, stage = tmp_path / "ckpt", tmp_path / "staging"
+    fail = True
+    def maybe_fail(remote_id):
+        if fail:
+            raise OSError("temporary trash failure")
+    backend = FakeCloudBackend(on_trash_file=maybe_fail)
+    manager = ZeroFuseSyncManager(backend, checkpoint_dir=root, staging_dir=stage)
+    _write_checkpoint(root, 1, b"one")
+    first = manager.sync_latest_checkpoint()
+    _write_checkpoint(root, 2, b"two")
+    second = manager.sync_latest_checkpoint()
+    assert first.remote_id in backend.remote_files
+    assert manager.last_remote_id == second.remote_id and manager.trash_error_count == 1
+    fail = False
+    assert manager.sync_latest_checkpoint() is None
+    assert backend.trashed_ids == [first.remote_id]
+    assert manager.last_remote_id == second.remote_id and manager.trash_count == 1
+    assert len(backend.checkpoint_uploads) == 2
+
+
+def test_snapshot_does_not_wait_for_backend_network_boundary(tmp_path):
+    root, stage = tmp_path / "ckpt", tmp_path / "staging"
+    _write_checkpoint(root, 1, b"one")
+    entered, release, inspected = threading.Event(), threading.Event(), threading.Event()
+    result = []
+    def block(path, name, step):
+        entered.set()
+        assert release.wait(5)
+    manager = ZeroFuseSyncManager(FakeCloudBackend(on_upload_checkpoint=block),
+                                  checkpoint_dir=root, staging_dir=stage)
+    worker = threading.Thread(target=manager.sync_latest_checkpoint, daemon=True)
+    observer = threading.Thread(target=lambda: (result.append(manager.snapshot()), inspected.set()), daemon=True)
+    worker.start()
+    assert entered.wait(3)
+    observer.start()
+    try:
+        assert inspected.wait(1), "snapshot blocked behind a backend upload"
+        assert result[0]["checkpoint_upload_count"] == 0
+    finally:
+        release.set()
+        worker.join(3)
+        observer.join(3)
+    assert manager.last_uploaded_step == 1
+
+
+def test_stop_timeout_does_not_enter_parallel_unbounded_final_flush(tmp_path):
+    root, stage = tmp_path / "ckpt", tmp_path / "staging"
+    _write_checkpoint(root, 1, b"one")
+    entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+    outcomes = []
+    def block(path, name, step):
+        entered.set()
+        assert release.wait(5)
+    backend = FakeCloudBackend(on_upload_checkpoint=block)
+    manager = ZeroFuseSyncManager(backend, checkpoint_dir=root, staging_dir=stage)
+    loop = BackgroundSyncLoop(manager, interval_seconds=60)
+    loop.start()
+    assert entered.wait(3)
+    def stop():
+        try:
+            outcomes.append(loop.stop(timeout=.05))
+        except Exception as exc:
+            outcomes.append(exc)
+        finally:
+            returned.set()
+    caller = threading.Thread(target=stop, daemon=True)
+    caller.start()
+    try:
+        assert returned.wait(1), "stop(timeout) entered a second blocking sync"
+        assert isinstance(outcomes[0], TimeoutError)
+        assert loop.is_running
+    finally:
+        release.set()
+        caller.join(3)
+        loop.stop(timeout=3)
+    assert not loop.is_running
+    assert manager.last_uploaded_step == 1 and len(backend.checkpoint_uploads) == 1
+
+
+def test_cleanup_error_is_visible_without_losing_verified_upload(tmp_path, monkeypatch):
+    root, stage = tmp_path / "ckpt", tmp_path / "staging"
+    _write_checkpoint(root, 1, b"one")
+    originals = Path.unlink
+    orphan = []
+    def fail_unlink(path, *args, **kwargs):
+        if path.parent == stage and path.name.startswith(".staged_step"):
+            orphan.append(path)
+            raise OSError("synthetic cleanup permission failure")
+        return originals(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    manager = ZeroFuseSyncManager(FakeCloudBackend(), checkpoint_dir=root, staging_dir=stage)
+    try:
+        receipt = manager.sync_latest_checkpoint()
+        assert receipt is not None
+        assert manager.last_uploaded_step == 1
+        report = manager.snapshot()
+        assert report["cleanup_error_count"] == 1
+        assert "cleanup" in report["last_error"]
+    finally:
+        for path in orphan:
+            originals(path, missing_ok=True)
+
+
+def test_replaced_bound_directory_is_not_a_new_stream(tmp_path):
+    root, stage = tmp_path / "ckpt", tmp_path / "staging"
+    _write_checkpoint(root, 1, b"first stream")
+    backend = FakeCloudBackend()
+    manager = ZeroFuseSyncManager(backend, checkpoint_dir=root, staging_dir=stage)
+    first = manager.sync_latest_checkpoint()
+    root.rename(tmp_path / "prior-root")
+    _write_checkpoint(root, 2, b"unrelated second stream")
+    assert manager.sync_latest_checkpoint() is None
+    assert manager.last_remote_id == first.remote_id and backend.trashed_ids == []
+    assert "directory was replaced" in manager.last_error
+
+
+def test_in_place_staging_mutation_with_same_size_and_mtime_is_refused(tmp_path, monkeypatch):
+    import inkcat.colab_sync as sync
+    root, stage = tmp_path / "ckpt", tmp_path / "staging"
+    source = _write_checkpoint(root, 1, b"1234")
+    original = sync.shutil.copyfileobj
+    before = source.stat()
+    def mutate_after_copy(src, dst, **kwargs):
+        original(src, dst, **kwargs)
+        source.write_bytes(b"5678")
+        os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+    monkeypatch.setattr(sync.shutil, "copyfileobj", mutate_after_copy)
+    backend = FakeCloudBackend()
+    manager = ZeroFuseSyncManager(backend, checkpoint_dir=root, staging_dir=stage)
+    assert manager.sync_latest_checkpoint() is None
+    assert backend.checkpoint_uploads == [] and backend.trashed_ids == []
+    assert manager.checkpoint_error_count == 1
+    assert not list(stage.iterdir())
+
+
+def test_reused_pending_remote_id_is_never_trashed_as_current(tmp_path):
+    root, stage = tmp_path / "ckpt", tmp_path / "staging"
+    ids = iter(("a", "b", "a"))
+    fail = True
+    def upload(path, name, step):
+        return UploadReceipt(next(ids), path.stat().st_size)
+    def trash(remote_id):
+        if fail:
+            raise OSError("temporary failure")
+    backend = FakeCloudBackend(on_upload_checkpoint=upload, on_trash_file=trash)
+    manager = ZeroFuseSyncManager(backend, checkpoint_dir=root, staging_dir=stage)
+    _write_checkpoint(root, 1, b"one")
+    assert manager.sync_latest_checkpoint().remote_id == "a"
+    _write_checkpoint(root, 2, b"two")
+    assert manager.sync_latest_checkpoint().remote_id == "b"
+    assert manager.snapshot()["pending_trash_ids"] == ["a"]
+    fail = False
+    _write_checkpoint(root, 3, b"three")
+    assert manager.sync_latest_checkpoint().remote_id == "a"
+    assert backend.trashed_ids == ["b"]
+    assert manager.snapshot()["pending_trash_ids"] == []
+
+
+def test_final_flush_timeout_is_bounded_and_repeated_stop_returns_same_result(tmp_path):
+    root, stage = tmp_path / "ckpt", tmp_path / "staging"
+    _write_checkpoint(root, 1, b"one")
+    entered, release = threading.Event(), threading.Event()
+    def block_final(path, name, step):
+        if step == 2:
+            entered.set()
+            assert release.wait(5)
+    backend = FakeCloudBackend(on_upload_checkpoint=block_final)
+    manager = ZeroFuseSyncManager(backend, checkpoint_dir=root, staging_dir=stage)
+    loop = BackgroundSyncLoop(manager, interval_seconds=60)
+    loop.start()
+    deadline = time.monotonic() + 3
+    while manager.last_uploaded_step != 1 and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert manager.last_uploaded_step == 1
+    _write_checkpoint(root, 2, b"two")
+    try:
+        with pytest.raises(TimeoutError, match="final flush"):
+            loop.stop(timeout=.05)
+        assert entered.wait(3) and loop.is_running
+        with pytest.raises(RuntimeError, match="stopping"):
+            loop.start()
+    finally:
+        release.set()
+    result = loop.stop(timeout=3)
+    assert result["uploaded_step"] == 2 and result["checkpoint_synced"]
+    assert result["quality_passed"] is False
+    # A caller cannot mutate the cached lifecycle result.
+    result["pending_trash_ids"].append("injected")
+    second = loop.stop(timeout=3)
+    assert second["pending_trash_ids"] == [] and second["uploaded_step"] == 2
+    assert len(backend.checkpoint_uploads) == 2 and not loop.is_running
+
+
+def test_root_replaced_after_discovery_cannot_upload_other_stream(tmp_path, monkeypatch):
+    import inkcat.colab_sync as sync
+    root, stage = tmp_path / "ckpt", tmp_path / "staging"
+    _write_checkpoint(root, 1, b"prior")
+    backend = FakeCloudBackend()
+    manager = ZeroFuseSyncManager(backend, checkpoint_dir=root, staging_dir=stage)
+    first = manager.sync_latest_checkpoint()
+    _write_checkpoint(root, 2, b"new legitimate payload")
+    original = sync.checkpoint_candidates
+    def replace_after_list(path):
+        candidates = original(path)
+        root.rename(tmp_path / "old-root")
+        _write_checkpoint(root, 2, b"unrelated replacement payload")
+        return candidates
+    monkeypatch.setattr(sync, "checkpoint_candidates", replace_after_list)
+    assert manager.sync_latest_checkpoint() is None
+    assert manager.last_remote_id == first.remote_id
+    assert backend.trashed_ids == [] and len(backend.checkpoint_uploads) == 1
+
+
+def test_dangling_root_symlink_is_not_treated_as_absent_stream(tmp_path):
+    root = tmp_path / "dangling"
+    root.symlink_to(tmp_path / "absent", target_is_directory=True)
+    backend = FakeCloudBackend()
+    manager = ZeroFuseSyncManager(backend, checkpoint_dir=root, staging_dir=tmp_path / "staging")
+    with pytest.raises(ValueError, match="symlink target is missing"):
+        manager.sync_latest_checkpoint()
+    assert backend.checkpoint_uploads == [] and backend.trashed_ids == []

@@ -52,6 +52,12 @@
 - Runner 在模型分配前检查 v1 完整封装、step/阶段/模型/optimizer 声明、命名模型形状、saved update settings、seed、训练数据 fingerprint、游标/目标 ledger、全部已知词表声明及 RNG 格式；仅读取一次 artifact，把同一已检快照传给 trainer。Live 阶段仍严格核对实际参数组/状态形状、模型值/目标 dtype、optimizer/scaler 及 RNG，防止对不同模型误恢复。源文件变化在加载、进入/完成 state 应用边界检查；若已发生部分应用，trainer 保持阻断。旧合法缺失字段的兼容与警告不变。
 - Private mmap 是写时复制，不代表外部原地改写后的不可变内容。恢复后仅复制实际 optimizer 仍引用的 CPU 源 storage，已转入 CUDA 的大矩无需再复制；共享 backing storage 的 view 保持同一新 storage。在真实 CPU 小型回归中，旧映射直用会让外部改写的 moment 变为 999，解除别名后原值不变。小型 48 MiB 三 storage 文件只读 metadata 的 Linux RSS 增量，eager 为 50,832 KiB、mmap 为 1,668 KiB（非完整恢复峰值或 CUDA/Drive 性能结果）。保存不显式构造整模型 CPU 副本，交给 Torch ZIP 按 storage 序列化；实际 GPU→CPU 传输/峰值尚未实测。快照不是防恶意并发或底层文件系统错误的事务/hash 保证，禁止读取中原地覆盖，跨 VM 仍须唯一 writer。
 
+### Zero-FUSE 同步生命周期（`colab_sync.py`）
+
+- `SyncBackend` 仍是调用者注入的纯标准库协议，无内置云端鉴权/网络访问。状态 JSON 及 checkpoint 均先用受控临时文件复制，校验源 lstat/fstat regular、非空、dev/ino/size/mtime/ctime 与实际写入字节，支持时以 O_NOFOLLOW/O_NONBLOCK 防 symlink/FIFO 替换。复制过程中察觉修改/删除时不上传，下次重试；复制结束后 live 原文件即使被正常 prune/replace，backend 仍读同一快照。status dedup 按路径、远端名及完整文件身份，不只 mtime/size。后台快照临时文件不进入候选 checkpoint 编号。
+- 一个 manager 绑定一个 canonical checkpoint 根和观察到的目录 inode；其他根明确拒绝，同名目录换 inode 不轮换。操作锁序列化整个 run_once（receipt/步数对应同一次事务），状态锁独立，慢 backend 不阻塞 snapshot/计数。远端回执仅 size-verified，确认 newer 上传后才推进 pointer，再 trash 已被替代的 ID；失败保留 pending 并重试，最新 ID 若复用永不删除。要求 backend ID 稳定、trash 幂等及调用者唯一 writer，不宣称远端 hash 验证、分布式锁或进程重启后持久化重试队列。staging 清理是 best effort，失败显式计数/路径，不撤销已验证 receipt。
+- 定时及最终 flush 同一 worker 执行；`stop(timeout)` 涵盖等待当前同步和最终 flush，超时抛 TimeoutError 但 worker 未取消、可再次 stop；stop 幂等直到下一次 start，停止中拒绝 restart。周期性未捕获异常单独记录，最终异常返回给 stop 调用者。没有并发第二次 flush 或取消正在进行的 backend 请求的保证。所有这些均以本地合成文件/注入假 backend 验证，未访问 Drive、S3 或真实生产 checkpoint。
+
 ### 随机性、续训与采样隔离（`randomness.py`）
 
 - `seed` 严格接受 Torch 可表示的整数（`[-2**63, 2**64-1]`），不把布尔/小数静默截断；packed 原有 `random.Random(seed)` 排列不变。新 full-state v1 增加 `rng_state_dict`（Python、本进程 Torch CPU、所选 CUDA 的 byte state 与设备/Torch 版本），恢复前以独立生成器验证格式和状态，不以损坏 RNG 替换 live 权重。完整恢复成功后再设置随机状态，若设置失败尝试恢复先前 RNG，并沿用 trainer 失败后禁止更新/保存的契约。旧 v1 无 RNG 允许但警告，跨 CPU/CUDA 只恢复可用部分、跨索引/版本明确口径；这只保证已保存边界的 RNG 延续，不保证此前历史或 CUDA/其他版本位级一致。
