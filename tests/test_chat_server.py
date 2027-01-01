@@ -756,9 +756,10 @@ def test_web_chat_server_end_to_end_with_tiny_fp16_engine(monkeypatch, tmp_path:
             assert sstatus == 200
             tokens.append(json.loads(sraw)["session_token"])
         replies = []
+        receipt_payload = json.dumps({**json.loads(payload), "request_id": 1}).encode()
         for token in tokens:
             sstatus, _, sraw = _http_request(
-                host, port, "POST", "/api/chat", body=payload,
+                host, port, "POST", "/api/chat", body=receipt_payload,
                 headers={"Content-Type": "application/json", "X-Inkcat-Session": token},
             )
             assert sstatus == 200
@@ -767,6 +768,11 @@ def test_web_chat_server_end_to_end_with_tiny_fp16_engine(monkeypatch, tmp_path:
         assert replies[0]["reply"] == replies[1]["reply"]
         assert [r["history_turns"] for r in replies] == [1, 1]
         assert engine.session.num_turns == 0
+        sstatus, _, sraw = _http_request(
+            host, port, "POST", "/api/chat", body=receipt_payload,
+            headers={"Content-Type": "application/json", "X-Inkcat-Session": tokens[0]},
+        )
+        assert sstatus == 200 and json.loads(sraw) == replies[0]
         sstatus, _, _ = _http_request(host, port, "POST", "/api/reset", body=b"",
                                       headers={"X-Inkcat-Session": tokens[0]})
         assert sstatus == 200

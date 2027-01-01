@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
@@ -49,12 +50,33 @@ DEFAULT_SERVER_PORT = 8765
 DEFAULT_MAX_BODY_BYTES = 65536
 DEFAULT_SERVE_MAX_HISTORY_TURNS = 6
 _MAX_WEB_SESSIONS = 64
+_MAX_CHAT_REQUESTS = 8
+_MAX_HTTP_CONNECTIONS = 32
+_MAX_REQUEST_ID = 2**53 - 1
 _REQUEST_TIMEOUT_SECONDS = 15.0
 _BODY_ERROR = object()
 
 
 class _SessionExpired(ValueError):
     pass
+
+
+class _SessionConflict(ValueError):
+    pass
+
+
+class _ServerBusy(RuntimeError):
+    pass
+
+
+@dataclass
+class _WebSession:
+    session: ChatSession
+    sequence: int = 0
+    reset_revision: int = 0
+    pins: int = 0
+    receipt: Optional[tuple[int, tuple, bytes]] = None
+
 
 DEFAULT_PROMPT_CHIPS: tuple[tuple[str, str], ...] = (
     ("文言聊天", "子曰：学而时习之，不亦说乎？请以古风简答。"),
@@ -1009,7 +1031,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         </fieldset>
 
         <p class="meta-note">
-          默认仅监听本机回环地址，每次打开页面新建独立会话。无外部资源；输出仅作预览研究用途（quality_passed: false）。
+          默认仅监听本机回环地址，__SESSION_NOTE__。无外部资源；输出仅作预览研究用途（quality_passed: false）。
         </p>
       </aside>
     </div>
@@ -1053,6 +1075,10 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       let maxHistoryTurns = __MAX_HISTORY_TURNS__;
       let isBusy = false;
       let lastCompositionEndAt = null;
+      let nextRequestId = 1;
+      let pendingRequest = null;
+      let requiresReset = false;
+      let displayRevision = 0;
 
       function showError(message) {
         errorText.textContent = message;
@@ -1073,7 +1099,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
       function setBusy(busy, statusText) {
         isBusy = busy;
-        sendBtn.disabled = busy;
+        sendBtn.disabled = busy || requiresReset;
+        sendBtn.textContent = pendingRequest ? "重试上一轮" : "发送";
         resetBtn.disabled = busy;
         liveStatus.textContent = statusText;
         statusBadge.textContent = busy ? "状态: 推演中" : "状态: 就绪";
@@ -1144,7 +1171,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
           return;
         }
         input.value = btn.getAttribute("data-prompt") || "";
-        clearError();
+        if (!pendingRequest && !requiresReset) clearError();
         input.focus();
       });
 
@@ -1166,12 +1193,13 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       });
 
       input.addEventListener("input", function () {
-        if (!errorBanner.hidden) {
+        if (!errorBanner.hidden && !pendingRequest && !requiresReset) {
           clearError();
         }
       });
 
       async function refreshHealth() {
+        const observedRevision = displayRevision;
         try {
           const resp = await fetch("/api/health", { method: "GET", cache: "no-store", headers: apiHeaders(false) });
           if (!resp.ok) {
@@ -1184,7 +1212,9 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
           if (data.device) {
             deviceBadge.textContent = "设备: " + String(data.device);
           }
-          updateTurns(data.history_turns || 0, data.max_history_turns);
+          if (!isBusy && observedRevision === displayRevision) {
+            updateTurns(data.history_turns || 0, data.max_history_turns);
+          }
         } catch (_err) {
           statusBadge.textContent = "状态: 连接异常";
         }
@@ -1200,58 +1230,82 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
       form.addEventListener("submit", async function (event) {
         event.preventDefault();
-        if (isBusy) {
+        if (isBusy || requiresReset) {
           return;
         }
         const draft = input.value;
-        const message = draft.trim();
-        if (!message) {
-          showError("请输入内容后再发送。");
-          input.focus();
-          return;
+        let attempt = pendingRequest;
+        if (!attempt) {
+          const message = draft.trim();
+          if (!message) {
+            showError("请输入内容后再发送。");
+            input.focus();
+            return;
+          }
+          const maxNewTokens = Number.parseInt(maxTokensInput.value, 10);
+          if (!Number.isInteger(maxNewTokens) || maxNewTokens <= 0) {
+            showError("max_new_tokens 须为正整数。");
+            maxTokensInput.focus();
+            return;
+          }
+          const payload = {
+            message: message,
+            temperature: Number(tempInput.value),
+            top_p: Number(topPInput.value),
+            repetition_penalty: Number(repInput.value),
+            max_new_tokens: maxNewTokens
+          };
+          if (sessionToken) payload.request_id = nextRequestId;
+          attempt = {draft: draft, payload: payload};
         }
-        const maxNewTokens = Number.parseInt(maxTokensInput.value, 10);
-        if (!Number.isInteger(maxNewTokens) || maxNewTokens <= 0) {
-          showError("max_new_tokens 须为正整数。");
-          maxTokensInput.focus();
-          return;
-        }
-
+        // The button explicitly says "retry last turn" after an ambiguous
+        // result. Freeze the original request including sampling controls;
+        // any newer draft remains intact after a successful replay.
+        if (sessionToken) pendingRequest = attempt;
+        const message = attempt.payload.message;
         clearError();
+        displayRevision += 1;
         setBusy(true, "灵猫推演中…");
 
         try {
           const resp = await fetch("/api/chat", {
             method: "POST",
             headers: apiHeaders(true),
-            body: JSON.stringify({
-              message: message,
-              temperature: Number(tempInput.value),
-              top_p: Number(topPInput.value),
-              repetition_penalty: Number(repInput.value),
-              max_new_tokens: maxNewTokens
-            })
+            body: JSON.stringify(attempt.payload)
           });
           const data = await parseJsonSafe(resp);
           if (!resp.ok) {
+            if (resp.status === 400 || resp.status === 415) pendingRequest = null;
             showError(data.error ? "请求失败：" + String(data.error) : "请求失败（HTTP " + String(resp.status) + "）");
+            if (resp.status === 409 || resp.status === 410) {
+              requiresReset = true;
+              pendingRequest = null;
+              showError("会话请求已过期或顺序冲突，请重置或刷新后再试。");
+            }
             setBusy(false, "发生错误");
             return;
           }
-          if (typeof data.reply !== "string") {
-            showError("服务返回无效回复；请重置或刷新后重试。");
+          if (typeof data.reply !== "string" || (sessionToken && (
+            data.request_id !== attempt.payload.request_id ||
+            data.next_request_id !== attempt.payload.request_id + 1
+          ))) {
+            showError(sessionToken ? "未收到有效回执；请重试上一轮或重置。" : "服务返回无效回复；请重置或刷新后重试。");
             setBusy(false, "发生错误");
             return;
           }
+          if (sessionToken) nextRequestId = data.next_request_id;
+          pendingRequest = null;
           appendMessage("user", message, null);
           appendMessage("assistant", data.reply, data);
-          if (input.value === draft) input.value = "";
+          if (input.value === attempt.draft) input.value = "";
           if (typeof data.history_turns === "number") {
             updateTurns(data.history_turns, maxHistoryTurns);
           }
           setBusy(false, "已回复（耗时 " + Number(data.latency_ms || 0).toFixed(1) + " ms）");
         } catch (_err) {
-          showError("连接中断，本轮或已提交；输入已保留，请重置或刷新后再试。");
+          showError(sessionToken
+            ? "连接中断；可重试上一轮获取同一回执，新输入不会覆盖原请求。"
+            : "连接中断，本轮或已提交；输入已保留，请重置或刷新后再试。");
           setBusy(false, "连接失败");
         }
       });
@@ -1261,6 +1315,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
           return;
         }
         clearError();
+        displayRevision += 1;
         setBusy(true, "正在重置对话…");
         try {
           const resp = await fetch("/api/reset", { method: "POST", headers: apiHeaders(false) });
@@ -1270,6 +1325,15 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
             setBusy(false, "重置失败");
             return;
           }
+          if (sessionToken && (!Number.isSafeInteger(data.next_request_id) || data.next_request_id <= 0)) {
+            requiresReset = true;
+            showError("重置回执无效，请再次重置或刷新。");
+            setBusy(false, "重置失败");
+            return;
+          }
+          if (sessionToken) nextRequestId = data.next_request_id;
+          pendingRequest = null;
+          requiresReset = false;
           while (transcript.firstChild) {
             transcript.removeChild(transcript.firstChild);
           }
@@ -1278,7 +1342,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
           setBusy(false, "对话历史已清空");
           input.focus();
         } catch (_err) {
-          showError("无法连接本地服务。");
+          if (sessionToken) requiresReset = true;
+          showError(sessionToken ? "重置连接中断；请再次重置或刷新。" : "无法连接本地服务。");
           setBusy(false, "连接失败");
         }
       });
@@ -1325,52 +1390,90 @@ class ChatServerApp:
         self.default_top_p = float(top_p)
         self.default_repetition_penalty = float(repetition_penalty)
         self.seed = seed
+        # Registry and model operations are different authorities. Never hold
+        # the registry while waiting on or running potentially slow inference.
         self._lock = threading.RLock()
-        self._sessions: OrderedDict[str, ChatSession] = OrderedDict()
+        self._generation_lock = threading.Lock()
+        self._chat_slots = threading.BoundedSemaphore(_MAX_CHAT_REQUESTS)
+        self._sessions: OrderedDict[str, _WebSession] = OrderedDict()
+        self._closed = False
         try:
-            parameters = inspect.signature(engine.reply).parameters
-            self._session_capable = "session" in parameters or any(
-                p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+            parameter = inspect.signature(engine.reply).parameters.get("session")
+            self._session_capable = parameter is not None and parameter.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
             )
         except (AttributeError, TypeError, ValueError):
             self._session_capable = False
         self._chips_html = _render_prompt_chips_html()
 
+    def _require_open(self) -> None:
+        if self._closed:
+            raise _ServerBusy("server is closing")
+
+    def close(self) -> None:
+        """Fence waiting/running drafts; a native model call cannot be killed."""
+        with self._lock:
+            self._closed = True
+
     def new_session(self) -> Optional[str]:
-        """Mint an isolated, bounded, in-memory page-session token."""
+        """Mint a bounded token, never evicting an admitted active session."""
         if not self._session_capable:
             return None
         with self._lock:
+            self._require_open()
+            if len(self._sessions) >= _MAX_WEB_SESSIONS:
+                evict = next((key for key, record in self._sessions.items() if not record.pins), None)
+                if evict is None:
+                    raise _ServerBusy("all web sessions are busy")
+                del self._sessions[evict]
             token = secrets.token_urlsafe(24)
+            while token in self._sessions:
+                token = secrets.token_urlsafe(24)
             default = getattr(self.engine, "session", None)
-            self._sessions[token] = ChatSession(
+            self._sessions[token] = _WebSession(ChatSession(
                 max_history_turns=_engine_max_history_turns(self.engine),
                 max_context_tokens=getattr(default, "max_context_tokens", None),
-            )
-            while len(self._sessions) > _MAX_WEB_SESSIONS:
-                self._sessions.popitem(last=False)
+            ))
             return token
 
-    def _session(self, token: Optional[str]) -> Optional[ChatSession]:
+    def _record(self, token: Optional[str]) -> Optional[_WebSession]:
         if token is None:
             return None
-        session = self._sessions.get(token)
-        if session is None:
+        record = self._sessions.get(token)
+        if record is None:
             raise _SessionExpired("web session expired or unknown; open a new page/session")
         self._sessions.move_to_end(token)
-        return session
+        return record
+
+    @staticmethod
+    def _receipt(record: _WebSession, request_id: Optional[int], signature: tuple):
+        if request_id is None:
+            return None
+        if record.receipt is not None and record.receipt[0] == request_id:
+            if record.receipt[1] != signature:
+                raise _SessionConflict("request id already committed with different input")
+            # Return a fresh structure; neither direct callers nor the HTTP
+            # serializer can mutate the retained receipt.
+            return json.loads(record.receipt[2])
+        if request_id != record.sequence + 1:
+            raise _SessionConflict("request id is stale or out of sequence; reset or open a new page")
+        return None
 
     def health_payload(self, session_token: Optional[str] = None) -> dict[str, Any]:
         with self._lock:
-            session = self._session(session_token)
+            self._require_open()
+            record = self._record(session_token)
+            session = record.session if record is not None else None
             history_turns = session.num_turns if session is not None else _engine_history_turns(self.engine)
             max_history_turns = session.max_history_turns if session is not None else _engine_max_history_turns(self.engine)
-            preset = str(getattr(self.engine, "preset", "unknown"))
-            device = str(getattr(self.engine, "device", "unknown"))
-        return {
-            "status": "ok", "preset": preset, "device": device, "ready": True,
-            "history_turns": history_turns, "max_history_turns": max_history_turns, "quality_passed": False,
-        }
+            result = {
+                "status": "ok", "preset": str(getattr(self.engine, "preset", "unknown")),
+                "device": str(getattr(self.engine, "device", "unknown")), "ready": True,
+                "history_turns": history_turns, "max_history_turns": max_history_turns, "quality_passed": False,
+            }
+            if record is not None:
+                result.update(next_request_id=record.sequence + 1, busy=bool(record.pins))
+            return result
 
     def handle_chat(self, payload: Any, session_token: Optional[str] = None) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -1400,24 +1503,79 @@ class ChatServerApp:
             repetition_penalty=repetition_penalty,
         )
 
-        with self._lock:
-            session = self._session(session_token)
-            t0 = time.perf_counter()
-            reply_kwargs: dict[str, Any] = {
-                "max_new_tokens": max_new_tokens,
-                "temperature": temperature,
-                "top_k": top_k,
-                "top_p": top_p,
-                "repetition_penalty": repetition_penalty,
-            }
-            if self.seed is not None:
-                reply_kwargs["seed"] = self.seed
-            if session is not None:
-                reply_kwargs["session"] = session
-            result = self.engine.reply(message, **reply_kwargs)
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            history_turns = session.num_turns if session is not None else _engine_history_turns(self.engine)
+        request_id = payload.get("request_id")
+        if "request_id" in payload and (
+            session_token is None or type(request_id) is not int or not 1 <= request_id <= _MAX_REQUEST_ID
+        ):
+            raise ValueError("request_id requires a web session and a positive safe integer")
+        signature = (message, max_new_tokens, temperature, top_k, top_p, repetition_penalty, self.seed)
+        if not self._chat_slots.acquire(blocking=False):
+            raise _ServerBusy("chat queue is full; retry shortly")
+        record = None
+        pinned = False
+        try:
+            with self._lock:
+                self._require_open()
+                record = self._record(session_token)
+                if record is not None:
+                    cached = self._receipt(record, request_id, signature)
+                    if cached is not None:
+                        return cached
+                    record.pins += 1
+                    pinned = True
+                    reset_revision = record.reset_revision
+            with self._generation_lock:
+                with self._lock:
+                    self._require_open()
+                    if record is not None:
+                        if record.reset_revision != reset_revision:
+                            raise _SessionConflict("session was reset while request was waiting")
+                        cached = self._receipt(record, request_id, signature)
+                        if cached is not None:
+                            return cached
+                        live = record.session
+                    else:
+                        default = getattr(self.engine, "session", None)
+                        live = default if self._session_capable and isinstance(default, ChatSession) else None
+                    fork, revision = live._fork_transaction() if live is not None else (None, None)
+                reply_kwargs = {
+                    "max_new_tokens": max_new_tokens, "temperature": temperature, "top_k": top_k,
+                    "top_p": top_p, "repetition_penalty": repetition_penalty,
+                }
+                if self.seed is not None:
+                    reply_kwargs["seed"] = self.seed
+                if fork is not None:
+                    reply_kwargs["session"] = fork
+                t0 = time.perf_counter()
+                result = self.engine.reply(message, **reply_kwargs)
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                history_turns = fork.num_turns if fork is not None else _engine_history_turns(self.engine)
+                response = self._format_result(result, history_turns, latency_ms, fork is not None)
+                with self._lock:
+                    self._require_open()
+                    if record is not None:
+                        if record.reset_revision != reset_revision:
+                            raise _SessionConflict("session was reset during generation")
+                        sequence = record.sequence + 1
+                        response["next_request_id"] = sequence + 1
+                        if request_id is not None:
+                            response["request_id"] = request_id
+                    # Prove the exact response can be serialized before the
+                    # draft's only live-history commit.
+                    serialized = _json_bytes(response)
+                    if live is not None and not live._commit_transaction(fork, revision, message, response["reply"]):
+                        raise _SessionConflict("session changed during generation; reply discarded")
+                    if record is not None:
+                        record.sequence = sequence
+                        record.receipt = (sequence, signature, serialized) if request_id is not None else None
+                    return response
+        finally:
+            if pinned:
+                with self._lock:
+                    record.pins -= 1
+            self._chat_slots.release()
 
+    def _format_result(self, result, history_turns: int, latency_ms: float, staged: bool):
         if not isinstance(result, dict) or not isinstance(result.get("reply"), str):
             raise RuntimeError("chat engine returned an invalid reply payload")
         metrics = result.get("metrics", {})
@@ -1427,7 +1585,7 @@ class ChatServerApp:
         declared_turns = metrics_dict.get("history_turns", history_turns)
         if type(declared_turns) is not int or declared_turns < 0:
             raise RuntimeError("chat engine returned invalid history count")
-        if session is None and getattr(self.engine, "session", None) is None:
+        if not staged and getattr(self.engine, "session", None) is None:
             history_turns = declared_turns
         elif declared_turns != history_turns:
             raise RuntimeError("chat engine history count differs from committed session")
@@ -1464,24 +1622,31 @@ class ChatServerApp:
         return response
 
     def handle_reset(self, session_token: Optional[str] = None) -> dict[str, Any]:
-        with self._lock:
-            session = self._session(session_token)
-            if session is not None:
-                session.reset()
-                history_turns = session.num_turns
+        if session_token is not None:
+            with self._lock:
+                self._require_open()
+                record = self._record(session_token)
+                record.session.reset()
+                record.reset_revision += 1
+                # Invalidate even the next queued request id, not just the
+                # most recent receipt. A lost old response cannot replay
+                # into a reset conversation.
+                record.sequence += 1
+                record.receipt = None
+                return {"status": "reset", "history_turns": 0, "next_request_id": record.sequence + 1}
+        # Preserve the legacy engine's reset callback and serialize it with
+        # the model, since an arbitrary legacy backend may not own ChatSession.
+        with self._generation_lock:
+            with self._lock:
+                self._require_open()
+            reset_fn = getattr(self.engine, "reset", None)
+            if callable(reset_fn):
+                reset_fn()
             else:
-                reset_fn = getattr(self.engine, "reset", None)
-                if callable(reset_fn):
-                    reset_fn()
-                else:
-                    default_session = getattr(self.engine, "session", None)
-                    if default_session is not None and callable(getattr(default_session, "reset", None)):
-                        default_session.reset()
-                history_turns = _engine_history_turns(self.engine)
-        return {
-            "status": "reset",
-            "history_turns": history_turns,
-        }
+                default_session = getattr(self.engine, "session", None)
+                if default_session is not None and callable(getattr(default_session, "reset", None)):
+                    default_session.reset()
+            return {"status": "reset", "history_turns": _engine_history_turns(self.engine)}
 
     def render_index_html(self, nonce: str) -> str:
         with self._lock:
@@ -1489,6 +1654,7 @@ class ChatServerApp:
             health = self.health_payload(token)
         replacements = {
             "__SESSION_TOKEN__": json.dumps(token or ""),
+            "__SESSION_NOTE__": ("每次打开页面新建独立会话" if token else "此后端使用共享默认会话"),
             "__CSP_NONCE__": html.escape(nonce, quote=True),
             "__PRESET__": html.escape(str(health["preset"]), quote=True),
             "__DEVICE__": html.escape(str(health["device"]), quote=True),
@@ -1518,7 +1684,40 @@ class InkcatChatHTTPServer(ThreadingHTTPServer):
         app: ChatServerApp,
     ) -> None:
         self.app = app
+        self._connection_slots = threading.BoundedSemaphore(_MAX_HTTP_CONNECTIONS)
         super().__init__(server_address, handler_class)
+
+    def process_request(self, request, client_address):
+        if not self._connection_slots.acquire(blocking=False):
+            body = b'{"error":"HTTP connection capacity reached; retry shortly"}'
+            headers = (
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\n"
+                b"Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
+                b"Retry-After: 1\r\nContent-Length: " + str(len(body)).encode("ascii") + b"\r\n\r\n"
+            )
+            try:
+                request.settimeout(.1)
+                request.sendall(headers + body)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
+
+    def server_close(self):
+        self.app.close()
+        super().server_close()
 
 
 class _InkcatChatHTTPServerV6(InkcatChatHTTPServer):
@@ -1592,6 +1791,12 @@ class _ChatRequestHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         self.connection.settimeout(_REQUEST_TIMEOUT_SECONDS)
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            self.close_connection = True
 
     def _request_path(self) -> Optional[str]:
         try:
@@ -1716,15 +1921,23 @@ class _ChatRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/":
             nonce = secrets.token_urlsafe(16)
-            page = self.server.app.render_index_html(nonce)
+            try:
+                page = self.server.app.render_index_html(nonce)
+            except _ServerBusy as exc:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)}, extra_headers={"Retry-After": "1"})
+                return
             self._send_html(HTTPStatus.OK, page, nonce=nonce)
             return
         if path == "/api/session":
-            token = self.server.app.new_session()
+            try:
+                token = self.server.app.new_session()
+            except _ServerBusy as exc:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)}, extra_headers={"Retry-After": "1"})
+                return
             if token is None:
                 self._send_json(HTTPStatus.NOT_IMPLEMENTED, {"error": "engine does not support isolated sessions"})
             else:
-                self._send_json(HTTPStatus.OK, {"session_token": token, "quality_passed": False})
+                self._send_json(HTTPStatus.OK, {"session_token": token, "next_request_id": 1, "quality_passed": False})
             return
         if path == "/api/health":
             token = self._session_token()
@@ -1734,6 +1947,8 @@ class _ChatRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, self.server.app.health_payload(token))
             except _SessionExpired as exc:
                 self._send_json(HTTPStatus.GONE, {"error": str(exc)})
+            except _ServerBusy as exc:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)}, extra_headers={"Retry-After": "1"})
             return
         if path in ("/api/chat", "/api/reset"):
             self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method not allowed; use POST"},
@@ -1761,6 +1976,12 @@ class _ChatRequestHandler(BaseHTTPRequestHandler):
                     response = self.server.app.handle_chat(payload, token)
             except _SessionExpired as exc:
                 self._send_json(HTTPStatus.GONE, {"error": str(exc)})
+                return
+            except _SessionConflict as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
+            except _ServerBusy as exc:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)}, extra_headers={"Retry-After": "1"})
                 return
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})

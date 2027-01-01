@@ -60,6 +60,7 @@
 - `chat` 单轮 CLI 在加载完整模型前核对生成预算及实际可见 prompt token 数。chat、eval-chat、训练固定样本共用 `generated_suffix`，核对单行 shape、整数 ID、完整原 prompt、模型 vocab 范围及至少一个生成 token/预算；合法未映射的词表 ID 仍计未知，不把无效输出伪装成文学质量。chat 计时包含生成结果读回 host 后的设备同步；REPL 生成中 Ctrl-C 取消本轮，输入阶段退出。所有离线报告 `quality_passed=false`。
 
 ### 本地 Web Playground 与 HTTP 会话边界（`chat_server.py`）
+- Web 推理/会话生命周期：真实引擎在隔离草稿 ChatSession 生成并核对实际单轮、EOS、指标/JSON 后才以版本比较提交，stateless 模式也校验实际 draft turn（不在 live 保留文本）；reset/close 使待提交草稿失效。独立 registry 锁、模型串行锁和有界入场（8 chat/32 HTTP handler/64会话）保证慢推理不垄断 health 或新会话；活跃会话 pin 防淘汰。token 可选顺序 request_id 回放最后完整成功回执，reset 递增序号且移除回执，过期/冲突 409；页面断链冻结原请求并保留新草稿。仅内存单回执，非持久化幂等；旧无 token API 保留，不承诺断链重放；不可中断原生模型调用。显式 session 参数是隔离契约，旧 **kwargs 后端不再虚报隔离。
 
 - Standalone `python -m inkcat.chat_server` 与 runner `serve` 共用参数/预检；默认回环，生成预算越界先拒绝，不分配模型。保留原直接回环无 token 默认会话 API；浏览器每页/GET API session mint 独立随机 token 和 R22 ChatSession，最多64个内存会话按最近访问淘汰，未识别 token 返回410，不能回退到他人历史。token 隔离会话而非用户认证；显式远程可信网络才允许绑定，非回环 API 必须有 token，不提供 TLS/访问控制，不可公开互联网。模型操作串行，每个 session 独立 seed/重置。
 - 请求 Host/port 必须匹配监听策略，存在 Origin/Fetch-Site 时拒绝跨源/站 API mutation；不提供跨源 preflight；chat 仅 JSON media type，严格 Content-Length 唯一性、Transfer-Encoding、大小、GET 无 body、socket 读 timeout，拒绝重复键/NaN/Infinity/非法 Unicode，JSON null 返回400而非无响应。未消费 body 的错误主动关闭连接，engine 无效结果返回有限 JSON 500，不向客户端泄漏内部异常路径。CSP nonce、HTML 单次替换及 textContent 保留离线页面边界。

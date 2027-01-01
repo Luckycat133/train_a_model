@@ -25,6 +25,7 @@
 - **Web Playground / 并行初始化合并**：恢复 pretrain weights-only init CLI 与完整 provenance，保留 R22 生成校验；同源/Host/HTTP framing 安全、严格 JSON、浏览器独立有界会话、草稿/错误边界、runner serve 别名。
 - **多轮 SFT 模板、目标与切分契约**：统一 Unicode/legacy 模板和掩码，防止半截控制标记吞 EOS，拒绝结构化 payload 注入及文本 JSONL 静默丢附件；全轮监督按实际可见前缀/监督段检查 train/val 泄漏，新增有效正文/未知/仅 EOS 诊断，eval 支持 system 历史及严格文本 JSON，正常旧特征与恢复指纹保持一致。
 - **优化器/AMP 数值持久态契约**：已知 AdamW/SGD/Adafactor moment、step、算法组参数与 GradScaler 预检/恢复/保存一致，检查实际 destination dtype 范围、非法 scale 及非有限权重，失败不覆盖既有 checkpoint；标量归约无整份 moment 转换，保留合法旧状态及当前设备派发，CPU 双版验证。
+- **Web 会话与请求生命周期**：显式隔离契约、独立草稿验证后版本提交，非法响应/reset/关闭不留幽灵轮次；注册表/模型锁分离、有界 HTTP/模型入场、活跃 pin、token 顺序单回执断链重放与前端草稿恢复。回环并发/真实小型 CPU 回归，不是生产认证或部署。
 - **双轨 CI 验证**：纯标准库 76 项回归在 Python 3.9/3.11/3.12 全绿；新增 `.github/workflows/ci.yml` `torch-cpu-kernels` 作业，在真实 PyTorch CPU 上验证分块 CE 梯度等价、融合算子前反向、KV Cache 一致性、Adafactor 与原子检查点恢复（恒保 `quality_passed=false`）。
 
 ## [inkcat-v0.1] - 2026-12-29（归档发布 · 基于 `v0.10.38`）

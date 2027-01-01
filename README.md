@@ -79,7 +79,11 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 
 ## 本地 Web Playground
 
-`python -m inkcat.chat_server --checkpoint model_fp16.pt --tokenizer-path vocab.json --device auto`（同样可用 `python -m inkcat.colab_runner serve ...`），默认仅监听 `http://127.0.0.1:8765/`。每次打开页面获得独立、有界、仅内存的会话 token；刷新是新会话，旧会话可能淘汰。浏览器以 `X-Inkcat-Session` 传递 token，直接 API 可先 GET `/api/session` 再调用 `/api/chat`、`/api/reset`、`/api/health`；原无 token 的回环调用仍使用默认会话。拒绝不匹配 Host/Origin/Fetch-Site、歧义长度、非严格 JSON 与无效 Unicode，不把错误请求写入对话。页面成功回复后才加入 transcript，失败保留输入；连接中断可能已提交，需重置或刷新新会话。显式 `--allow-remote` 仅用于可信网络，非回环 API 需 session token，但它**不是认证或 TLS**，勿公开互联网。CPU tiny 与回环 fake backend 验证，不是生产部署、Mac GPU 或文学质量验收。
+`python -m inkcat.chat_server --checkpoint model_fp16.pt --tokenizer-path vocab.json --device auto`（同样可用 `python -m inkcat.colab_runner serve ...`），默认仅监听 `http://127.0.0.1:8765/`。每次打开页面获得独立、有界、仅内存的会话 token；刷新是新会话，闲置旧会话可能淘汰。显式 `session` 后端才支持隔离，原无 token 的回环调用仍保留默认会话；任意旧后端若无该契约，页面明确提示共享会话且不提供隔离 token。
+
+浏览器以 `X-Inkcat-Session` 传递 token，直接 API 可先 GET `/api/session` 再调用 `/api/chat`、`/api/reset`、`/api/health`。支持 token 范围内每轮可选整数 `request_id`，从 `next_request_id`（新会话 1）按顺序提交。相同最近 ID 与等价输入返回同一完整回执，不重新生成；旧/冲突/跳号 ID 返回 409，reset 清除旧回执并推进序号。页面自动使用序号，断链时冻结原请求可“重试上一轮”，同时保留新草稿；先收到有效回执才加入 transcript。仅内存保持最近一次成功回执，不是持久化事务；刷新、淘汰或进程中止后需新会话。旧无 token API 不保证断链重放。
+
+真实引擎先在独立草稿 ChatSession 生成，核对单轮内容、计数、EOS、诊断与 JSON 后才与活动会话版本一起提交；坏回复或中途 reset 不留下幽灵轮次。单模型串行推理，独立注册表锁保持 health/新页面/会话 reset 响应，最多 8 个已入场/排队 chat、32 个 HTTP handler、64 个会话，活跃会话不淘汰，过载返回 503；关闭时拒绝待提交草稿，不承诺中断原生模型调用。仍拒绝不匹配 Host/Origin/Fetch-Site、歧义长度、非严格 JSON 与无效 Unicode。显式 `--allow-remote` 仅用于可信网络，非回环 API 需 session token，但它**不是认证或 TLS**，勿公开互联网。CPU tiny 与真实回环 fake backend 验证，不是生产部署、Mac GPU 或文学质量验收。
 
 ## 多轮古文 SFT 与可见目标预检
 

@@ -209,6 +209,8 @@ class ChatSession:
     def reset(self) -> None:
         with self._lock:
             self._messages.clear()
+            if hasattr(self, "_transaction_turn"):
+                self._transaction_turn = None
             self._completed_turns = 0
             self._revision += 1
 
@@ -228,6 +230,8 @@ class ChatSession:
             if not self._messages or self._messages[-1].role != "user":
                 raise ValueError("assistant message must follow a user message")
             message = Message(role="assistant", content=content)
+            if hasattr(self, "_transaction_turn"):
+                self._transaction_turn = (self._messages[-1].content, content)
             self._messages = _trim_messages_by_turns([*self._messages, message], self._max_history_turns)
             self._completed_turns += 1
             self._revision += 1
@@ -252,6 +256,8 @@ class ChatSession:
         _validate_assistant_text(assistant_text, "assistant_text")
         candidate = self._candidate_locked(user_text)
         candidate.append(Message(role="assistant", content=assistant_text))
+        if hasattr(self, "_transaction_turn"):
+            self._transaction_turn = (user_text, assistant_text)
         self._messages = _trim_messages_by_turns(candidate, self._max_history_turns)
         self._completed_turns += 1
         self._revision += 1
@@ -259,6 +265,39 @@ class ChatSession:
     def record_turn(self, user_text: str, assistant_text: str) -> None:
         with self._lock:
             self._record_locked(user_text, assistant_text)
+
+    def _fork_transaction(self) -> tuple["ChatSession", int]:
+        """Private, isolated draft for an adapter that must validate a reply."""
+        with self._lock:
+            fork = ChatSession(max_history_turns=self._max_history_turns,
+                               max_context_tokens=self._max_context_tokens)
+            fork._messages = [_copy_message(message) for message in self._messages]
+            fork._completed_turns = self._completed_turns
+            fork._revision = self._revision
+            # Track only the staged reply, even when history retention is zero.
+            # Never retain this transient evidence on the live session.
+            fork._transaction_turn = None
+            return fork, self._revision
+
+    def _commit_transaction(self, fork: "ChatSession", revision: int,
+                            user_text: str, assistant_text: str) -> bool:
+        """Commit one exactly validated draft turn, or refuse stale history."""
+        with self._lock, fork._lock:
+            if self._revision != revision:
+                return False
+            try:
+                _validate_assistant_text(assistant_text, "assistant reply")
+                expected = self._candidate_locked(user_text)
+                expected.append(Message("assistant", assistant_text))
+                expected = _trim_messages_by_turns(expected, self._max_history_turns)
+            except ValueError as exc:
+                raise RuntimeError("engine returned an invalid conversation turn") from exc
+            if (fork._completed_turns != self._completed_turns + 1
+                    or fork._transaction_turn != (user_text, assistant_text)
+                    or fork._messages != expected):
+                raise RuntimeError("engine did not commit exactly the returned draft turn")
+            self._record_locked(user_text, assistant_text)
+            return True
 
     def _prompt_budget(self, requested: Optional[int]) -> Optional[int]:
         if requested is not None and (type(requested) is not int or requested <= 0):
