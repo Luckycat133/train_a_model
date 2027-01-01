@@ -1,0 +1,11 @@
+{
+  "train-a-model-project-context": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 hooks/project_context.py",
+        "timeout": 3
+      }
+    ]
+  }
+}
