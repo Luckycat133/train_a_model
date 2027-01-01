@@ -87,6 +87,10 @@ def _validate_max_history_turns(value: int) -> int:
 def _validate_nonblank_text(value: str, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be a nonblank string")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{label} must contain valid Unicode") from None
     if _CONTROL_TOKEN_RE.search(value):
         raise ValueError(f"{label} must not contain a control token")
     return value
@@ -95,6 +99,10 @@ def _validate_nonblank_text(value: str, label: str) -> str:
 def _validate_assistant_text(value: str, label: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{label} must be a string")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{label} must contain valid Unicode") from None
     if _CONTROL_TOKEN_RE.search(value):
         raise ValueError(f"{label} must not contain a control token")
     return value

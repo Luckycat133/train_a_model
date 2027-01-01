@@ -77,9 +77,13 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 
 `python -m inkcat.chat_cli --checkpoint model_fp16.pt --tokenizer-path vocab.json --device auto`（或 `python -m inkcat.colab_runner chat ...`）可开启本地 REPL；用 `--prompt "春風何處？"` 单轮输出，`--json` 输出结构化诊断。支持 `/history`、`/reset`、`/quit`，输入阶段 Ctrl-C 退出、生成阶段取消本轮。历史仅保存纯文本 user/assistant，拒绝正文保留控制标记及不一致的 pending user；一次生成核对 prompt/单行整数 ID/词表范围/正预算后才提交，重置或历史改变期间的旧回复不覆盖新会话。每个 session 单独累计 seed turn index，`/reset` 可复现固定 seed 首轮；上下文按模型与 session 较小上限扣除生成预算，仅按完整旧轮裁剪本次 prompt，不丢弃尚在 history 上限内的记录。CPU/CUDA/MPS 设备路由显式；MPS 固定 FP32，若设备 generator 不支持则仅在可保存恢复 MPS RNG 时做 seeded fallback。MPS 调用路径仅合成测试，未作 Mac/GPU 实测；所有生成诊断仍 `quality_passed=false`。
 
+## 本地 Web Playground
+
+`python -m inkcat.chat_server --checkpoint model_fp16.pt --tokenizer-path vocab.json --device auto`（同样可用 `python -m inkcat.colab_runner serve ...`），默认仅监听 `http://127.0.0.1:8765/`。每次打开页面获得独立、有界、仅内存的会话 token；刷新是新会话，旧会话可能淘汰。浏览器以 `X-Inkcat-Session` 传递 token，直接 API 可先 GET `/api/session` 再调用 `/api/chat`、`/api/reset`、`/api/health`；原无 token 的回环调用仍使用默认会话。拒绝不匹配 Host/Origin/Fetch-Site、歧义长度、非严格 JSON 与无效 Unicode，不把错误请求写入对话。页面成功回复后才加入 transcript，失败保留输入；连接中断可能已提交，需重置或刷新新会话。显式 `--allow-remote` 仅用于可信网络，非回环 API 需 session token，但它**不是认证或 TLS**，勿公开互联网。CPU tiny 与回环 fake backend 验证，不是生产部署、Mac GPU 或文学质量验收。
+
 ## 会话进度与恢复
 
-训练选项、输出路径和数据在模型分配前校验。有效请求若在设备/模型/优化器等 setup 阶段失败，状态 JSON 明示 `phase`、失败原因和未验证的 checkpoint candidate，不沿用上次 completed；非法数据、seed 或恢复身份不符仍拒绝且不覆盖旧状态。`step`、`window_cursor` 与 `tokens_seen` 仅在成功且核对过目标数的完整累积窗口一起推进；`observed_trainer_step` 单列实际观察的内部步数，`checkpoint_step` 单列已保存步数。新 checkpoint 记录当前会话 segment ledger，校验数据游标、实际监督 target 数及 saved batch/accum；兼容合法旧游标并标明验证范围。`outcome` 区分目标完成、已在目标及无更新请求。
+空 checkpoint 目录时，`pretrain --init-checkpoint <weights.pt>` 或 SFT 同名选项仅初始化权重，重新开始 step/cursor/optimizer，记录源 artifact provenance；已有完整续训 checkpoint 优先，不把 init 的源 optimizer/步数当作续训。训练选项、输出路径和数据在模型分配前校验。有效请求若在设备/模型/优化器等 setup 阶段失败，状态 JSON 明示 `phase`、失败原因和未验证的 checkpoint candidate，不沿用上次 completed；非法数据、seed 或恢复身份不符仍拒绝且不覆盖旧状态。`step`、`window_cursor` 与 `tokens_seen` 仅在成功且核对过目标数的完整累积窗口一起推进；`observed_trainer_step` 单列实际观察的内部步数，`checkpoint_step` 单列已保存步数。新 checkpoint 记录当前会话 segment ledger，校验数据游标、实际监督 target 数及 saved batch/accum；兼容合法旧游标并标明验证范围。`outcome` 区分目标完成、已在目标及无更新请求。
 
 同一云主机的 checkpoint 目录及 status 路径使用本地进程 advisory lock，相互重叠的 writer 拒绝进入，不在 Drive 留下需手工清理的锁；检测到已有同名新 checkpoint 时拒绝覆盖。这不是跨所有 Colab VM 的分布式锁，仍须为同一 Drive 检查点目录指定唯一 writer。
 

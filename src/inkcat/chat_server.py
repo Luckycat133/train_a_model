@@ -12,14 +12,17 @@ from __future__ import annotations
 
 import argparse
 import html
+import inspect
 import ipaddress
 import json
 import math
+import re
 import secrets
 import socket
 import sys
 import threading
 import time
+from collections import OrderedDict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
@@ -32,9 +35,12 @@ from .chat_cli import (
     DEFAULT_CHAT_TOP_K,
     DEFAULT_CHAT_TOP_P,
     ClassicalChatEngine,
+    ChatSession,
+    _validate_nonblank_text,
     _validate_max_history_turns,
 )
 from .config import MODEL_PRESETS
+from .data import parse_strict_json
 from .evaluation import validate_generation_options
 from .randomness import validate_seed
 
@@ -42,6 +48,13 @@ DEFAULT_SERVER_HOST = "127.0.0.1"
 DEFAULT_SERVER_PORT = 8765
 DEFAULT_MAX_BODY_BYTES = 65536
 DEFAULT_SERVE_MAX_HISTORY_TURNS = 6
+_MAX_WEB_SESSIONS = 64
+_REQUEST_TIMEOUT_SECONDS = 15.0
+_BODY_ERROR = object()
+
+
+class _SessionExpired(ValueError):
+    pass
 
 DEFAULT_PROMPT_CHIPS: tuple[tuple[str, str], ...] = (
     ("文言聊天", "子曰：学而时习之，不亦说乎？请以古风简答。"),
@@ -121,10 +134,31 @@ def _extract_float_param(payload: dict[str, Any], name: str, default: float) -> 
     value = payload[name]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite number")
-    result = float(value)
+    try:
+        result = float(value)
+    except (ValueError, OverflowError):
+        raise ValueError(f"{name} must be a finite number") from None
     if not math.isfinite(result):
         raise ValueError(f"{name} must be a finite number")
     return result
+
+
+def _normalized_host(host: str) -> str:
+    try:
+        return ipaddress.ip_address(host).compressed
+    except ValueError:
+        if not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+            raise ValueError("invalid HTTP host") from None
+        return host.lower()
+
+
+def _authority(value: str) -> tuple[str, int]:
+    if not value or any(ch.isspace() or ord(ch) < 32 or ch in "/?#@,\\" for ch in value):
+        raise ValueError("invalid HTTP authority")
+    parsed = urlsplit("//" + value)
+    if not parsed.hostname or parsed.path or parsed.query or parsed.fragment or parsed.username is not None:
+        raise ValueError("invalid HTTP authority")
+    return _normalized_host(parsed.hostname), parsed.port if parsed.port is not None else 80
 
 
 def _json_bytes(payload: dict[str, Any]) -> bytes:
@@ -975,7 +1009,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         </fieldset>
 
         <p class="meta-note">
-          本界面仅监听本机回环地址，无任何外部资源依赖；当前输出仅作预览研究用途（quality_passed: false）。
+          默认仅监听本机回环地址，每次打开页面新建独立会话。无外部资源；输出仅作预览研究用途（quality_passed: false）。
         </p>
       </aside>
     </div>
@@ -1007,6 +1041,14 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       const repInput = document.getElementById("param-rep-penalty");
       const repOut = document.getElementById("out-rep-penalty");
       const maxTokensInput = document.getElementById("param-max-tokens");
+
+      const sessionToken = __SESSION_TOKEN__;
+      function apiHeaders(jsonBody) {
+        const headers = {};
+        if (sessionToken) headers["X-Inkcat-Session"] = sessionToken;
+        if (jsonBody) headers["Content-Type"] = "application/json; charset=utf-8";
+        return headers;
+      }
 
       let maxHistoryTurns = __MAX_HISTORY_TURNS__;
       let isBusy = false;
@@ -1131,7 +1173,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
       async function refreshHealth() {
         try {
-          const resp = await fetch("/api/health", { method: "GET", cache: "no-store" });
+          const resp = await fetch("/api/health", { method: "GET", cache: "no-store", headers: apiHeaders(false) });
           if (!resp.ok) {
             return;
           }
@@ -1161,7 +1203,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         if (isBusy) {
           return;
         }
-        const message = input.value.trim();
+        const draft = input.value;
+        const message = draft.trim();
         if (!message) {
           showError("请输入内容后再发送。");
           input.focus();
@@ -1175,14 +1218,12 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         }
 
         clearError();
-        appendMessage("user", message, null);
-        input.value = "";
         setBusy(true, "灵猫推演中…");
 
         try {
           const resp = await fetch("/api/chat", {
             method: "POST",
-            headers: { "Content-Type": "application/json; charset=utf-8" },
+            headers: apiHeaders(true),
             body: JSON.stringify({
               message: message,
               temperature: Number(tempInput.value),
@@ -1197,13 +1238,20 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
             setBusy(false, "发生错误");
             return;
           }
-          appendMessage("assistant", String(data.reply || ""), data);
+          if (typeof data.reply !== "string") {
+            showError("服务返回无效回复；请重置或刷新后重试。");
+            setBusy(false, "发生错误");
+            return;
+          }
+          appendMessage("user", message, null);
+          appendMessage("assistant", data.reply, data);
+          if (input.value === draft) input.value = "";
           if (typeof data.history_turns === "number") {
             updateTurns(data.history_turns, maxHistoryTurns);
           }
           setBusy(false, "已回复（耗时 " + Number(data.latency_ms || 0).toFixed(1) + " ms）");
         } catch (_err) {
-          showError("无法连接本地服务，请确认进程仍在运行。");
+          showError("连接中断，本轮或已提交；输入已保留，请重置或刷新后再试。");
           setBusy(false, "连接失败");
         }
       });
@@ -1215,7 +1263,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         clearError();
         setBusy(true, "正在重置对话…");
         try {
-          const resp = await fetch("/api/reset", { method: "POST" });
+          const resp = await fetch("/api/reset", { method: "POST", headers: apiHeaders(false) });
           const data = await parseJsonSafe(resp);
           if (!resp.ok) {
             showError(data.error ? "重置失败：" + String(data.error) : "重置失败");
@@ -1277,32 +1325,62 @@ class ChatServerApp:
         self.default_top_p = float(top_p)
         self.default_repetition_penalty = float(repetition_penalty)
         self.seed = seed
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._sessions: OrderedDict[str, ChatSession] = OrderedDict()
+        try:
+            parameters = inspect.signature(engine.reply).parameters
+            self._session_capable = "session" in parameters or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+            )
+        except (AttributeError, TypeError, ValueError):
+            self._session_capable = False
         self._chips_html = _render_prompt_chips_html()
 
-    def health_payload(self) -> dict[str, Any]:
+    def new_session(self) -> Optional[str]:
+        """Mint an isolated, bounded, in-memory page-session token."""
+        if not self._session_capable:
+            return None
         with self._lock:
-            history_turns = _engine_history_turns(self.engine)
-            max_history_turns = _engine_max_history_turns(self.engine)
+            token = secrets.token_urlsafe(24)
+            default = getattr(self.engine, "session", None)
+            self._sessions[token] = ChatSession(
+                max_history_turns=_engine_max_history_turns(self.engine),
+                max_context_tokens=getattr(default, "max_context_tokens", None),
+            )
+            while len(self._sessions) > _MAX_WEB_SESSIONS:
+                self._sessions.popitem(last=False)
+            return token
+
+    def _session(self, token: Optional[str]) -> Optional[ChatSession]:
+        if token is None:
+            return None
+        session = self._sessions.get(token)
+        if session is None:
+            raise _SessionExpired("web session expired or unknown; open a new page/session")
+        self._sessions.move_to_end(token)
+        return session
+
+    def health_payload(self, session_token: Optional[str] = None) -> dict[str, Any]:
+        with self._lock:
+            session = self._session(session_token)
+            history_turns = session.num_turns if session is not None else _engine_history_turns(self.engine)
+            max_history_turns = session.max_history_turns if session is not None else _engine_max_history_turns(self.engine)
             preset = str(getattr(self.engine, "preset", "unknown"))
             device = str(getattr(self.engine, "device", "unknown"))
         return {
-            "status": "ok",
-            "preset": preset,
-            "device": device,
-            "ready": True,
-            "history_turns": history_turns,
-            "max_history_turns": max_history_turns,
-            "quality_passed": False,
+            "status": "ok", "preset": preset, "device": device, "ready": True,
+            "history_turns": history_turns, "max_history_turns": max_history_turns, "quality_passed": False,
         }
 
-    def handle_chat(self, payload: Any) -> dict[str, Any]:
+    def handle_chat(self, payload: Any, session_token: Optional[str] = None) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ValueError("request body must be a JSON object")
 
-        message = payload.get("message")
-        if not isinstance(message, str) or not message.strip():
-            raise ValueError("message must be a nonblank string")
+        message = _validate_nonblank_text(payload.get("message"), "message")
+        try:
+            message.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("message must contain valid Unicode") from None
 
         temperature = _extract_float_param(payload, "temperature", self.default_temperature)
         top_k = _extract_int_param(payload, "top_k", self.default_top_k)
@@ -1323,6 +1401,7 @@ class ChatServerApp:
         )
 
         with self._lock:
+            session = self._session(session_token)
             t0 = time.perf_counter()
             reply_kwargs: dict[str, Any] = {
                 "max_new_tokens": max_new_tokens,
@@ -1333,21 +1412,33 @@ class ChatServerApp:
             }
             if self.seed is not None:
                 reply_kwargs["seed"] = self.seed
+            if session is not None:
+                reply_kwargs["session"] = session
             result = self.engine.reply(message, **reply_kwargs)
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            history_turns = _engine_history_turns(self.engine)
+            history_turns = session.num_turns if session is not None else _engine_history_turns(self.engine)
 
-        if not isinstance(result, dict) or "reply" not in result:
+        if not isinstance(result, dict) or not isinstance(result.get("reply"), str):
             raise RuntimeError("chat engine returned an invalid reply payload")
+        metrics = result.get("metrics", {})
+        if not isinstance(metrics, dict):
+            raise RuntimeError("chat engine returned invalid metrics")
+        metrics_dict = dict(metrics)
+        declared_turns = metrics_dict.get("history_turns", history_turns)
+        if type(declared_turns) is not int or declared_turns < 0:
+            raise RuntimeError("chat engine returned invalid history count")
+        if session is None and getattr(self.engine, "session", None) is None:
+            history_turns = declared_turns
+        elif declared_turns != history_turns:
+            raise RuntimeError("chat engine history count differs from committed session")
+        metrics_dict["history_turns"] = history_turns
 
-        metrics = result.get("metrics")
-        metrics_dict = dict(metrics) if isinstance(metrics, dict) else {}
-        if "history_turns" not in metrics_dict:
-            metrics_dict["history_turns"] = history_turns
-        elif getattr(self.engine, "session", None) is None:
-            history_turns = int(metrics_dict["history_turns"])
-
-        eos_stopped = bool(result.get("eos_stopped", metrics_dict.get("eos_stopped", False)))
+        eos_stopped = result.get("eos_stopped", metrics_dict.get("eos_stopped", False))
+        if type(eos_stopped) is not bool or (
+            "eos_stopped" in metrics_dict and (type(metrics_dict["eos_stopped"]) is not bool
+                                               or metrics_dict["eos_stopped"] != eos_stopped)
+        ):
+            raise RuntimeError("chat engine returned invalid EOS flag")
         generation = result.get("generation")
         sampling_seed_hex: Optional[str] = None
         if isinstance(generation, dict) and generation.get("sampling_seed_hex") is not None:
@@ -1355,8 +1446,10 @@ class ChatServerApp:
         elif result.get("sampling_seed_hex") is not None:
             sampling_seed_hex = str(result["sampling_seed_hex"])
 
-        return {
-            "reply": str(result["reply"]),
+        if sampling_seed_hex is not None and not re.fullmatch(r"[0-9a-f]{16}", sampling_seed_hex):
+            raise RuntimeError("chat engine returned invalid sampling seed")
+        response = {
+            "reply": result["reply"],
             "metrics": metrics_dict,
             "eos_stopped": eos_stopped,
             "history_turns": history_turns,
@@ -1364,25 +1457,38 @@ class ChatServerApp:
             "sampling_seed_hex": sampling_seed_hex,
             "quality_passed": False,
         }
+        try:
+            _json_bytes(response)
+        except (TypeError, ValueError, UnicodeEncodeError, OverflowError) as exc:
+            raise RuntimeError("chat engine returned non-serializable response data") from exc
+        return response
 
-    def handle_reset(self) -> dict[str, Any]:
+    def handle_reset(self, session_token: Optional[str] = None) -> dict[str, Any]:
         with self._lock:
-            reset_fn = getattr(self.engine, "reset", None)
-            if callable(reset_fn):
-                reset_fn()
+            session = self._session(session_token)
+            if session is not None:
+                session.reset()
+                history_turns = session.num_turns
             else:
-                session = getattr(self.engine, "session", None)
-                if session is not None and callable(getattr(session, "reset", None)):
-                    session.reset()
-            history_turns = _engine_history_turns(self.engine)
+                reset_fn = getattr(self.engine, "reset", None)
+                if callable(reset_fn):
+                    reset_fn()
+                else:
+                    default_session = getattr(self.engine, "session", None)
+                    if default_session is not None and callable(getattr(default_session, "reset", None)):
+                        default_session.reset()
+                history_turns = _engine_history_turns(self.engine)
         return {
             "status": "reset",
             "history_turns": history_turns,
         }
 
     def render_index_html(self, nonce: str) -> str:
-        health = self.health_payload()
+        with self._lock:
+            token = self.new_session()
+            health = self.health_payload(token)
         replacements = {
+            "__SESSION_TOKEN__": json.dumps(token or ""),
             "__CSP_NONCE__": html.escape(nonce, quote=True),
             "__PRESET__": html.escape(str(health["preset"]), quote=True),
             "__DEVICE__": html.escape(str(health["device"]), quote=True),
@@ -1393,10 +1499,10 @@ class ChatServerApp:
             "__DEFAULT_MAX_NEW_TOKENS__": str(self.default_max_new_tokens),
             "__PROMPT_CHIPS__": self._chips_html,
         }
-        rendered = _HTML_TEMPLATE
-        for token, value in replacements.items():
-            rendered = rendered.replace(token, value)
-        return rendered
+        # One pass: metadata containing a placeholder is still text, never
+        # recursively substituted with HTML or script content.
+        pattern = re.compile("|".join(re.escape(key) for key in replacements))
+        return pattern.sub(lambda match: replacements[match.group(0)], _HTML_TEMPLATE)
 
 
 class InkcatChatHTTPServer(ThreadingHTTPServer):
@@ -1438,7 +1544,12 @@ class _ChatRequestHandler(BaseHTTPRequestHandler):
         extra_headers: Optional[dict[str, str]] = None,
         close_connection: bool = False,
     ) -> None:
-        body = _json_bytes(payload)
+        try:
+            body = _json_bytes(payload)
+        except (TypeError, ValueError, UnicodeEncodeError, OverflowError):
+            status = HTTPStatus.INTERNAL_SERVER_ERROR
+            body = b'{"error":"non-serializable response"}'
+            close_connection = True
         if close_connection:
             self.close_connection = True
         self.send_response(status)
@@ -1478,168 +1589,196 @@ class _ChatRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json_body(self) -> Optional[Any]:
-        if self.headers.get("Transfer-Encoding"):
-            self._send_json(
-                HTTPStatus.LENGTH_REQUIRED,
-                {"error": "chunked transfer encoding is not supported; provide Content-Length"},
-                close_connection=True,
-            )
+    def setup(self) -> None:
+        super().setup()
+        self.connection.settimeout(_REQUEST_TIMEOUT_SECONDS)
+
+    def _request_path(self) -> Optional[str]:
+        try:
+            raw_hosts = self.headers.get_all("Host", [])
+            if len(raw_hosts) != 1:
+                raise ValueError("exactly one Host header is required")
+            host, port = _authority(raw_hosts[0])
+            bound_host = _normalized_host(self.server.bind_host)
+            actual_host = _normalized_host(str(self.server.server_address[0]))
+            if is_loopback_host(bound_host):
+                accepted = is_loopback_host(host)
+            elif actual_host in ("0.0.0.0", "::"):
+                try:
+                    ipaddress.ip_address(host)
+                    accepted = True
+                except ValueError:
+                    accepted = host == "localhost"
+            else:
+                accepted = host in (bound_host, actual_host)
+            if not accepted or port != self.server.server_address[1]:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "request Host does not match this server"},
+                                close_connection=True)
+                return None
+            if not self.path.startswith("/") or self.path.startswith("//"):
+                raise ValueError("invalid request target")
+            target = urlsplit(self.path)
+            if target.scheme or target.netloc or target.fragment:
+                raise ValueError("invalid request target")
+            path = target.path
+            origins = self.headers.get_all("Origin", [])
+            if origins:
+                if len(origins) != 1:
+                    raise ValueError("ambiguous Origin header")
+                origin = urlsplit(origins[0])
+                if (origin.scheme != "http" or origin.path or origin.query or origin.fragment
+                        or _authority(origin.netloc) != (host, port)):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-origin request refused"},
+                                    close_connection=True)
+                    return None
+            fetch_sites = self.headers.get_all("Sec-Fetch-Site", [])
+            if (path.startswith("/api/") or self.command == "POST") and fetch_sites and (
+                len(fetch_sites) != 1 or fetch_sites[0] not in ("same-origin", "none")
+            ):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request refused"}, close_connection=True)
+                return None
+            return path
+        except (ValueError, UnicodeError):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid HTTP authority or request target"},
+                            close_connection=True)
             return None
 
-        raw_length = self.headers.get("Content-Length")
-        if raw_length is None:
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"error": "missing Content-Length header"},
-                close_connection=True,
-            )
+    def _session_token(self):
+        values = self.headers.get_all("X-Inkcat-Session", [])
+        if len(values) > 1 or (values and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", values[0])):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid session token"}, close_connection=True)
+            return _BODY_ERROR
+        if not values and not is_loopback_host(str(self.client_address[0])):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "remote API requires a web session token"},
+                            close_connection=True)
+            return _BODY_ERROR
+        return values[0] if values else None
+
+    def _content_length(self, *, required=False) -> Optional[int]:
+        if self.headers.get_all("Transfer-Encoding", []):
+            self._send_json(HTTPStatus.LENGTH_REQUIRED,
+                            {"error": "transfer encoding is not supported; provide Content-Length"},
+                            close_connection=True)
+            return None
+        lengths = self.headers.get_all("Content-Length", [])
+        if not lengths and not required:
+            return 0
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid or ambiguous Content-Length header"},
+                            close_connection=True)
             return None
         try:
-            content_length = int(raw_length)
+            length = int(lengths[0])
         except ValueError:
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"error": "invalid Content-Length header"},
-                close_connection=True,
-            )
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length header"}, close_connection=True)
             return None
-        if content_length < 0:
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"error": "negative Content-Length header"},
-                close_connection=True,
-            )
+        if length > self.server.app.max_body_bytes:
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                            {"error": f"request body exceeds {self.server.app.max_body_bytes} bytes"},
+                            close_connection=True)
             return None
-        if content_length > self.server.app.max_body_bytes:
-            self._send_json(
-                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                {"error": f"request body exceeds {self.server.app.max_body_bytes} bytes"},
-                close_connection=True,
-            )
-            return None
+        return length
 
-        raw_body = self.rfile.read(content_length) if content_length > 0 else b""
-        if len(raw_body) > self.server.app.max_body_bytes:
-            self._send_json(
-                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                {"error": f"request body exceeds {self.server.app.max_body_bytes} bytes"},
-                close_connection=True,
-            )
-            return None
-        if len(raw_body) < content_length:
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"error": "incomplete request body"},
-                close_connection=True,
-            )
-            return None
+    def _read_json_body(self, *, reset=False):
+        length = self._content_length(required=not reset)
+        if length is None:
+            return _BODY_ERROR
+        if reset and length == 0:
+            return {}
+        content_types = self.headers.get_all("Content-Type", [])
+        if len(content_types) != 1 or content_types[0].split(";", 1)[0].strip().lower() != "application/json":
+            self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Content-Type must be application/json"},
+                            close_connection=True)
+            return _BODY_ERROR
         try:
-            text = raw_body.decode("utf-8")
-            return json.loads(text)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"malformed JSON: {exc}"})
-            return None
+            body = self.rfile.read(length)
+        except (TimeoutError, OSError):
+            self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"error": "request body read timed out"}, close_connection=True)
+            return _BODY_ERROR
+        if len(body) != length:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "incomplete request body"}, close_connection=True)
+            return _BODY_ERROR
+        try:
+            return parse_strict_json(body.decode("utf-8"))
+        except (ValueError, UnicodeError, RecursionError, OverflowError):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "malformed or non-strict JSON"})
+            return _BODY_ERROR
 
     def do_GET(self) -> None:  # noqa: N802
-        path = urlsplit(self.path).path
+        path = self._request_path()
+        if path is None:
+            return
+        length = self._content_length()
+        if length is None:
+            return
+        if length:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "GET request body is not supported"}, close_connection=True)
+            return
         if path == "/":
             nonce = secrets.token_urlsafe(16)
             page = self.server.app.render_index_html(nonce)
             self._send_html(HTTPStatus.OK, page, nonce=nonce)
             return
+        if path == "/api/session":
+            token = self.server.app.new_session()
+            if token is None:
+                self._send_json(HTTPStatus.NOT_IMPLEMENTED, {"error": "engine does not support isolated sessions"})
+            else:
+                self._send_json(HTTPStatus.OK, {"session_token": token, "quality_passed": False})
+            return
         if path == "/api/health":
-            self._send_json(HTTPStatus.OK, self.server.app.health_payload())
+            token = self._session_token()
+            if token is _BODY_ERROR:
+                return
+            try:
+                self._send_json(HTTPStatus.OK, self.server.app.health_payload(token))
+            except _SessionExpired as exc:
+                self._send_json(HTTPStatus.GONE, {"error": str(exc)})
             return
         if path in ("/api/chat", "/api/reset"):
-            self._send_json(
-                HTTPStatus.METHOD_NOT_ALLOWED,
-                {"error": "method not allowed; use POST"},
-                extra_headers={"Allow": "POST"},
-            )
+            self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method not allowed; use POST"},
+                            extra_headers={"Allow": "POST"})
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        path = urlsplit(self.path).path
-        if path == "/api/chat":
-            payload = self._read_json_body()
-            if payload is None:
+        path = self._request_path()
+        if path is None:
+            return
+        if path in ("/api/chat", "/api/reset"):
+            token = self._session_token()
+            if token is _BODY_ERROR:
+                return
+            payload = self._read_json_body(reset=path == "/api/reset")
+            if payload is _BODY_ERROR:
                 return
             try:
-                response = self.server.app.handle_chat(payload)
+                if path == "/api/reset":
+                    if payload != {}:
+                        raise ValueError("reset body must be empty or an empty JSON object")
+                    response = self.server.app.handle_reset(token)
+                else:
+                    response = self.server.app.handle_chat(payload, token)
+            except _SessionExpired as exc:
+                self._send_json(HTTPStatus.GONE, {"error": str(exc)})
+                return
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
-            except Exception as exc:
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            except Exception:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "chat engine failed"})
                 return
             self._send_json(HTTPStatus.OK, response)
             return
-
-        if path == "/api/reset":
-            if self.headers.get("Transfer-Encoding"):
-                self._send_json(
-                    HTTPStatus.LENGTH_REQUIRED,
-                    {"error": "chunked transfer encoding is not supported; provide Content-Length"},
-                    close_connection=True,
-                )
-                return
-            raw_length = self.headers.get("Content-Length")
-            if raw_length is not None:
-                try:
-                    length = int(raw_length)
-                except ValueError:
-                    self._send_json(
-                        HTTPStatus.BAD_REQUEST,
-                        {"error": "invalid Content-Length header"},
-                        close_connection=True,
-                    )
-                    return
-                if length < 0:
-                    self._send_json(
-                        HTTPStatus.BAD_REQUEST,
-                        {"error": "negative Content-Length header"},
-                        close_connection=True,
-                    )
-                    return
-                if length > self.server.app.max_body_bytes:
-                    self._send_json(
-                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                        {"error": f"request body exceeds {self.server.app.max_body_bytes} bytes"},
-                        close_connection=True,
-                    )
-                    return
-                if length > 0:
-                    drained = self.rfile.read(length)
-                    if len(drained) < length:
-                        self._send_json(
-                            HTTPStatus.BAD_REQUEST,
-                            {"error": "incomplete request body"},
-                            close_connection=True,
-                        )
-                        return
-            try:
-                response = self.server.app.handle_reset()
-            except Exception as exc:
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
-                return
-            self._send_json(HTTPStatus.OK, response)
+        if path in ("/", "/api/health", "/api/session"):
+            self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method not allowed; use GET"},
+                            extra_headers={"Allow": "GET"}, close_connection=True)
             return
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"}, close_connection=True)
 
-        if path in ("/", "/api/health"):
-            self._send_json(
-                HTTPStatus.METHOD_NOT_ALLOWED,
-                {"error": "method not allowed; use GET"},
-                extra_headers={"Allow": "GET"},
-                close_connection=True,
-            )
-            return
-        self._send_json(
-            HTTPStatus.NOT_FOUND,
-            {"error": "not found"},
-            close_connection=True,
-        )
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "cross-origin preflight is not supported"},
+                        close_connection=True)
 
 
 def create_chat_server(
@@ -1675,7 +1814,9 @@ def create_chat_server(
             server_cls = _InkcatChatHTTPServerV6
     except ValueError:
         pass
-    return server_cls((bind_host, valid_port), _ChatRequestHandler, app)
+    server = server_cls((bind_host, valid_port), _ChatRequestHandler, app)
+    server.bind_host = bind_host
+    return server
 
 
 def add_serve_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -1762,6 +1903,8 @@ def run_serve(args: argparse.Namespace) -> int:
         repetition_penalty=args.repetition_penalty,
     )
     seed = validate_seed(args.seed) if args.seed is not None else None
+    if args.max_new_tokens >= MODEL_PRESETS[args.preset].max_position_embeddings:
+        raise ValueError("max_new_tokens leaves no model context budget for the prompt")
 
     engine = ClassicalChatEngine(
         checkpoint=args.checkpoint,

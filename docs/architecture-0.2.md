@@ -58,6 +58,12 @@
 - 固定 seed 仍使用原 SHA 派生口径，但轮数来自当前 session 而非 engine 全局；stateless 也独立累计，session.reset 清零。聊天引擎加串行数值/RNG scope（不声称隔离任意外部 Torch 线程），checkpoint 模型 CPU 初始化不消耗调用者 RNG。MPS FP32 autocast 指向 MPS（无支持时无需禁用），本地 generator 不支持时先 snapshot MPS RNG，再 seeded sampling，成功/异常均恢复；缺状态恢复 API 明确拒绝。只做 CPU 真数值与合成 MPS 路由/状态调用验证，未运行 Mac。
 - `chat` 单轮 CLI 在加载完整模型前核对生成预算及实际可见 prompt token 数。chat、eval-chat、训练固定样本共用 `generated_suffix`，核对单行 shape、整数 ID、完整原 prompt、模型 vocab 范围及至少一个生成 token/预算；合法未映射的词表 ID 仍计未知，不把无效输出伪装成文学质量。chat 计时包含生成结果读回 host 后的设备同步；REPL 生成中 Ctrl-C 取消本轮，输入阶段退出。所有离线报告 `quality_passed=false`。
 
+### 本地 Web Playground 与 HTTP 会话边界（`chat_server.py`）
+
+- Standalone `python -m inkcat.chat_server` 与 runner `serve` 共用参数/预检；默认回环，生成预算越界先拒绝，不分配模型。保留原直接回环无 token 默认会话 API；浏览器每页/GET API session mint 独立随机 token 和 R22 ChatSession，最多64个内存会话按最近访问淘汰，未识别 token 返回410，不能回退到他人历史。token 隔离会话而非用户认证；显式远程可信网络才允许绑定，非回环 API 必须有 token，不提供 TLS/访问控制，不可公开互联网。模型操作串行，每个 session 独立 seed/重置。
+- 请求 Host/port 必须匹配监听策略，存在 Origin/Fetch-Site 时拒绝跨源/站 API mutation；不提供跨源 preflight；chat 仅 JSON media type，严格 Content-Length 唯一性、Transfer-Encoding、大小、GET 无 body、socket 读 timeout，拒绝重复键/NaN/Infinity/非法 Unicode，JSON null 返回400而非无响应。未消费 body 的错误主动关闭连接，engine 无效结果返回有限 JSON 500，不向客户端泄漏内部异常路径。CSP nonce、HTML 单次替换及 textContent 保留离线页面边界。
+- 页内成功响应才 append 成对 transcript；错误保留草稿并提示连接中断可能已提交，刷新启动新会话。CPU tiny 真模型验证两页 seed/reset 隔离，其他均合成回环 HTTP，未接触外部服务或生产模型。
+
 ### Zero-FUSE 同步生命周期（`colab_sync.py`）
 
 - `SyncBackend` 仍是调用者注入的纯标准库协议，无内置云端鉴权/网络访问。状态 JSON 及 checkpoint 均先用受控临时文件复制，校验源 lstat/fstat regular、非空、dev/ino/size/mtime/ctime 与实际写入字节，支持时以 O_NOFOLLOW/O_NONBLOCK 防 symlink/FIFO 替换。复制过程中察觉修改/删除时不上传，下次重试；复制结束后 live 原文件即使被正常 prune/replace，backend 仍读同一快照。status dedup 按路径、远端名及完整文件身份，不只 mtime/size。后台快照临时文件不进入候选 checkpoint 编号。

@@ -698,6 +698,22 @@ def _resume_step_basis(meta: dict, step: int) -> str:
     return basis if basis in ("successful_optimizer_updates", "legacy_plus_successful_updates") else "legacy_plus_successful_updates"
 
 
+def _prepare_init_weights(init_checkpoint: Path, spec: ModelSpec, *, tokenizer_hash: Optional[str]):
+    """Load and validate weights-only initialization state before allocating a model."""
+    artifact = load_weight_artifact(init_checkpoint, spec, torch)
+    validate_weight_tensors(artifact.state, torch)
+    verified = verify_tokenizer_hash(artifact.tokenizer_sha256, tokenizer_hash)
+    initialization = {
+        "source_format": artifact.source_format,
+        "source_step": artifact.step,
+        "source_identity_basis": artifact.identity_basis,
+        "origin_identity_basis": artifact.origin_identity_basis,
+        "origin_format": artifact.origin_format,
+        "tokenizer_verified": verified,
+    }
+    return artifact, initialization
+
+
 def _preflight_resume(path, config, spec, *, seed, context, target_counter, tokenizer_hash, device):
     """Resolve persisted session identity before creating any live model/optimizer."""
     artifact = read_torch_artifact(path, torch, reject_symlink=True)
@@ -817,6 +833,7 @@ def run_pretrain(
     optimizer: str,
     train_bin: Path,
     tokenizer_path: Optional[Path] = None,
+    init_checkpoint: Optional[Path | str] = None,
     checkpoint_dir: Path,
     status_file: Path,
     seq_len: int = 1024,
@@ -843,7 +860,7 @@ def run_pretrain(
     _validate_training_rates(lr, min_lr)
     _validate_session_limits(max_steps, session_steps, save_every_steps, save_every_seconds, eval_every_steps)
     _validate_checkpoint_outputs(checkpoint_dir, status_file, keep_checkpoints)
-    reject_report_input_alias(status_file, train_bin, tokenizer_path)
+    reject_report_input_alias(status_file, train_bin, tokenizer_path, init_checkpoint)
     decoder_parameter_shapes(spec)
     config = T4TrainConfig(
         model_preset=spec.name,
@@ -879,11 +896,9 @@ def run_pretrain(
         config.use_amp = use_amp
         reset_device_peak(torch, device)
         with seeded_rng_scope(torch, device, seed):
-            setup["phase"] = "output_setup"
+            init_checkpoint = Path(init_checkpoint) if init_checkpoint is not None else None
             checkpoint_dir = Path(checkpoint_dir)
             status_file = Path(status_file)
-            checkpoint_dir.mkdir(parents=True, exist_ok=True)
-            status_file.parent.mkdir(parents=True, exist_ok=True)
             setup["phase"] = "checkpoint_discovery"
             latest = find_latest_checkpoint(checkpoint_dir)
             setup["candidate_checkpoint"] = latest
@@ -896,15 +911,33 @@ def run_pretrain(
             }
             recorded_tokenizer_hash = data_report.get("tokenizer", {}).get("tokenizer_sha256")
             resume_artifact = resume = None
+            initialization = None
+            init_artifact = None
             if latest is not None:
                 setup["phase"] = "checkpoint_preflight"
                 resume_artifact, resume = _preflight_resume(
                     latest, config, spec, seed=seed, context=resume_context,
                     target_counter=target_counter, tokenizer_hash=recorded_tokenizer_hash, device=device,
                 )
+            elif init_checkpoint is not None:
+                setup["phase"] = "initialization_weights"
+                setup["active"] = False
+                init_artifact, initialization = _prepare_init_weights(
+                    init_checkpoint, spec, tokenizer_hash=recorded_tokenizer_hash,
+                )
+                recorded_tokenizer_hash = recorded_tokenizer_hash or init_artifact.tokenizer_sha256
+                setup["active"] = True
 
+            setup["phase"] = "output_setup"
+            checkpoint_dir.mkdir(parents=True, exist_ok=True)
+            status_file.parent.mkdir(parents=True, exist_ok=True)
             setup["phase"] = "model_initialization"
             model = InkcatForCausalLM(spec).to(device)  # _init_weights ran in __init__
+            if init_artifact is not None:
+                validate_model_state(init_artifact.state, model.state_dict())
+                model.load_state_dict(init_artifact.state, strict=True)
+                init_artifact.check()
+                del init_artifact
             setup["phase"] = "optimizer_initialization"
             optim = build_t4_optimizer(
                 model,
@@ -947,6 +980,7 @@ def run_pretrain(
                 progress_basis = resume["progress_basis"]
                 step_basis = resume["step_basis"]
                 recorded_tokenizer_hash = resume["tokenizer_hash"]
+                initialization = resume["initialization"]
                 latest_checkpoint = latest
 
             initial_step = step
@@ -1022,6 +1056,7 @@ def run_pretrain(
                     "resume_context": resume_context,
                     "progress_ledger": progress_ledger,
                     "tokenizer_sha256": recorded_tokenizer_hash,
+                    "initialization": initialization,
                 }
                 verify_progress_ledger(meta, stage="pretrain", step=step, cursor=window_cursor, tokens=tokens_seen,
                                        target_counter=target_counter, token_basis=tokens_seen_basis)
@@ -1074,6 +1109,7 @@ def run_pretrain(
                     "resume_settings_basis": resume_settings_basis,
                     "resume_settings_changes": resume_settings_changes,
                     "data_preflight": data_report,
+                    "initialization": initialization,
                     "train_loss": train_loss,
                     **val_metrics,
                     "val_step": val_step,
@@ -1187,6 +1223,7 @@ def run_pretrain(
                 "resume_settings_basis": resume_settings_basis,
                 "resume_settings_changes": resume_settings_changes,
                 "data_preflight": data_report,
+                "initialization": initialization,
                 "train_loss": finite_metric_or_none(last_metrics.get("loss")) if last_metrics else None,
                 **val_metrics,
                 "val_step": val_step,
@@ -1330,12 +1367,9 @@ def run_sft(
             artifact = None
             if latest is None and init_checkpoint is not None:
                 setup["phase"] = "initialization_weights"
-                artifact = load_weight_artifact(init_checkpoint, spec, torch)
-                validate_weight_tensors(artifact.state, torch)
-                verified = verify_tokenizer_hash(artifact.tokenizer_sha256, resume_context["tokenizer_sha256"])
-                initialization = {"source_format": artifact.source_format, "source_step": artifact.step,
-                                  "source_identity_basis": artifact.identity_basis, "origin_identity_basis": artifact.origin_identity_basis,
-                                  "origin_format": artifact.origin_format, "tokenizer_verified": verified}
+                artifact, initialization = _prepare_init_weights(
+                    init_checkpoint, spec, tokenizer_hash=resume_context["tokenizer_sha256"],
+                )
             setup["phase"] = "model_initialization"
             model = InkcatForCausalLM(spec).to(device)
             if artifact is not None:
@@ -1830,6 +1864,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--checkpoint-dir", required=True)
     p_pre.add_argument("--status-file", required=True)
     p_pre.add_argument("--tokenizer-path", default=None)
+    p_pre.add_argument(
+        "--init-checkpoint",
+        default=None,
+        help="Optional checkpoint or FP16 weight artifact for fresh weights-only initialization when checkpoint-dir is empty",
+    )
     p_pre.add_argument("--preset", default="inkcat-0.2-t4-500m", choices=sorted(MODEL_PRESETS))
     p_pre.add_argument("--optimizer", default="adamw", choices=_OPTIMIZER_CHOICES)
     p_pre.add_argument("--seq-len", type=int, default=1024)
@@ -1898,6 +1937,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_chat = sub.add_parser("chat", help="Interactive or single-prompt local Classical Chinese chat")
     add_chat_arguments(p_chat)
+    from .chat_server import add_serve_arguments
+    add_serve_arguments(sub.add_parser("serve", help="Local Classical Chinese Web Chat Playground"))
+
 
     p_exp = sub.add_parser("export-fp16", help="Export FP16 model weights from a checkpoint")
     p_exp.add_argument("--checkpoint", required=True)
@@ -2012,6 +2054,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 optimizer=args.optimizer,
                 train_bin=Path(args.train_bin),
                 tokenizer_path=Path(args.tokenizer_path) if args.tokenizer_path else None,
+                init_checkpoint=Path(args.init_checkpoint) if args.init_checkpoint else None,
                 checkpoint_dir=args.checkpoint_dir,
                 status_file=args.status_file,
                 seq_len=args.seq_len,
@@ -2081,6 +2124,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             if not args.output:
                 print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
             return 0
+        if command == "serve":
+            from .chat_server import run_serve
+            return run_serve(args)
         if command == "chat":
             run_chat(
                 checkpoint=args.checkpoint,

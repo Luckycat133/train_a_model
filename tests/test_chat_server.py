@@ -89,7 +89,9 @@ class _FakeChatEngine:
         top_p: float = 0.9,
         repetition_penalty: float = 1.15,
         seed: int | None = None,
+        session: ChatSession | None = None,
     ) -> dict[str, Any]:
+        active_session = self.session if session is None else session
         self._in_flight += 1
         if self._in_flight > 1:
             self.overlap_detected = True
@@ -108,7 +110,7 @@ class _FakeChatEngine:
                 }
             )
             answer = f"善哉，所问「{user_text}」已悉。"
-            self.session.record_turn(user_text, answer)
+            active_session.record_turn(user_text, answer)
             text_metrics = compute_generation_metrics(answer)
             return {
                 "prompt": user_text,
@@ -119,7 +121,7 @@ class _FakeChatEngine:
                     "eos_stopped": True,
                     "generated_tokens": len(answer),
                     "prompt_tokens": len(user_text) + 4,
-                    "history_turns": self.session.num_turns,
+                    "history_turns": active_session.num_turns,
                 },
                 "generation": {
                     "sampling_seed_hex": f"{seed:016x}" if seed is not None else "000000000000cafe",
@@ -745,3 +747,189 @@ def test_web_chat_server_end_to_end_with_tiny_fp16_engine(monkeypatch, tmp_path:
 
         _, _, raw_h = _http_request(host, port, "GET", "/api/health")
         assert json.loads(raw_h)["history_turns"] == 0
+
+        # Actual CPU engine, distinct browser sessions and per-session R22 seed
+        # counters; neither page mutates the default direct API history.
+        tokens = []
+        for _ in range(2):
+            sstatus, _, sraw = _http_request(host, port, "GET", "/api/session")
+            assert sstatus == 200
+            tokens.append(json.loads(sraw)["session_token"])
+        replies = []
+        for token in tokens:
+            sstatus, _, sraw = _http_request(
+                host, port, "POST", "/api/chat", body=payload,
+                headers={"Content-Type": "application/json", "X-Inkcat-Session": token},
+            )
+            assert sstatus == 200
+            replies.append(json.loads(sraw))
+        assert replies[0]["sampling_seed_hex"] == replies[1]["sampling_seed_hex"]
+        assert replies[0]["reply"] == replies[1]["reply"]
+        assert [r["history_turns"] for r in replies] == [1, 1]
+        assert engine.session.num_turns == 0
+        sstatus, _, _ = _http_request(host, port, "POST", "/api/reset", body=b"",
+                                      headers={"X-Inkcat-Session": tokens[0]})
+        assert sstatus == 200
+        sstatus, _, sraw = _http_request(host, port, "POST", "/api/chat", body=payload,
+            headers={"Content-Type": "application/json", "X-Inkcat-Session": tokens[0]})
+        assert sstatus == 200
+        assert json.loads(sraw)["sampling_seed_hex"] == replies[0]["sampling_seed_hex"]
+        assert engine.session.num_turns == 0
+
+
+@pytest.mark.parametrize("extra", [
+    {"Host": "unrelated.invalid"},
+    {"Origin": "http://unrelated.invalid"},
+    {"Origin": "null"},
+    {"Sec-Fetch-Site": "cross-site"},
+])
+def test_unrelated_request_authority_cannot_mutate_chat(extra):
+    engine = _FakeChatEngine()
+    body = b'{"message":"synthetic"}'
+    with _running_server(engine) as (host,port):
+        status, _, raw = _http_request(host,port,"POST","/api/chat",body=body,
+            headers={"Content-Type":"application/json",**extra})
+        assert status in (400,403,421) and "error" in json.loads(raw)
+    assert engine.calls == [] and engine.session.num_turns == 0
+
+
+@pytest.mark.parametrize("body", [
+    b'{"message":"one","message":"two"}',
+    b'{"message":"one","extra":NaN}',
+    b'{"message":"one","temperature":1e999}',
+    b'{"message":"\\ud800"}',
+])
+def test_strict_json_and_unicode_rejected_before_engine(body):
+    engine = _FakeChatEngine()
+    with _running_server(engine) as (host,port):
+        status, _, raw = _http_request(host,port,"POST","/api/chat",body=body,
+            headers={"Content-Type":"application/json"})
+        assert status == 400 and "error" in json.loads(raw)
+    assert engine.calls == []
+
+
+def test_json_null_receives_400_instead_of_hanging():
+    engine = _FakeChatEngine()
+    with _running_server(engine) as (host,port):
+        conn = http.client.HTTPConnection(host,port,timeout=.5)
+        try:
+            conn.request("POST","/api/chat",body=b"null",headers={"Content-Type":"application/json"})
+            response = conn.getresponse()
+            assert response.status == 400 and "error" in json.loads(response.read())
+        except TimeoutError:
+            pytest.fail("valid JSON null received no HTTP response")
+        finally:
+            conn.close()
+
+
+def test_duplicate_lengths_and_get_body_rejected_before_engine():
+    engine = _FakeChatEngine()
+    with _running_server(engine) as (host,port):
+        body=b'{"message":"one"}'
+        conn=http.client.HTTPConnection(host,port,timeout=2)
+        try:
+            conn.putrequest("POST","/api/chat")
+            conn.putheader("Content-Type","application/json")
+            conn.putheader("Content-Length",str(len(body)))
+            conn.putheader("Content-Length","0")
+            conn.endheaders(body)
+            response=conn.getresponse()
+            assert response.status==400 and response.getheader("Connection")=="close"
+            response.read()
+        finally:
+            conn.close()
+        status,headers,_=_http_request(host,port,"GET","/api/health",body=b"unexpected")
+        assert status==400 and headers["connection"]=="close"
+    assert engine.calls==[]
+
+
+def test_public_page_sessions_are_isolated_and_unknown_token_never_falls_back():
+    engine=_FakeChatEngine()
+    with _running_server(engine) as (host,port):
+        def new():
+            status,_,raw=_http_request(host,port,"GET","/api/session")
+            assert status==200
+            return json.loads(raw)["session_token"]
+        a,b=new(),new()
+        assert a!=b
+        def chat(token, message):
+            return _http_request(host,port,"POST","/api/chat",body=json.dumps({"message":message}).encode(),
+                                 headers={"Content-Type":"application/json","X-Inkcat-Session":token})
+        assert json.loads(chat(a,"A")[2])["history_turns"]==1
+        assert json.loads(chat(b,"B")[2])["history_turns"]==1
+        assert json.loads(chat(a,"A2")[2])["history_turns"]==2
+        status,_,raw=_http_request(host,port,"POST","/api/reset",body=b"",
+                                  headers={"X-Inkcat-Session":a})
+        assert status==200 and json.loads(raw)["history_turns"]==0
+        assert json.loads(chat(b,"B2")[2])["history_turns"]==2
+        assert chat("unknown-token","not applied")[0] in (404,410)
+    assert engine.session.num_turns==0
+    assert len(engine.calls)==4
+
+
+def test_non_json_mutation_is_rejected():
+    engine=_FakeChatEngine()
+    with _running_server(engine) as (host,port):
+        status,_,_=_http_request(host,port,"POST","/api/chat",body=b'{"message":"one"}',
+                                  headers={"Content-Type":"text/plain"})
+        assert status==415
+    assert engine.calls==[]
+
+
+def test_invalid_engine_reply_is_a_finite_json_error(monkeypatch):
+    engine=_FakeChatEngine()
+    monkeypatch.setattr(engine,"reply",lambda *a,**k:{"reply":None,"metrics":{"latency":float("nan")}})
+    with _running_server(engine) as (host,port):
+        status,_,raw=_http_request(host,port,"POST","/api/chat",body=b'{"message":"one"}',
+                                  headers={"Content-Type":"application/json"})
+        assert status==500 and "error" in json.loads(raw)
+
+
+def test_serve_impossible_budget_rejected_before_model(monkeypatch):
+    monkeypatch.setattr(chat_server,"ClassicalChatEngine",lambda **kwargs:pytest.fail("model allocated"))
+    args=build_parser().parse_args(["--checkpoint","missing","--tokenizer-path","missing",
+                                    "--max-new-tokens","1000000000"])
+    with pytest.raises(ValueError,match="context"):
+        chat_server.run_serve(args)
+
+
+def test_same_origin_page_token_and_nonrecursive_metadata():
+    import re
+    engine = _FakeChatEngine(preset="literal-__PROMPT_CHIPS__")
+    with _running_server(engine) as (host,port):
+        status,_,raw=_http_request(host,port,"GET","/")
+        assert status==200
+        page=raw.decode()
+        assert "literal-__PROMPT_CHIPS__" in page
+        match=re.search(r'const sessionToken = "([A-Za-z0-9_-]+)";',page)
+        assert match is not None
+        token=match.group(1)
+        headers={"X-Inkcat-Session":token,"Origin":f"http://{host}:{port}",
+                 "Sec-Fetch-Site":"same-origin","Content-Type":"application/json"}
+        status,_,body=_http_request(host,port,"POST","/api/chat",body=b'{"message":"local"}',headers=headers)
+        assert status==200 and json.loads(body)["history_turns"]==1
+        # The browser page has its own history rather than changing the
+        # backwards-compatible direct local API session.
+        assert engine.session.num_turns==0
+        status,_,body=_http_request(host,port,"GET","/api/health",headers={"X-Inkcat-Session":token})
+        assert status==200 and json.loads(body)["history_turns"]==1
+        assert 'const draft = input.value;' in page
+        assert page.index('if (!resp.ok)') < page.index('appendMessage("user", message, null);')
+
+
+def test_session_capacity_eviction_never_reuses_default_engine():
+    engine=_FakeChatEngine()
+    app=chat_server.ChatServerApp(engine)
+    tokens=[app.new_session() for _ in range(chat_server._MAX_WEB_SESSIONS+1)]
+    assert len(set(tokens))==len(tokens)
+    with pytest.raises(ValueError,match="expired"):
+        app.handle_chat({"message":"expired"},tokens[0])
+    assert app.handle_chat({"message":"active"},tokens[-1])["history_turns"]==1
+    assert engine.session.num_turns==0
+
+
+def test_colab_serve_alias_dispatches_same_arguments(monkeypatch):
+    captured=[]
+    monkeypatch.setattr(chat_server,"run_serve",lambda args:captured.append(args) or 0)
+    assert runner.main(["serve","--checkpoint","w.pt","--tokenizer-path","v.json","--port","0"])==0
+    assert captured[0].port==0 and captured[0].checkpoint=="w.pt"
