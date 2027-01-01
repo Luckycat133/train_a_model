@@ -20,6 +20,13 @@
 4. **预缓存 RoPE（`RotaryEmbedding`）**：保留 FP32 CPU 原始角度，按需自动扩容；重复调用复用当前设备/精度的非持久化缓冲区，不增加 checkpoint 键。缓存不在 inference_mode 下创建不可反向保存的 tensor。模型核对偶数 head dim、上下文长度和 labels 形状；packed 预训练需 `seq_len+1 <= max_position_embeddings`，SFT/benchmark 需 `seq_len <= max_position_embeddings`。批生成已结束的行仅用 EOS 填充并停止抽样，非法参数/无效 logits 明确拒绝，生成结束或失败均恢复调用前 train/eval 模式。
 5. **内置 `MemoryEfficientAdafactor` 与 CUDA `AdamW(fused=True)`**：自动分离 `decay` / `no_decay` 参数组（不对 1D 归一化与偏置施加权重衰减）。Adafactor 保持 FP32 二阶矩，断点恢复时直接从原 checkpoint 值恢复，不经低精度参数 dtype 截断；检查状态形状、step、可表示性、有限非负矩，以及所有参数组的超参，异常明确拒绝。极小梯度平方下溢时使用二阶矩 epsilon 下限，避免放大成异常更新。矩阵更新复用平方梯度缓冲；CPU profiler 原四个整矩阵分配降到一个，普通参数更新、矩及断点后续更新在小张量回归中验证，未测 CUDA 峰值。可选 `adamw8bit` 缺依赖或 CPU 路径明确警告后回退 Adafactor，构造失败不再被伪装成缺依赖；未知优化器名拒绝。训练及 benchmark 同时报告请求名、实际 `optimizer_impl` 与 `optimizer_fused`（构造后参数组的 fused 选项，并非 CUDA kernel trace）。
 
+### 原生生成的 prefill、KV 生命周期与采样
+
+- `InkcatForCausalLM.forward` 默认 logits 接口/训练 CE/公共 tuple KV cache 保持不变，新增 `logits_to_keep` 整数（0=全量，正数为当前输入最后 N 个位置，不和 labels 同用）。原生 `generate` 每轮只需 1 个 logits 位置，先截取 final norm 输入再做 LM head；prefill 全部 attention/MLP/KV 计算不变。真实 CPU 两行、32 token、127 vocab 的 logits backing 32,512 bytes → 1,016 bytes；生产 16,576 vocab、1024 token、单行 FP16 单 logits 缓冲理论为 32.375 MiB → 32.375 KiB，**不是**总 GPU 峰值。
+- 旧公共首轮 V 是 fused QKV split view，即使 shape 仅压缩 KV heads，也可能保留整份 QKV storage，单 token 即使视图 contiguous 亦然。现在明确独立紧凑存储；真实 CPU 6:1 GQA、B=2/L=9/D=8 的 V backing 4,608 bytes → 576 bytes，K/V shape 与数值不变。显式传入 past 时每层必须有合法 K/V pair，不允许全 None 被误判无 prefix。
+- 原生 generate 专属临时压缩 KV buffer 仅在 `eval + no_grad` 使用，按预算上限、初始小 reserve 和几何增长扩容，写入新位置而非逐 token cat 既有历史。SDPA 仍使用原 Efficient Attention/Math 兼容路径，GQA 扩展在算子时仍可能物化；未声称 CUDA backend、速度及峰值实测。公共 forward/cache 仍可独立使用，旧 forward override 不接收内部新参数。KV buffer 不进入模型 state_dict，生成退出释放；预先保留少量容量，结束早时可能有未用 cache 容量，不声称任意 EOS 下总显存皆最小。
+- 生成 token buffer 一次分配，早结束时返回紧凑前缀；重复惩罚用批量 seen-token mask 增量维护，不逐步 unique/sort 历史。采样仍基于实际有效 logits，保留 top-k threshold ties 与 top-p 行为；极端有限温度使用适当宽 dtype 和稳定中心化，避免 FP32 下正温度舍入为 0/inf，负无穷屏蔽仍保留。显式校验 ID、输出 logits shape/device/dtype，按 batch EOS 完成行停止抽样。成功/异常时恢复每个子模块原 train/eval flag（含混合模式）。CPU 测试对照完整前缀与增长 cache、绑/未绑权、1/3/6 KV 头及 FP32/FP64/FP16/BF16，固定 generator 对照旧全量投影/rowwise 采样；浮点 kernel 形状变化只保证数值容差内吻合，不承诺跨设备/版本逐 bit 或任意近阈值抽样相同。
+
 ## 3. Colab T4 训练与古文聊天 SFT 引擎（`src/inkcat/trainer_t4.py`）
 
 - 支持 `pretrain` 与古文聊天 `sft` 双模式；SFT 采用 `enable_thinking=False` 对齐 `0.2` 古文聊天格式，把历史多轮作为上下文，仅监督最后一轮助手回复与 `<|eos|>`（不监督 EOS 后的模板换行）。若左截断移除了整段提示词，保留的首 token 仍仅作上下文；有且仅有可预测的后续 token 算入监督数。Colab 读取原有 `{"messages":[{"role":"user","content":"…"},{"role":"assistant","content":"…"}]}` JSONL 格式，接受 `user`、`assistant` 及历史上下文中的 `tool_response` 角色，预检所有训练与验证行；末轮不是助手、空回复、无效角色或正文中混入控制标记会报文件及行号，而不静默丢弃。预训练的原始 token 窗口格式不变。
@@ -41,7 +48,7 @@
 
 ### 完整续训 artifact IO 与预检（`artifact_io.py`）
 
-- 全量训练续跑、权重读取共用源文件 regular/nonempty、ZIP magic、inode/size/mtime/ctime 快照和 CPU `weights_only=True` 反序列化；直接 trainer API 明确拒绝关闭 weights-only。标准 ZIP 默认 private mmap，不为拒绝无效 metadata 而预先复制全部权重/optimizer；旧非 ZIP 保留兼容，调用方把 Torch 全局 mmap 设为共享时安全 eager，不改变全局配置。新状态/返回 `checkpoint_read_basis=private_mmap/eager_cpu`，fresh 时为 null。
+- 全量训练续跑、权重读取共用源文件 regular/nonempty、ZIP magic、inode/size/mtime/ctime 快照和 CPU `weights_only=True` 反序列化；直接 trainer API 明确拒绝关闭 weights-only。标准 ZIP 默认 private mmap，不为拒绝无效 metadata 而预先复制全部权重/optimizer；旧非 ZIP 仅在当前安全 loader 支持时 eager；PyTorch 2.16 的 weights-only 非 ZIP 拒绝转为明确格式错误，提示标准 ZIP checkpoint、不重试不安全 pickle。仅识别该明确格式拒绝，不吞掉损坏或不支持 pickle global 的异常。调用方把 Torch 全局 mmap 设为共享时安全 eager，不改变全局配置。新状态/返回 `checkpoint_read_basis=private_mmap/eager_cpu`，fresh 时为 null。
 - Runner 在模型分配前检查 v1 完整封装、step/阶段/模型/optimizer 声明、命名模型形状、saved update settings、seed、训练数据 fingerprint、游标/目标 ledger、全部已知词表声明及 RNG 格式；仅读取一次 artifact，把同一已检快照传给 trainer。Live 阶段仍严格核对实际参数组/状态形状、模型值/目标 dtype、optimizer/scaler 及 RNG，防止对不同模型误恢复。源文件变化在加载、进入/完成 state 应用边界检查；若已发生部分应用，trainer 保持阻断。旧合法缺失字段的兼容与警告不变。
 - Private mmap 是写时复制，不代表外部原地改写后的不可变内容。恢复后仅复制实际 optimizer 仍引用的 CPU 源 storage，已转入 CUDA 的大矩无需再复制；共享 backing storage 的 view 保持同一新 storage。在真实 CPU 小型回归中，旧映射直用会让外部改写的 moment 变为 999，解除别名后原值不变。小型 48 MiB 三 storage 文件只读 metadata 的 Linux RSS 增量，eager 为 50,832 KiB、mmap 为 1,668 KiB（非完整恢复峰值或 CUDA/Drive 性能结果）。保存不显式构造整模型 CPU 副本，交给 Torch ZIP 按 storage 序列化；实际 GPU→CPU 传输/峰值尚未实测。快照不是防恶意并发或底层文件系统错误的事务/hash 保证，禁止读取中原地覆盖，跨 VM 仍须唯一 writer。
 
@@ -55,7 +62,7 @@
 ## 4. 权重产物与可追溯导出（`weight_artifacts.py`）
 
 - `export-fp16`、`eval-chat`、SFT 初始化共用权重读取契约；完整训练续跑仍由 v1 full-state checkpoint 验证独立处理。纯标准库按 `ModelSpec` 生成真实命名张量布局（含最终 norm 和未绑权 LM head），导出校验不分配完整模型。严格核对键、形状、声明 preset/schema/step/模型规格；新 runner 使用实际自定义 spec 名，不再默认错标为 500M。旧 raw state dict、无 schema wrapper 与合法旧 v1 仍可用于权重装载，历史 500M custom alias 只在明确自定义 spec 且无新规格声明时警告后按形状检查。未知来源的模型身份与步数明确记录，不因重新导出生成规格而将旧形状-only 来源升级为已验证规格；旧 FP16 step=0 无标记时不能证明实际 step 零。
-- 所有读取使用 `weights_only=True`、CPU；标准 PyTorch ZIP 使用 `mmap=True`，只保留模型张量引用，避免先把训练优化器的所有持久状态复制到 heap；旧非 ZIP 文件保留安全读取兼容。验证文件 regular/nonempty、读取前后 inode/size/mtime/ctime 快照，拒绝已发现的替换/修改；调用方应确保 checkpoint 不被原地覆盖，mmap 不能防御任意并发破坏。导出每个张量复制到紧凑独立 FP16 存储（已有 FP16 view 不会连带保存大 backing storage），拒绝非 dense real floating、NaN/Inf 或转换后溢出；评估/初始化在模型分配前检查 finite，Inkcat 全量续跑也在改 live 权重前检查目标 dtype 的有限表示。
+- 所有读取使用 `weights_only=True`、CPU；标准 PyTorch ZIP 使用 `mmap=True`，只保留模型张量引用，避免先把训练优化器的所有持久状态复制到 heap；旧非 ZIP 文件仅在当前 Torch 支持安全读取时兼容；PyTorch 2.16 明确拒绝该容器时提示重新提供标准 ZIP，绝不关闭 weights-only。验证文件 regular/nonempty、读取前后 inode/size/mtime/ctime 快照，拒绝已发现的替换/修改；调用方应确保 checkpoint 不被原地覆盖，mmap 不能防御任意并发破坏。导出每个张量复制到紧凑独立 FP16 存储（已有 FP16 view 不会连带保存大 backing storage），拒绝非 dense real floating、NaN/Inf 或转换后溢出；评估/初始化在模型分配前检查 finite，Inkcat 全量续跑也在改 live 权重前检查目标 dtype 的有限表示。
 - 新训练检查点包含真实 `model_spec`，SFT 已记录 tokenizer map 的 SHA-256，预训练若提供词表也记录且无词表续跑时保留旧已知值。导出透传已知词表指纹；eval/SFT init 遇同大小不同映射的已知冲突会拒绝，旧无指纹仅记录 `tokenizer_verified=false`。SFT init 只加载权重，不复用源 optimizer/scaler、step 或游标，日志记录初始化来源；旧训练 resume 仍按真实旧游标兼容。
 - FP16 文件与可选 config 分别同目录 staging + fsync；先准备二者，配置发布后以权重的 `os.replace` 为提交点。一般失败回滚旧 sidecar、保留旧权重；若回滚也失败则明确报告保留的 backup 位置。两路径不可能跨文件系统原子提交，进程被杀死或外部同时改动仍可能留下不一致配对。新 sidecar 带权重的字节数及 SHA-256，零依赖 `python -m inkcat.colab_runner verify-export --weights model_fp16.pt --config model_config.json` 核对字节绑定，不解读 Torch 内部内容或证明配置真实性。`build_checkpoint_manifest` 同样分块流式 SHA-256、拒绝空文件/非法名步数/读取中修改，`metadata_basis=caller_declared` 明示并未解析训练元数据。所有导出、核验与评估报告 `quality_passed=false`。
 

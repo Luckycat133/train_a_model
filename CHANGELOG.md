@@ -18,6 +18,8 @@
 - **随机性与会话续训**：完整 checkpoint 保存 Python/CPU/所选 CUDA RNG 和更新配置，明确旧版本/设备与设置变化；AMP overflow 回放窗口同时恢复 RNG，训练样本与评估 prompt 使用独立派生种子，run scope 不改调用者全局 RNG。
 - **训练会话提交账本**：模型分配前配置校验，操作性 setup 故障分阶段报告，严格验证 microbatch/cursor/target 与成功更新边界；持久化可核对的 segment ledger、区分观察/提交/保存步数及零更新结果，同主机目录/状态 writer 锁与已检测 checkpoint 冲突拒绝。
 - **完整续训 IO 与分配前预检**：统一私有 ZIP mmap、安全旧格式读取及文件快照；模型分配前核对恢复身份/账本/词表/RNG 等元数据，同一 artifact 继续严格 live restore，解除恢复后仍映射的 CPU optimizer storage 别名，保存避免全模型 CPU 预拷贝。
+- **原生生成与 KV 生命周期**：prefill 尾位置投影、紧凑公共 KV backing 与预算内几何扩容的生成专属缓存，预分配输出和 seen-token mask，极端温度与 logits 契约防错，恢复每个子模块模式，保留旧 forward/公共 tuple cache。CPU 实测存储及数值对照，非 T4 峰值/速度结论。
+- **Torch 安全格式兼容**：PyTorch 2.16 不再以 weights-only 读取非 ZIP 容器，统一捕获该明确拒绝并提示标准 ZIP；旧安全 loader 仍兼容实际非 ZIP，raw/legacy wrapper 的 ZIP 逻辑格式不受影响，无不安全 pickle 回退。
 - **双轨 CI 验证**：纯标准库 76 项回归在 Python 3.9/3.11/3.12 全绿；新增 `.github/workflows/ci.yml` `torch-cpu-kernels` 作业，在真实 PyTorch CPU 上验证分块 CE 梯度等价、融合算子前反向、KV Cache 一致性、Adafactor 与原子检查点恢复（恒保 `quality_passed=false`）。
 
 ## [inkcat-v0.1] - 2026-12-29（归档发布 · 基于 `v0.10.38`）

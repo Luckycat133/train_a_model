@@ -69,13 +69,17 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 
 `pretrain`、`sft`、`benchmark` 和 `eval-chat` 统一接受 `--device auto/cpu/cuda/cuda:N` 与 `--precision auto/fp16/fp32`。`auto` 在 CUDA 可用时固定当前 GPU 编号，否则 CPU；明确指定不可用 CUDA 不静默降级。CPU 默认 FP32，CUDA 默认 FP16 AMP，显式 FP32 关闭 autocast（不受外部 AMP 上下文影响）。`cuda:N` 的 AMP、优化器、同步、显存统计与设备名统一绑定选定 GPU。报告区分实测 allocator 峰值与 CPU 未测；benchmark 同时提供初始化/预热与计时峰值，`peak_vram_mb` 取二者较大值（单位 MiB），预热须完成真实更新。离线模拟 CUDA 路由不能替代 T4 实机验证。
 
+## 原生生成与缓存
+
+`generate` 的 prefill 只计算最后一个位置的 final norm 和 LM head logits（公开 `forward` 默认仍返回所有位置；可用 `logits_to_keep=N` 请求尾部 N 个位置），不减少完整 prompt 的 Transformer/KV 计算。6:1 GQA 公共缓存实际只占 K/V 自身 storage，不再让 V view 持有整个 fused QKV；原生生成使用会话内压缩 KV buffer，容量按需几何扩展且受 prompt + generation budget 限制，避免每个 token 重拷全缓存。生成结果一次分配，重复惩罚增量维护 seen-token mask，已结束行停止采样；混合子模块 train/eval 状态在成功/异常后逐个恢复。旧 forward override 与公共 tuple cache 保留兼容。真实 CPU 小张量已验证 logits、缓存、固定种子抽样等价与实际 storage 缩减；尚非 T4 峰值显存、速度或文学质量实测。
+
 ## 会话进度与恢复
 
 训练选项、输出路径和数据在模型分配前校验。有效请求若在设备/模型/优化器等 setup 阶段失败，状态 JSON 明示 `phase`、失败原因和未验证的 checkpoint candidate，不沿用上次 completed；非法数据、seed 或恢复身份不符仍拒绝且不覆盖旧状态。`step`、`window_cursor` 与 `tokens_seen` 仅在成功且核对过目标数的完整累积窗口一起推进；`observed_trainer_step` 单列实际观察的内部步数，`checkpoint_step` 单列已保存步数。新 checkpoint 记录当前会话 segment ledger，校验数据游标、实际监督 target 数及 saved batch/accum；兼容合法旧游标并标明验证范围。`outcome` 区分目标完成、已在目标及无更新请求。
 
 同一云主机的 checkpoint 目录及 status 路径使用本地进程 advisory lock，相互重叠的 writer 拒绝进入，不在 Drive 留下需手工清理的锁；检测到已有同名新 checkpoint 时拒绝覆盖。这不是跨所有 Colab VM 的分布式锁，仍须为同一 Drive 检查点目录指定唯一 writer。
 
-完整续训检查点的 schema/模型形状、seed、数据指纹、词表声明、账本与 RNG 格式先于模型分配核对；随后用同一文件快照恢复 live 参数及优化器，不再重复反序列化。标准 Torch ZIP 默认私有 mmap，旧非 ZIP 或调用方已设置共享映射时安全 eager 读取，均强制 `weights_only=True`；`checkpoint_read_basis` 明示读取方式。恢复后保留的 CPU optimizer storage 与源文件解除别名；检测到恢复期间文件变化即拒绝，部分应用失败的 trainer 禁止继续。保存交给 Torch 逐 storage 序列化，不先复制全模型到 CPU。只验证 CPU 小型张量和文件契约，非生产 T4/Drive 实测；共享目录仍需唯一 writer，不允许原地改写正在读取的文件。
+完整续训检查点的 schema/模型形状、seed、数据指纹、词表声明、账本与 RNG 格式先于模型分配核对；随后用同一文件快照恢复 live 参数及优化器，不再重复反序列化。标准 Torch ZIP 默认私有 mmap，调用方设置共享映射时安全 eager 读取，均强制 `weights_only=True`。旧非 ZIP 仅在安装的 PyTorch 安全 loader 支持时 eager 读取；PyTorch 2.16 已明确拒绝该容器，Inkcat 提示提供标准 ZIP checkpoint，不退回不安全 pickle。`checkpoint_read_basis` 明示读取方式。恢复后保留的 CPU optimizer storage 与源文件解除别名；检测到恢复期间文件变化即拒绝，部分应用失败的 trainer 禁止继续。保存交给 Torch 逐 storage 序列化，不先复制全模型到 CPU。只验证 CPU 小型张量和文件契约，非生产 T4/Drive 实测；共享目录仍需唯一 writer，不允许原地改写正在读取的文件。
 
 ## 随机数与续训复现
 
@@ -88,7 +92,7 @@ python -m inkcat.colab_runner export-fp16 --checkpoint checkpoint_step_000100.pt
 python -m inkcat.colab_runner verify-export --weights model_fp16.pt --config model_config.json
 ```
 
-`export-fp16`、`eval-chat` 与 SFT 初始化统一检查模型结构、已声明 preset、step、模型规格及已记录的词表指纹；拒绝缺失/多余、非法 dtype、非有限或转换溢出的权重。不分配完整模型来验证导出形状，标准 Torch ZIP 权重按需映射、旧格式仍以 `weights_only=True` 读取。原始 state dict 与无 schema 的旧 wrapper 兼容，但仅能校验形状及现有声明，未知 step 不伪造为已训练步数。可选配置 sidecar 包含权重文件 SHA-256 和字节数；`verify-export` 不依赖 Torch，只验证文件对绑定，不代表训练质量。FP16 导出仅含权重，不能作为完整优化器/训练续跑检查点。
+`export-fp16`、`eval-chat` 与 SFT 初始化统一检查模型结构、已声明 preset、step、模型规格及已记录的词表指纹；拒绝缺失/多余、非法 dtype、非有限或转换溢出的权重。不分配完整模型来验证导出形状，标准 Torch ZIP 权重按需映射；旧非 ZIP 实体文件仅在运行时支持安全 `weights_only=True` 时读取，否则明确拒绝并提示标准 ZIP。原始 state dict 与无 schema 的旧 wrapper 兼容，但仅能校验形状及现有声明，未知 step 不伪造为已训练步数。可选配置 sidecar 包含权重文件 SHA-256 和字节数；`verify-export` 不依赖 Torch，只验证文件对绑定，不代表训练质量。FP16 导出仅含权重，不能作为完整优化器/训练续跑检查点。
 
 ---
 

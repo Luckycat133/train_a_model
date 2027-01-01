@@ -248,6 +248,39 @@ def validate_kv_cache(past_key_values, *, batch: int, num_kv_heads: int, head_di
     return key.shape[2]
 
 
+class _GenerationKVBuffer:
+    """Request-local compressed KV storage with bounded amortized growth.
+
+    Only native no-grad generation uses this mutable buffer. Public cached
+    forward continues to return ordinary independent K/V tensors.
+    """
+    def __init__(self, limit: int, reserve: int) -> None:
+        self.limit = limit
+        self.reserve = min(limit, reserve)
+        self.length = 0
+        self.key = self.value = None
+
+    def append(self, key, value, past_len: int):
+        if self.length != past_len:
+            raise ValueError("generation KV cache position differs from the forward prefix")
+        new_length = past_len + key.shape[2]
+        if new_length > self.limit:
+            raise ValueError("generation KV cache exceeds its request capacity")
+        capacity = self.key.shape[2] if self.key is not None else 0
+        if new_length > capacity:
+            new_capacity = min(self.limit, max(new_length, self.reserve, 2 * capacity))
+            shape = (key.shape[0], key.shape[1], new_capacity, key.shape[3])
+            next_key, next_value = key.new_empty(shape), value.new_empty(shape)
+            if past_len:
+                next_key[:, :, :past_len].copy_(self.key[:, :, :past_len])
+                next_value[:, :, :past_len].copy_(self.value[:, :, :past_len])
+            self.key, self.value = next_key, next_value
+        self.key[:, :, past_len:new_length].copy_(key)
+        self.value[:, :, past_len:new_length].copy_(value)
+        self.length = new_length
+        return self.key[:, :, :new_length], self.value[:, :, :new_length]
+
+
 class FusedGQAAttention(_TORCH_MODULE):
     """Fused GQA attention: single QKV GEMM + RoPE + GQA KV expansion +
     ``F.scaled_dot_product_attention`` with ``SDPBackend.EFFICIENT_ATTENTION``
@@ -302,7 +335,8 @@ class FusedGQAAttention(_TORCH_MODULE):
             return self._legacy_sdpa_kernel(enable_flash=False, enable_math=True, enable_mem_efficient=True)
         return contextlib.nullcontext()
 
-    def forward(self, hidden_states, causal: bool = True, past_key_values=None, use_cache: bool = False):
+    def forward(self, hidden_states, causal: bool = True, past_key_values=None, use_cache: bool = False,
+                *, _generation_cache=None):
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for FusedGQAAttention")
         if hidden_states.ndim != 3 or hidden_states.shape[-1] != self.hidden_size:
@@ -324,9 +358,18 @@ class FusedGQAAttention(_TORCH_MODULE):
         pos_sin = sin[past_len:total_len]
         q, k = apply_rotary_emb(q, k, pos_cos, pos_sin)
 
-        if past_key_values is not None:
+        if _generation_cache is not None:
+            if not use_cache or torch.is_grad_enabled() or self.training:
+                raise ValueError("mutable generation KV cache is for no-grad evaluation only")
+            k, v = _generation_cache.append(k, v, past_len)
+        elif past_key_values is not None:
             k = torch.cat([past_key_values[0], k], dim=2)
             v = torch.cat([past_key_values[1], v], dim=2)
+        elif use_cache:
+            # The initial V is a split view of the fused QKV allocation. A
+            # contiguous-looking 1-token view can still retain that allocation;
+            # clone explicitly so a public cache owns only compressed KV bytes.
+            v = v.clone(memory_format=torch.contiguous_format)
         present_key_values = (k, v) if use_cache else None
 
         if self.num_kv_heads != self.num_heads:

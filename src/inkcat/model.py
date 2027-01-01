@@ -34,6 +34,7 @@ from .kernels import (
     FusedGQAAttention,
     FusedRMSNorm,
     FusedSwiGLU,
+    _GenerationKVBuffer,
     chunked_cross_entropy,
     validate_kv_cache,
 )
@@ -53,7 +54,8 @@ class InkcatBlock(_TORCH_MODULE):
         self.post_attention_layernorm = FusedRMSNorm(spec.hidden_size, eps=1e-6)
         self.mlp = FusedSwiGLU(spec.hidden_size, spec.intermediate_size)
 
-    def forward(self, hidden_states, causal: bool = True, past_key_values=None, use_cache: bool = False):
+    def forward(self, hidden_states, causal: bool = True, past_key_values=None, use_cache: bool = False,
+                *, _generation_cache=None):
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for InkcatBlock")
         attn_out, present = self.self_attn(
@@ -61,6 +63,7 @@ class InkcatBlock(_TORCH_MODULE):
             causal=causal,
             past_key_values=past_key_values,
             use_cache=use_cache,
+            **({"_generation_cache": _generation_cache} if _generation_cache is not None else {}),
         )
         hidden_states = hidden_states + attn_out
         mlp_out = self.mlp(self.post_attention_layernorm(hidden_states))
@@ -149,6 +152,8 @@ class InkcatForCausalLM(_TORCH_MODULE):
             return 0
         if not isinstance(past_key_values, (tuple, list)) or len(past_key_values) != len(self.layers):
             raise ValueError("KV cache must contain exactly the model's attention layers")
+        if any(pair is None for pair in past_key_values):
+            raise ValueError("KV cache requires a key/value pair for every layer")
         lengths = [
             validate_kv_cache(pair, batch=input_ids.shape[0], num_kv_heads=self.spec.num_key_value_heads,
                               head_dim=self.spec.hidden_size // self.spec.num_attention_heads,
@@ -166,10 +171,27 @@ class InkcatForCausalLM(_TORCH_MODULE):
         past_key_values=None,
         use_cache: bool = False,
         chunk_size: int = 256,
+        logits_to_keep: int = 0,
+        *,
+        _generation_cache=None,
     ):
+        """Return all logits by default; optionally only the last N positions.
+
+        Training loss and the public tuple KV cache retain their old contract.
+        The mutable request-local KV buffer is an internal generation path.
+        """
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for InkcatForCausalLM")
         self._validate_input_ids(input_ids)
+        if type(logits_to_keep) is not int or not 0 <= logits_to_keep <= input_ids.shape[1]:
+            raise ValueError("logits_to_keep must be an integer from zero to input sequence length")
+        if labels is not None and logits_to_keep:
+            raise ValueError("logits_to_keep cannot be used with training labels")
+        if _generation_cache is not None and (
+            labels is not None or not use_cache or self.training or torch.is_grad_enabled()
+            or len(_generation_cache) != len(self.layers)
+        ):
+            raise ValueError("mutable generation KV cache is for no-grad evaluation only")
         if labels is not None and (past_key_values is not None or use_cache):
             raise ValueError("labels training with a KV cache is not supported")
         if labels is not None:
@@ -202,9 +224,14 @@ class InkcatForCausalLM(_TORCH_MODULE):
                     causal=True,
                     past_key_values=layer_past,
                     use_cache=use_cache,
+                    **({"_generation_cache": _generation_cache[i]} if _generation_cache is not None else {}),
                 )
             if use_cache:
                 layer_presents.append(present)
+        if logits_to_keep:
+            # Final RMSNorm is per token. Don't even normalize positions whose
+            # vocabulary projection the caller never consumes.
+            hidden_states = hidden_states[:, -logits_to_keep:, :]
         hidden_states = self.norm(hidden_states)
         weight = self.lm_head_weight
         if labels is not None:
@@ -248,12 +275,35 @@ class InkcatForCausalLM(_TORCH_MODULE):
         amp_enabled = bool(input_ids.is_cuda) if use_amp is None else use_amp
         if amp_enabled and not input_ids.is_cuda:
             raise ValueError("FP16 AMP requires CUDA")
-        input_ids = input_ids.clone()
         if max_new_tokens == 0:
-            return input_ids
+            return input_ids.clone()
+        input_ids = input_ids.clone()
+        batch, prompt_length = input_ids.shape
+        if bool(((input_ids < 0) | (input_ids >= self.spec.vocab_size)).any().item()):
+            raise ValueError("input_ids contains a token outside the model vocabulary")
+        limit = prompt_length + max_new_tokens
+        # Keep the old output dtype (integer prompt + sampled torch.long token
+        # promotes to long), but avoid re-copying every prior token each step.
+        output = torch.empty((batch, limit), dtype=torch.long, device=input_ids.device)
+        output[:, :prompt_length].copy_(input_ids)
+        length = prompt_length
 
+        # Old custom overrides may not accept new keyword arguments. Keep the
+        # existing full-forward fallback for them, including no-cache models.
+        native_forward = getattr(self.forward, "__func__", None) is InkcatForCausalLM.forward
+        native_cache = native_forward and all(
+            type(layer) is InkcatBlock and type(layer.self_attn) is FusedGQAAttention for layer in self.layers
+        )
+        request_cache = None
+        if native_cache:
+            reserve = max(32, prompt_length + min(16, max_new_tokens))
+            request_cache = tuple(_GenerationKVBuffer(limit, reserve) for _ in self.layers)
         past_key_values = None
-        finished = torch.zeros(input_ids.size(0), dtype=torch.bool, device=input_ids.device)
+        finished = torch.zeros(batch, dtype=torch.bool, device=input_ids.device)
+        seen = None
+        if rep_penalty != 1.0:
+            seen = torch.zeros((batch, self.spec.vocab_size), dtype=torch.bool, device=input_ids.device)
+            seen.scatter_(1, output[:, :prompt_length], True)
 
         def _require_sampleable(logits):
             # Negative infinity can be a deliberate mask; NaN, positive
@@ -262,38 +312,55 @@ class InkcatForCausalLM(_TORCH_MODULE):
             if bool(invalid.item()):
                 raise RuntimeError("non-finite or entirely masked generation logits")
 
-        was_training = self.training
-        self.eval()
+        fp32 = torch.finfo(torch.float32)
+        # Restore every module's flag, not just the root: callers may keep a
+        # frozen submodule in eval mode while the parent is training.
+        module_modes = [(module, module.training) for module in self.modules()]
         try:
-            # Hold one AMP scope across decoding so cached weight casts are
-            # not discarded and recreated for every generated token.
+            self.eval()
             with autocast_context(torch, input_ids.device, use_amp=amp_enabled):
                 for _ in range(max_new_tokens):
+                    prefix = output[:, :length]
                     if past_key_values is None:
-                        logits, past_key_values = self.forward(input_ids, use_cache=True)
+                        # Preserve the original prompt dtype for legacy overrides.
+                        model_input = input_ids if length == prompt_length else prefix
                     else:
-                        logits, past_key_values = self.forward(
-                            input_ids[:, -1:], past_key_values=past_key_values, use_cache=True
-                        )
-                    next_logits = logits[:, -1, :].float()
-
-                    # Finished rows remain in the cache for a rectangular tensor,
-                    # but never draw more tokens or reveal content beyond EOS.
+                        model_input = prefix[:, -1:]
+                    if not native_forward:
+                        # The old concat-based path produced contiguous full
+                        # prefixes. Preserve that assumption for legacy code.
+                        model_input = model_input.contiguous()
+                    kwargs = {"use_cache": True}
+                    if past_key_values is not None:
+                        kwargs["past_key_values"] = past_key_values
+                    if native_forward:
+                        kwargs["logits_to_keep"] = 1
+                    if request_cache is not None:
+                        kwargs["_generation_cache"] = request_cache
+                    logits, past_key_values = self.forward(model_input, **kwargs)
+                    if (not isinstance(logits, torch.Tensor) or logits.ndim != 3
+                            or logits.shape[0] != batch or logits.shape[1] not in (1, model_input.shape[1])
+                            or logits.shape[-1] != self.spec.vocab_size or not logits.is_floating_point()
+                            or logits.device != input_ids.device):
+                        raise RuntimeError("generation logits must be floating [batch, sequence, vocabulary] on the input device")
+                    next_logits = logits[:, -1, :]
                     active = ~finished if eos_token_id is not None else None
                     active_logits = next_logits if active is None else next_logits[active]
-                    active_ids = input_ids if active is None else input_ids[active]
-                    if rep_penalty != 1.0:
-                        for row_idx in range(active_ids.size(0)):
-                            prev_tokens = torch.unique(active_ids[row_idx])
-                            prev_tokens = prev_tokens[
-                                (prev_tokens >= 0) & (prev_tokens < active_logits.size(-1))
-                            ]
-                            if prev_tokens.numel() > 0:
-                                row_logits = active_logits[row_idx, prev_tokens]
-                                penalized = torch.where(row_logits > 0, row_logits / rep_penalty, row_logits * rep_penalty)
-                                active_logits[row_idx, prev_tokens] = penalized
+                    # Ordinary half/float logits are sampled in FP32. The
+                    # exposed finite scalar range also permits very small/large
+                    # temperatures: promote instead of rounding them to 0/inf.
+                    wide = (active_logits.dtype == torch.float64 or rep_penalty > 1e6
+                            or (temperature > 0 and not fp32.tiny <= temperature <= fp32.max))
+                    active_logits = active_logits.to(torch.float64 if wide else torch.float32)
+                    if seen is not None:
+                        active_seen = seen if active is None else seen[active]
+                        penalized = torch.where(active_logits > 0, active_logits / rep_penalty, active_logits * rep_penalty)
+                        active_logits = torch.where(active_seen, penalized, active_logits)
                     if temperature > 0:
-                        active_logits = active_logits / temperature
+                        # Center before scaling: the largest finite candidate
+                        # stays zero even as lower candidates underflow to -inf.
+                        centered = active_logits - active_logits.amax(dim=-1, keepdim=True)
+                        active_logits = torch.where(centered == 0, 0., centered / temperature)
                     _require_sampleable(active_logits)
 
                     if top_k > 0:
@@ -321,14 +388,19 @@ class InkcatForCausalLM(_TORCH_MODULE):
                     if active is None:
                         next_token = selected
                     else:
-                        next_token = torch.full((input_ids.size(0), 1), eos_token_id,
+                        next_token = torch.full((batch, 1), eos_token_id,
                                                 dtype=selected.dtype, device=input_ids.device)
                         next_token[active] = selected
-                    input_ids = torch.cat([input_ids, next_token], dim=1)
+                    output[:, length:length + 1].copy_(next_token)
+                    length += 1
+                    if seen is not None:
+                        seen.scatter_(1, next_token, True)
                     if eos_token_id is not None:
                         finished = finished | (next_token.squeeze(-1) == eos_token_id)
                         if bool(finished.all().item()):
                             break
-            return input_ids
+            # Early EOS must not retain the unwritten capacity via a view.
+            return output if length == limit else output[:, :length].clone(memory_format=torch.contiguous_format)
         finally:
-            self.train(was_training)
+            for module, training in module_modes:
+                module.training = training

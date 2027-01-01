@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import mmap
 import os
+import pickle
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,25 +66,48 @@ class TorchArtifact:
         self.snapshot.check()
 
 
+class LegacyCheckpointFormatError(ValueError):
+    """The installed safe Torch loader does not support non-ZIP checkpoints."""
+
+
 def read_torch_artifact(path, torch_module, *, reject_symlink=False) -> TorchArtifact:
     """Open a stable regular file with weights-only CPU deserialization.
 
-    ZIP artifacts use private mmap=True under default MAP_PRIVATE (or a safe
-    eager weights_only=True read when MAP_SHARED is set). Non-ZIP files omit
-    mmap=True and are handed directly to torch_module.load(..., weights_only=True)
-    so PyTorch 2.6+ fails closed with pickle.UnpicklingError. No unsafe pickle
-    fallback.
+    ZIP tensors use private mmap under the ordinary Torch default, so invalid
+    metadata can be rejected without eagerly allocating all tensor storage.
+    If the caller deliberately configured MAP_SHARED, use a safe eager read
+    rather than allowing restored CPU optimizer tensors to modify the file.
+    Pre-ZIP files remain readable only where the installed weights-only
+    loader supports them. New Torch releases may reject the legacy container;
+    report that explicit format refusal without unsafe pickle fallback.
     """
     snapshot = ArtifactSnapshot(path, reject_symlink=reject_symlink)
     options = {"map_location": "cpu", "weights_only": True}
-    mapped = snapshot.zip_serialized()
+    is_zip = snapshot.zip_serialized()
+    mapped = is_zip
     serialization = getattr(torch_module, "serialization", None)
     get_flags = getattr(serialization, "get_default_mmap_options", None)
     if mapped and callable(get_flags) and get_flags() != getattr(mmap, "MAP_PRIVATE", 2):
         mapped = False
     if mapped:
         options["mmap"] = True
-    payload = torch_module.load(snapshot.path, **options)
+    try:
+        payload = torch_module.load(snapshot.path, **options)
+    except pickle.UnpicklingError as exc:
+        snapshot.check()
+        # Runtime capability rather than a version guess: newer Torch rejects
+        # non-ZIP at the safe loader boundary; do not mislabel bad pickle
+        # globals/corruption (or an actual ZIP failure) as this format change.
+        message = str(exc).lower()
+        if (not is_zip and "cannot use" in message and "weights_only=true" in message
+                and "not in the zipfile format" in message):
+            version = getattr(torch_module, "__version__", "unknown")
+            raise LegacyCheckpointFormatError(
+                f"{snapshot.path}: PyTorch {version} does not support legacy non-ZIP checkpoints "
+                "with weights_only=True. Provide a standard ZIP-format torch.save checkpoint. "
+                "Inkcat will not retry with unsafe pickle deserialization."
+            ) from None
+        raise
     snapshot.check()
     return TorchArtifact(snapshot, payload, mapped)
 

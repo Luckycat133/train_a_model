@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import pickle
 from pathlib import Path
 
 import pytest
@@ -111,7 +110,7 @@ def test_export_sidecar_final_weights_failure_rolls_back_prior_pair(artifact, mo
     assert not list(source.parent.glob("*.tmp"))
 
 
-def test_raw_and_legacy_wrapped_weights_remain_supported(artifact):
+def test_raw_and_legacy_wrapped_weights_remain_supported(artifact, legacy_safe_load_supported):
     source, out, cfg, payload, _ = artifact
     raw = source.parent / "raw.pt"
     torch.save(payload["model_state_dict"], raw)
@@ -119,6 +118,21 @@ def test_raw_and_legacy_wrapped_weights_remain_supported(artifact):
     assert report["step"] == 0 and report["source_step"] is None
     assert report["source_format"] == "raw_state_dict"
     assert report["quality_passed"] is False
+    # Raw state dict is a logical format independent of the ZIP container.
+    # Verify it on every runtime, then check genuine pre-ZIP compatibility.
+    pre_zip = source.parent / "raw_pre_zip.pt"
+    torch.save(payload["model_state_dict"], pre_zip, _use_new_zipfile_serialization=False)
+    if legacy_safe_load_supported(pre_zip, torch):
+        legacy_report = _export(pre_zip, out, cfg)
+        assert legacy_report["step"] == 0 and legacy_report["source_step"] is None
+        assert legacy_report["source_format"] == "raw_state_dict"
+        assert legacy_report["quality_passed"] is False
+    else:
+        from inkcat.artifact_io import LegacyCheckpointFormatError
+        prior = out.read_bytes(), cfg.read_bytes(), pre_zip.read_bytes()
+        with pytest.raises(LegacyCheckpointFormatError, match="legacy non-ZIP.*weights_only=True.*ZIP-format"):
+            _export(pre_zip, out, cfg)
+        assert prior == (out.read_bytes(), cfg.read_bytes(), pre_zip.read_bytes())
     legacy = source.parent / "legacy_wrapped.pt"
     torch.save({"model_state_dict": payload["model_state_dict"], "step": 3}, legacy)
     result = _export(legacy, out, cfg)
@@ -127,29 +141,6 @@ def test_raw_and_legacy_wrapped_weights_remain_supported(artifact):
     exported = torch.load(out, map_location="cpu", weights_only=True)
     assert all(value.dtype == torch.float16 for value in exported["model_state_dict"].values())
     InkcatForCausalLM(SPEC).load_state_dict(exported["model_state_dict"], strict=True)
-
-
-def test_non_zip_legacy_file_fails_closed_without_weights_only_fallback(artifact, monkeypatch):
-    source, out, cfg, payload, _ = artifact
-    prior_out = out.read_bytes()
-    prior_cfg = cfg.read_bytes()
-    non_zip = source.parent / "non_zip_legacy.pt"
-    torch.save(payload["model_state_dict"], non_zip, _use_new_zipfile_serialization=False)
-    original_load = torch.load
-    calls = []
-    def load(*args, **kwargs):
-        calls.append(kwargs.copy())
-        return original_load(*args, **kwargs)
-    monkeypatch.setattr(torch, "load", load)
-    try:
-        report = _export(non_zip, out, cfg)
-    except pickle.UnpicklingError:
-        assert calls == [{"map_location": "cpu", "weights_only": True}]
-        assert all(call.get("weights_only") is True for call in calls)
-        assert out.read_bytes() == prior_out and cfg.read_bytes() == prior_cfg
-    else:
-        assert calls == [{"map_location": "cpu", "weights_only": True}]
-        assert report["source_format"] == "raw_state_dict"
 
 
 def test_zip_checkpoint_uses_mmap_and_strict_safe_loader(artifact, monkeypatch):
