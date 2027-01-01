@@ -69,6 +69,12 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 
 `pretrain`、`sft`、`benchmark` 和 `eval-chat` 统一接受 `--device auto/cpu/cuda/cuda:N` 与 `--precision auto/fp16/fp32`。`auto` 在 CUDA 可用时固定当前 GPU 编号，否则 CPU；明确指定不可用 CUDA 不静默降级。CPU 默认 FP32，CUDA 默认 FP16 AMP，显式 FP32 关闭 autocast（不受外部 AMP 上下文影响）。`cuda:N` 的 AMP、优化器、同步、显存统计与设备名统一绑定选定 GPU。报告区分实测 allocator 峰值与 CPU 未测；benchmark 同时提供初始化/预热与计时峰值，`peak_vram_mb` 取二者较大值（单位 MiB），预热须完成真实更新。离线模拟 CUDA 路由不能替代 T4 实机验证。
 
+## 监督目标感知的损失头
+
+训练仍按原序列 chunk（默认 256）计算全局有效 shifted target 的平均 CE，不改变 SFT 监督位置、预训练 dense 窗口或公开 logits/KV 语义。纯掩码 chunk 不投影 vocabulary，部分掩码 chunk 先 gather 非 `-100` 真实目标对应的 hidden 行，再做 native final RMSNorm 与 LM head；分块投影/CE/逐 token norm 在反向重算，避免保留整份 shifted hidden 副本或所有词表激活。自定义 norm 仍先处理完整输入。FP16/BF16 logits 的 CE 与跨块累加用 FP32，避免有限平均损失被半精度 sum 溢出；纯忽略 batch 保留精确零梯度。屏蔽位置的坏值不进入该损失头，但这不是对因果 decoder 中所有 NaN 的隔离承诺。
+
+CPU 合成 B=2、shifted 长度 16、词表 41 的样本中，实际投影从 32 行降至 4 个有效目标（1,312→164 logits 元素，反向同样重算 4 行）；完整 shifted hidden 拷贝的消除由真实 saved-tensor backing 指针核对。既有 dense/CPU AMP 梯度等价回归保留。显存 planner 仍按 dense 最坏情况估算；未测 T4 显存峰值或端到端吞吐，所有报告仍 `quality_passed=false`。
+
 ## 原生生成与缓存
 
 `generate` 的 prefill 只计算最后一个位置的 final norm 和 LM head logits（公开 `forward` 默认仍返回所有位置；可用 `logits_to_keep=N` 请求尾部 N 个位置），不减少完整 prompt 的 Transformer/KV 计算。6:1 GQA 公共缓存实际只占 K/V 自身 storage，不再让 V view 持有整个 fused QKV；原生生成使用会话内压缩 KV buffer，容量按需几何扩展且受 prompt + generation budget 限制，避免每个 token 重拷全缓存。生成结果一次分配，重复惩罚增量维护 seen-token mask，已结束行停止采样；混合子模块 train/eval 状态在成功/异常后逐个恢复。旧 forward override 与公共 tuple cache 保留兼容。真实 CPU 小张量已验证 logits、缓存、固定种子抽样等价与实际 storage 缩减；尚非 T4 峰值显存、速度或文学质量实测。

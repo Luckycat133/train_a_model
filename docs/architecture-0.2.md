@@ -15,6 +15,7 @@
 ## 2. Tesla T4 (`sm_75`) 无损算子优化（`src/inkcat/kernels.py` & `model.py`）
 
 1. **分块交叉熵（`chunked_cross_entropy`）**：将序列切成 `chunk_size=256` 小块逐块做 LM Head 投影与交叉熵，反向逐块重算，避免原先 autograd 将所有 vocabulary 激活保留到 backward。按全局有效非 `-100` token 数归一化；全掩码时 hidden 与 LM head 均有精确零梯度。单 logits 缓冲区理论尺寸在 `seq=1024` 为全量的 1/4（2048 为 1/8）；真实 CPU saved-tensor、损失及梯度对照验证该契约，非 CUDA 峰值显存实测。
+   - SFT 对原序列 chunk 统计真实 shifted target：无监督 chunk 跳过，部分掩码按有效位置 gather（不先复制全 chunk hidden），native final RMSNorm 与投影/CE 均在同一非 reentrant checkpoint 内重算。dense chunk 保留原 matmul；自定义 norm 保留完整输入语义。半精度 logits 的 CE 与跨块 sum 显式 FP32，即使未启用 autocast；全部忽略仍只在空切片上产生精确零梯度。掩码后的坏值不进入本 head，但不保证前层传播 NaN 无害。真实 CPU 2×16 shifted、V=41 的合成结果为 32→4 vocabulary 投影行（1,312→164 元素），saved-tensor backing 指针核对无完整 shifted copy；原 CPU AMP 位级 remat 测试不变。planner 保持 dense 最坏情况，不据此声称 T4 实测峰值/速度。
 2. **融合 QKV + GQA + MemEff SDPA（`FusedGQAAttention`）**：将 Q/K/V 合并为单次 GEMM；T4 `sm_75` 允许 Efficient Attention 及必要的 Math fallback，其他设备沿用 PyTorch 默认路由。推理缓存仅保存压缩 KV 头，核对每层形状/设备/精度及跨层位置长度；训练未请求缓存时不返回它。Math fallback 的峰值 VRAM 未在 T4 实测。
 3. **融合 SwiGLU（`FusedSwiGLU`）与原生 RMSNorm（`FusedRMSNorm`）**：单次 `w_gate_up` 投影输出 `2 × intermediate_size`，`PyTorch >= 2.4` 自动走 `F.rms_norm`。
 4. **预缓存 RoPE（`RotaryEmbedding`）**：保留 FP32 CPU 原始角度，按需自动扩容；重复调用复用当前设备/精度的非持久化缓冲区，不增加 checkpoint 键。缓存不在 inference_mode 下创建不可反向保存的 tensor。模型核对偶数 head dim、上下文长度和 labels 形状；packed 预训练需 `seq_len+1 <= max_position_embeddings`，SFT/benchmark 需 `seq_len <= max_position_embeddings`。批生成已结束的行仅用 EOS 填充并停止抽样，非法参数/无效 logits 明确拒绝，生成结束或失败均恢复调用前 train/eval 模式。

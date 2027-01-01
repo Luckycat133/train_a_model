@@ -232,11 +232,19 @@ class InkcatForCausalLM(_TORCH_MODULE):
             # Final RMSNorm is per token. Don't even normalize positions whose
             # vocabulary projection the caller never consumes.
             hidden_states = hidden_states[:, -logits_to_keep:, :]
-        hidden_states = self.norm(hidden_states)
         weight = self.lm_head_weight
         if labels is not None:
-            loss = chunked_cross_entropy(hidden_states, weight, labels, chunk_size=chunk_size)
+            # The native final norm is pointwise over token positions. Fold
+            # it into the rematerialized loss head so ignored positions do
+            # not retain normalization activations or enter its gradients.
+            # Preserve whole-input semantics for caller-supplied norm modules.
+            if type(self.norm) is FusedRMSNorm:
+                loss = chunked_cross_entropy(hidden_states, weight, labels, chunk_size=chunk_size,
+                                             _normalizer=self.norm)
+            else:
+                loss = chunked_cross_entropy(self.norm(hidden_states), weight, labels, chunk_size=chunk_size)
             return loss, None
+        hidden_states = self.norm(hidden_states)
         logits = hidden_states @ weight.T
         return logits, tuple(layer_presents) if use_cache else None
 

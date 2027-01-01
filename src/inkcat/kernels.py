@@ -410,57 +410,99 @@ class FusedGQAAttention(_TORCH_MODULE):
         return attn_out, present_key_values
 
 
-def _projected_ce_sum(hidden, weight, targets, ignore_index: int):
+def _projected_ce_sum(hidden, weight, targets, ignore_index: int, indices=None, normalizer=None):
+    if indices is not None:
+        # Gather only supervised source positions. Reshaping a strided
+        # [B, chunk, H] view could first copy *all* ignored hidden rows.
+        length = hidden.shape[1]
+        hidden = hidden[indices // length, indices % length]
+    if normalizer is not None:
+        hidden = normalizer(hidden)
     logits = hidden @ weight.T
+    # Autocast already promotes CE to FP32; explicit half/BF16 models need
+    # the same safe accumulation even outside an autocast context.
+    if logits.dtype in (torch.float16, torch.bfloat16):
+        logits = logits.float()
     return F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets,
                            reduction="sum", ignore_index=ignore_index)
 
 
-def chunked_cross_entropy(hidden_states, lm_head_weight, labels, *, chunk_size: int = 256, ignore_index: int = -100):
-    """Lossless sequence-chunked LM-head cross-entropy.
+def chunked_cross_entropy(hidden_states, lm_head_weight, labels, *, chunk_size: int = 256,
+                          ignore_index: int = -100, _normalizer=None):
+    """Lossless, target-aware rematerialized sequence-chunked LM-head CE.
 
-    Aligns ``hidden_states[:, :-1]`` with ``labels[:, 1:]`` and returns the
-    mean loss over valid (non-ignored) tokens.  Matches
-    ``F.cross_entropy(lm_head(hidden_states[:, :-1]), labels[:, 1:])`` to
-    well under 1e-5 in both value and gradients while never materializing the
-    full ``[B, L, V]`` logits buffer (only ``[B, chunk_size, V]`` at a time).
-    Under autograd each projection+CE chunk is rematerialized during backward:
-    a Python chunk loop alone would retain every log-softmax activation until
-    backward, defeating the intended memory bound.
+    Align hidden_states[:, :-1] with labels[:, 1:] and normalize by
+    the global count of non-ignored targets. Entire masked chunks need no
+    vocabulary projection; partial chunks gather only the supervised rows
+    before optional per-token final normalization and projection. Dense
+    chunks retain the original sequence-chunked matmul path.
 
-    An all-ignored batch returns a ``0.0`` tensor attached to the graph
-    (finite, no ``NaN``).
+    Projection+CE (and the native model's final RMSNorm) is rematerialized
+    during backward, so vocabulary activations are never kept across chunks.
+    Low-precision logits have an FP32 CE/sum, including explicit half models.
+    All-ignored input returns a graph-connected exact zero without projecting
+    or reading any ignored hidden value.
     """
     if not _HAS_TORCH:
         raise RuntimeError("torch is required for chunked_cross_entropy")
-    if hidden_states.ndim != 3 or lm_head_weight.ndim != 2 or hidden_states.shape[-1] != lm_head_weight.shape[-1]:
-        raise ValueError("cross-entropy hidden states and LM-head weight shapes are incompatible")
-    if labels.ndim != 2 or labels.shape != hidden_states.shape[:2]:
+    if (not isinstance(hidden_states, torch.Tensor) or not isinstance(lm_head_weight, torch.Tensor)
+            or hidden_states.ndim != 3 or lm_head_weight.ndim != 2
+            or hidden_states.shape[-1] != lm_head_weight.shape[-1]
+            or not hidden_states.is_floating_point() or not lm_head_weight.is_floating_point()):
+        raise ValueError("cross-entropy hidden states and LM-head weight shapes/dtypes are incompatible")
+    if not isinstance(labels, torch.Tensor) or labels.ndim != 2 or labels.shape != hidden_states.shape[:2]:
         raise ValueError("cross-entropy labels shape must match hidden batch/sequence dimensions")
     if labels.dtype != torch.long:
         raise ValueError("cross-entropy labels must have torch.long dtype")
+    if labels.device != hidden_states.device or lm_head_weight.device != hidden_states.device:
+        raise ValueError("cross-entropy labels, hidden states and LM-head weight must share a device")
     if type(chunk_size) is not int or chunk_size <= 0:
         raise ValueError("chunk_size must be a positive integer")
     if type(ignore_index) is not int:
         raise ValueError("ignore_index must be an integer")
-    shifted_hidden = hidden_states[:, :-1, :].contiguous()
-    shifted_labels = labels[:, 1:].contiguous()
-    _batch_size, seq_len, _dim = shifted_hidden.shape
-    total_valid = int((shifted_labels != ignore_index).sum().item())
+    # Do not create an entire second shifted hidden buffer. The batch/sequence
+    # slices remain views; any compact selection happens inside rematerialized
+    # chunks, not as new retained full-sequence activations.
+    shifted_hidden = hidden_states[:, :-1, :]
+    shifted_labels = labels[:, 1:]
+    batch_size, seq_len, _dim = shifted_hidden.shape
+    valid = shifted_labels != ignore_index
+    total_valid = int(valid.sum().item())
     if total_valid == 0:
-        # Empty slices produce a graph-connected exact zero for both inputs,
-        # without scanning/adding the entire vocabulary matrix.
-        return shifted_hidden[:, :0, :].sum() + lm_head_weight[:0, :].sum()
-    rematerialize = torch.is_grad_enabled() and (hidden_states.requires_grad or lm_head_weight.requires_grad)
+        empty_hidden = shifted_hidden[:, :0, :]
+        if _normalizer is not None:
+            empty_hidden = _normalizer(empty_hidden)
+        zero = empty_hidden.sum() + lm_head_weight[:0, :].sum()
+        return zero.float() if zero.dtype in (torch.float16, torch.bfloat16) else zero
+
+    starts = range(0, seq_len, chunk_size)
+    # Packed pretraining normally supervises every shifted position. Preserve
+    # its dense fast path with only the existing total-count synchronization.
+    # Sparse SFT counts all chunks in one host transfer; only partial chunks
+    # need a nonzero gather index.
+    counts = None
+    if total_valid != batch_size * seq_len:
+        counts = torch.stack([valid[:, s:s + chunk_size].sum() for s in starts]).tolist()
+    normalize_grad = _normalizer is not None and any(p.requires_grad for p in _normalizer.parameters())
+    rematerialize = torch.is_grad_enabled() and (
+        hidden_states.requires_grad or lm_head_weight.requires_grad or normalize_grad
+    )
     total_sum = None
-    for start in range(0, seq_len, chunk_size):
+    for idx, start in enumerate(starts):
         h_chunk = shifted_hidden[:, start:start + chunk_size, :]
         l_chunk = shifted_labels[:, start:start + chunk_size].reshape(-1)
+        count = l_chunk.numel() if counts is None else counts[idx]
+        if not count:
+            continue
+        indices = None
+        if count != l_chunk.numel():
+            indices = valid[:, start:start + chunk_size].reshape(-1).nonzero().flatten()
+            l_chunk = l_chunk.index_select(0, indices)
+        args = (h_chunk, lm_head_weight, l_chunk, ignore_index, indices, _normalizer)
         if rematerialize:
-            chunk_sum = checkpoint(_projected_ce_sum, h_chunk, lm_head_weight, l_chunk, ignore_index,
-                                   use_reentrant=False, preserve_rng_state=False)
+            chunk_sum = checkpoint(_projected_ce_sum, *args, use_reentrant=False, preserve_rng_state=False)
         else:
-            chunk_sum = _projected_ce_sum(h_chunk, lm_head_weight, l_chunk, ignore_index)
+            chunk_sum = _projected_ce_sum(*args)
         total_sum = chunk_sum if total_sum is None else total_sum + chunk_sum
     return total_sum / total_valid
 
