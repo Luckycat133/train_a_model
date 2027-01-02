@@ -242,6 +242,9 @@ def validate_kv_cache(past_key_values, *, batch: int, num_kv_heads: int, head_di
             or key.ndim != 4 or key.shape != value.shape or key.shape[0] != batch
             or key.shape[1] != num_kv_heads or key.shape[-1] != head_dim):
         raise ValueError("KV cache shape must be [batch, num_kv_heads, sequence, head_dim] for matching keys/values")
+    if (key.layout != torch.strided or value.layout != torch.strided or key.is_meta or value.is_meta
+            or not key.is_floating_point() or not value.is_floating_point()):
+        raise ValueError("KV cache must contain dense real floating-point tensors")
     if key.device != value.device or (device is not None and key.device != device):
         raise ValueError("KV cache device differs from its key/value or input device")
     if key.dtype != value.dtype or (dtype is not None and key.dtype != dtype):
@@ -249,25 +252,66 @@ def validate_kv_cache(past_key_values, *, batch: int, num_kv_heads: int, head_di
     return key.shape[2]
 
 
+_UNSPECIFIED_PREFIX = object()
+
+
+def _same_cache_view(left, right) -> bool:
+    """Identity and layout, not an O(history) comparison of tensor values."""
+    return (isinstance(left, torch.Tensor) and left.shape == right.shape
+            and left.dtype == right.dtype and left.device == right.device
+            and left.layout == right.layout and not left.is_meta
+            and left.storage_offset() == right.storage_offset()
+            and left.stride() == right.stride()
+            and left.untyped_storage().data_ptr() == right.untyped_storage().data_ptr())
+
+
 class _GenerationKVBuffer:
     """Request-local compressed KV storage with bounded amortized growth.
 
-    Only native no-grad generation uses this mutable buffer. Public cached
-    forward continues to return ordinary independent K/V tensors.
+    Native forwards bind each supplied prefix to its owning buffer; external
+    public caches remain ordinary K/V tuples. Only no-grad generation uses
+    this private mutable path. No content hash or arbitrary external mutation
+    isolation is implied by its storage/view checks.
     """
     def __init__(self, limit: int, reserve: int) -> None:
+        if type(limit) is not int or limit <= 0 or type(reserve) is not int or reserve < 0:
+            raise ValueError("generation KV cache limit/reserve must be valid integer capacities")
         self.limit = limit
         self.reserve = min(limit, reserve)
         self.length = 0
         self.key = self.value = None
 
-    def append(self, key, value, past_len: int):
-        if self.length != past_len:
+    def validate_prefix(self, past_key_values, past_len: int, incoming_len: int) -> None:
+        """Check private position, capacity and supplied-prefix ownership."""
+        if type(past_len) is not int or self.length != past_len:
             raise ValueError("generation KV cache position differs from the forward prefix")
+        if type(incoming_len) is not int or incoming_len <= 0 or past_len + incoming_len > self.limit:
+            raise ValueError("generation KV cache exceeds its request capacity or has no new positions")
+        if (self.key is None) != (self.value is None) or (past_len and self.key is None):
+            raise ValueError("generation KV cache backing storage is missing")
+        if self.key is not None:
+            if (not isinstance(self.key, torch.Tensor) or self.key.ndim != 4
+                    or not past_len <= self.key.shape[2] <= self.limit):
+                raise ValueError("generation KV cache backing storage shape differs")
+            validate_kv_cache((self.key, self.value), batch=self.key.shape[0],
+                              num_kv_heads=self.key.shape[1], head_dim=self.key.shape[3])
+        if past_len and past_key_values is not _UNSPECIFIED_PREFIX:
+            expected = (self.key[:, :, :past_len], self.value[:, :, :past_len])
+            if (not isinstance(past_key_values, (tuple, list)) or len(past_key_values) != 2
+                    or not all(_same_cache_view(given, own) for given, own in zip(past_key_values, expected))):
+                raise ValueError("generation KV cache prefix is not owned by this buffer")
+
+    def append(self, key, value, past_len: int, *, past_key_values=_UNSPECIFIED_PREFIX):
+        if not isinstance(key, torch.Tensor) or key.ndim != 4:
+            raise ValueError("generation KV cache input shape must be [batch, heads, sequence, head_dim]")
+        validate_kv_cache((key, value), batch=key.shape[0], num_kv_heads=key.shape[1], head_dim=key.shape[3])
+        self.validate_prefix(past_key_values, past_len, key.shape[2])
         new_length = past_len + key.shape[2]
-        if new_length > self.limit:
-            raise ValueError("generation KV cache exceeds its request capacity")
         capacity = self.key.shape[2] if self.key is not None else 0
+        if self.key is not None:
+            if (self.key.shape[:2] != key.shape[:2] or self.key.shape[-1] != key.shape[-1]
+                    or self.key.dtype != key.dtype or self.key.device != key.device):
+                raise ValueError("generation KV cache input shape/dtype/device differs from stored prefix")
         if new_length > capacity:
             new_capacity = min(self.limit, max(new_length, self.reserve, 2 * capacity))
             shape = (key.shape[0], key.shape[1], new_capacity, key.shape[3])
@@ -275,15 +319,20 @@ class _GenerationKVBuffer:
             if past_len:
                 next_key[:, :, :past_len].copy_(self.key[:, :, :past_len])
                 next_value[:, :, :past_len].copy_(self.value[:, :, :past_len])
+            # Publish new backing only once both previous and new K/V copies
+            # succeed. With no growth, writes affect only the uncommitted tail.
+            next_key[:, :, past_len:new_length].copy_(key)
+            next_value[:, :, past_len:new_length].copy_(value)
             self.key, self.value = next_key, next_value
-        self.key[:, :, past_len:new_length].copy_(key)
-        self.value[:, :, past_len:new_length].copy_(value)
+        else:
+            self.key[:, :, past_len:new_length].copy_(key)
+            self.value[:, :, past_len:new_length].copy_(value)
         self.length = new_length
         return self.key[:, :, :new_length], self.value[:, :, :new_length]
 
 
 class FusedGQAAttention(_TORCH_MODULE):
-    """Fused GQA attention: single QKV GEMM + RoPE + GQA KV expansion +
+    """Fused GQA attention: single QKV GEMM + RoPE + grouped SDPA +
     ``F.scaled_dot_product_attention`` with ``SDPBackend.EFFICIENT_ATTENTION``
     preference on CUDA ``sm_75`` (clean fallback on CPU/other backends).
 
@@ -340,9 +389,16 @@ class FusedGQAAttention(_TORCH_MODULE):
                 *, _generation_cache=None):
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for FusedGQAAttention")
-        if hidden_states.ndim != 3 or hidden_states.shape[-1] != self.hidden_size:
+        if not isinstance(hidden_states, torch.Tensor) or hidden_states.ndim != 3 or hidden_states.shape[-1] != self.hidden_size:
             raise ValueError("attention hidden states must have shape [batch, sequence, hidden_size]")
         bsz, tgt_len, _ = hidden_states.shape
+        past_len = validate_kv_cache(past_key_values, batch=bsz, num_kv_heads=self.num_kv_heads,
+                                     head_dim=self.head_dim, device=hidden_states.device)
+        if _generation_cache is not None:
+            if (not isinstance(_generation_cache, _GenerationKVBuffer) or not use_cache
+                    or torch.is_grad_enabled() or self.training):
+                raise ValueError("mutable generation KV cache is for no-grad evaluation only")
+            _generation_cache.validate_prefix(past_key_values, past_len, tgt_len)
         qkv = self.w_qkv(hidden_states)
         q_len = self.num_heads * self.head_dim
         kv_len = self.num_kv_heads * self.head_dim
@@ -351,8 +407,8 @@ class FusedGQAAttention(_TORCH_MODULE):
         k = k.view(bsz, tgt_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
         v = v.view(bsz, tgt_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
-        past_len = validate_kv_cache(past_key_values, batch=bsz, num_kv_heads=self.num_kv_heads,
-                                     head_dim=self.head_dim, device=k.device, dtype=k.dtype)
+        if past_key_values is not None and past_key_values[0].dtype != k.dtype:
+            raise ValueError("KV cache dtype differs from current projection dtype")
         total_len = past_len + tgt_len
         cos, sin = self.rotary.get_cos_sin(total_len, device=q.device, dtype=q.dtype)
         pos_cos = cos[past_len:total_len]
@@ -360,9 +416,7 @@ class FusedGQAAttention(_TORCH_MODULE):
         q, k = apply_rotary_emb(q, k, pos_cos, pos_sin)
 
         if _generation_cache is not None:
-            if not use_cache or torch.is_grad_enabled() or self.training:
-                raise ValueError("mutable generation KV cache is for no-grad evaluation only")
-            k, v = _generation_cache.append(k, v, past_len)
+            k, v = _generation_cache.append(k, v, past_len, past_key_values=past_key_values)
         elif past_key_values is not None:
             k = torch.cat([past_key_values[0], k], dim=2)
             v = torch.cat([past_key_values[1], v], dim=2)
@@ -373,13 +427,28 @@ class FusedGQAAttention(_TORCH_MODULE):
             v = v.clone(memory_format=torch.contiguous_format)
         present_key_values = (k, v) if use_cache else None
 
-        if self.num_kv_heads != self.num_heads:
-            expand = self.num_heads // self.num_kv_heads
-            k = torch.repeat_interleave(k, expand, dim=1)
-            v = torch.repeat_interleave(v, expand, dim=1)
-
         dropout_p = self.dropout if self.training else 0.0
-        if past_len == 0:
+        group = self.num_heads // self.num_kv_heads
+        folded = group > 1 and tgt_len == 1 and dropout_p == 0.0
+        if folded:
+            # All query heads at this one absolute position attend the same
+            # compressed KV history. SDPA treats its query rows independently;
+            # fold the heads within each KV group into those rows instead of
+            # materializing G copies of every historical key and value.
+            # No GQA-specific backend support or handwritten softmax needed.
+            q = q.reshape(bsz, self.num_kv_heads, group, self.head_dim)
+        elif group > 1:
+            # Preserve the existing multi-token causal and stochastic-dropout
+            # routes, including the T4 efficient/math fallback policy.
+            k = torch.repeat_interleave(k, group, dim=1)
+            v = torch.repeat_interleave(v, group, dim=1)
+
+        if folded:
+            # Folded query rows are heads at the SAME position, not successive
+            # time steps; all see the whole available prefix, even at position 0.
+            attn_mask = None
+            use_is_causal = False
+        elif past_len == 0:
             attn_mask = None
             use_is_causal = bool(causal)
         elif tgt_len == 1 or not causal:
@@ -405,7 +474,10 @@ class FusedGQAAttention(_TORCH_MODULE):
                 dropout_p=dropout_p,
                 is_causal=use_is_causal,
             )
-        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, tgt_len, self.hidden_size)
+        if folded:
+            attn_out = attn_out.reshape(bsz, 1, self.hidden_size)
+        else:
+            attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, tgt_len, self.hidden_size)
         attn_out = self.o_proj(attn_out)
         return attn_out, present_key_values
 

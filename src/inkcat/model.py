@@ -189,6 +189,7 @@ class InkcatForCausalLM(_TORCH_MODULE):
             raise ValueError("logits_to_keep cannot be used with training labels")
         if _generation_cache is not None and (
             labels is not None or not use_cache or self.training or torch.is_grad_enabled()
+            or not isinstance(_generation_cache, (tuple, list))
             or len(_generation_cache) != len(self.layers)
         ):
             raise ValueError("mutable generation KV cache is for no-grad evaluation only")
@@ -202,6 +203,15 @@ class InkcatForCausalLM(_TORCH_MODULE):
         past_len = self._past_length(input_ids, past_key_values)
         if past_len + input_ids.shape[1] > self.spec.max_position_embeddings:
             raise ValueError(f"sequence and cache exceed model context limit {self.spec.max_position_embeddings}")
+        if _generation_cache is not None:
+            if (any(not isinstance(buffer, _GenerationKVBuffer) for buffer in _generation_cache)
+                    or len({id(buffer) for buffer in _generation_cache}) != len(self.layers)):
+                raise ValueError("mutable generation KV cache requires distinct buffers for every layer")
+            # Check every layer before a first layer can append. A detected
+            # prefix/position/capacity mismatch leaves all buffers unchanged.
+            for idx, buffer in enumerate(_generation_cache):
+                buffer.validate_prefix(past_key_values[idx] if past_key_values is not None else None,
+                                       past_len, input_ids.shape[1])
         hidden_states = self.embed_tokens(input_ids)
         layer_presents = []
         for i, layer in enumerate(self.layers):

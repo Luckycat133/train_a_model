@@ -79,6 +79,10 @@ CPU 合成 B=2、shifted 长度 16、词表 41 的样本中，实际投影从 32
 
 `generate` 的 prefill 只计算最后一个位置的 final norm 和 LM head logits（公开 `forward` 默认仍返回所有位置；可用 `logits_to_keep=N` 请求尾部 N 个位置），不减少完整 prompt 的 Transformer/KV 计算。6:1 GQA 公共缓存实际只占 K/V 自身 storage，不再让 V view 持有整个 fused QKV；原生生成使用会话内压缩 KV buffer，容量按需几何扩展且受 prompt + generation budget 限制，避免每个 token 重拷全缓存。生成结果一次分配，重复惩罚增量维护 seen-token mask，已结束行停止采样；混合子模块 train/eval 状态在成功/异常后逐个恢复。旧 forward override 与公共 tuple cache 保留兼容。真实 CPU 小张量已验证 logits、缓存、固定种子抽样等价与实际 storage 缩减；尚非 T4 峰值显存、速度或文学质量实测。
 
+**增量 GQA 注意力**：单 token 解码（无 attention dropout）将同一 KV 组的多个 query 头折成 SDPA 的独立 query rows，仅以原压缩 K/V 前缀参与 attention，不再每步复制 6/8 份完整历史，不使用手写 softmax 或新的 GQA backend。多 token causal prefill/chunk decode 与随机 dropout 路径仍保留既有 repeat 布局，T4 EFFICIENT/MATH 选择及回退不变。真实 CPU B=2、KV=2、前缀+本 token 长度 20、head_dim=8、FP32 中，SDPA K/V 实际入参 backing 总量分别由 30,720B→5,120B（6:1）、40,960B→5,120B（8:1）；持久压缩缓存仍为 5,120B，native reserve 前缀 view 直接共享其 backing。不等同 GPU allocator 峰值或吞吐实测。
+
+私有 generation buffer 核对每层唯一所有者、实际 prefix storage/offset/stride、长度、容量、float dtype 与 device；所有可预检的层状态错误在第一层追加前拒绝。扩容须完成旧前缀与新增 K/V 全部复制才交换 backing；失败不覆盖原前缀。普通 tuple cache 仍可独立使用，非连续 dense cache 合法。私有 buffer 只检查身份和视图，不是内容哈希或跨线程事务；模型执行中途异常由整次生成丢弃请求局部缓存。
+
 ## 本地古文聊天 CLI
 
 `python -m inkcat.chat_cli --checkpoint model_fp16.pt --tokenizer-path vocab.json --device auto`（或 `python -m inkcat.colab_runner chat ...`）可开启本地 REPL；用 `--prompt "春風何處？"` 单轮输出，`--json` 输出结构化诊断。支持 `/history`、`/reset`、`/quit`，输入阶段 Ctrl-C 退出、生成阶段取消本轮。历史仅保存纯文本 user/assistant，拒绝正文保留控制标记及不一致的 pending user；一次生成核对 prompt/单行整数 ID/词表范围/正预算后才提交，重置或历史改变期间的旧回复不覆盖新会话。每个 session 单独累计 seed turn index，`/reset` 可复现固定 seed 首轮；上下文按模型与 session 较小上限扣除生成预算，仅按完整旧轮裁剪本次 prompt，不丢弃尚在 history 上限内的记录。CPU/CUDA/MPS 设备路由显式；MPS 固定 FP32，若设备 generator 不支持则仅在可保存恢复 MPS RNG 时做 seeded fallback。MPS 调用路径仅合成测试，未作 Mac/GPU 实测；所有生成诊断仍 `quality_passed=false`。

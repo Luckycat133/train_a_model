@@ -27,6 +27,7 @@
 - **优化器/AMP 数值持久态契约**：已知 AdamW/SGD/Adafactor moment、step、算法组参数与 GradScaler 预检/恢复/保存一致，检查实际 destination dtype 范围、非法 scale 及非有限权重，失败不覆盖既有 checkpoint；标量归约无整份 moment 转换，保留合法旧状态及当前设备派发，CPU 双版验证。
 - **Web 会话与请求生命周期**：显式隔离契约、独立草稿验证后版本提交，非法响应/reset/关闭不留幽灵轮次；注册表/模型锁分离、有界 HTTP/模型入场、活跃 pin、token 顺序单回执断链重放与前端草稿恢复。回环并发/真实小型 CPU 回归，不是生产认证或部署。
 - **监督目标感知损失头**：按原 chunk 跳过无监督投影、部分掩码先 gather 真正目标，native final RMSNorm 与 CE/LM head 同时反向重算、取消整份 shifted hidden 副本；显式半精度模型 CE 与累计 FP32，掩码坏值不污染 head，保留 dense/公开 logits/自定义 norm 与原 AMP 位级回归。CPU 投影行数及梯度实证，不代替 T4 峰值/速度。
+- **增量 GQA 与私有 KV 所有权**：单 token 同组 query rows 直接读原压缩 K/V，不重复历史 backing；多 token causal/dropout/T4 SDPA policy 不变。全层 private prefix/容量预检、不同 buffer 所有权、dtype/shape 拒绝与扩容提交边界；真实 CPU 数值/梯度/抽样与 storage 验证，非 T4 峰值或速率。
 - **双轨 CI 验证**：纯标准库 76 项回归在 Python 3.9/3.11/3.12 全绿；新增 `.github/workflows/ci.yml` `torch-cpu-kernels` 作业，在真实 PyTorch CPU 上验证分块 CE 梯度等价、融合算子前反向、KV Cache 一致性、Adafactor 与原子检查点恢复（恒保 `quality_passed=false`）。
 
 ## [inkcat-v0.1] - 2026-12-29（归档发布 · 基于 `v0.10.38`）
