@@ -26,6 +26,7 @@ from .checkpoints import CHECKPOINT_SCHEMA, optimizer_parameter_names, validate_
 from .config import MODEL_PRESETS, SUPPORTED_OPTIMIZERS, ModelSpec, model_spec_payload
 from .kernels import MemoryEfficientAdafactor, build_t4_optimizer
 from .gradient_runtime import normalize_and_clip_gradients
+from .loss_metrics import add_weighted_loss, weighted_loss_mean
 from .optimizer_state import (live_parameter_layout, validate_finite_tensor,
                               validate_optimizer_snapshot, validate_scaler_scale, validate_scaler_state)
 from .training_data import encode_final_reply, encode_multi_turn_chat
@@ -364,8 +365,8 @@ class T4Trainer:
         self._micro_step += 1
         self._pending_micro_steps += 1
         self._running_tokens += valid_tokens
-        self._running_loss_sum += micro_loss * valid_tokens
-        self._step_loss_sum += micro_loss * valid_tokens
+        self._running_loss_sum = add_weighted_loss(self._running_loss_sum, micro_loss, valid_tokens)
+        self._step_loss_sum = add_weighted_loss(self._step_loss_sum, micro_loss, valid_tokens)
         self._step_tokens += valid_tokens
 
         boundary = flush or self._pending_micro_steps >= config.grad_accum_steps
@@ -429,7 +430,7 @@ class T4Trainer:
 
         elapsed = time.perf_counter() - self._start_time
         if boundary:
-            step_loss = self._step_loss_sum / max(self._step_tokens, 1)
+            step_loss = weighted_loss_mean(self._step_loss_sum, self._step_tokens)
             self._step_loss_sum = 0.0
             self._step_tokens = 0
             self._pending_micro_steps = 0
@@ -439,7 +440,7 @@ class T4Trainer:
         return {
             "loss": step_loss,
             "micro_loss": micro_loss,
-            "avg_loss": self._running_loss_sum / max(self._running_tokens, 1),
+            "avg_loss": weighted_loss_mean(self._running_loss_sum, self._running_tokens),
             "global_step": self.global_step,
             "stepped": stepped,
             "boundary": boundary,

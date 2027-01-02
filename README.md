@@ -73,6 +73,8 @@ inkcat plan --model inkcat-0.2-t4-1b   --hardware colab-t4-16g --seq-len 1024 --
 
 训练仍按原序列 chunk（默认 256）计算全局有效 shifted target 的平均 CE，不改变 SFT 监督位置、预训练 dense 窗口或公开 logits/KV 语义。纯掩码 chunk 不投影 vocabulary，部分掩码 chunk 先 gather 非 `-100` 真实目标对应的 hidden 行，再做 native final RMSNorm 与 LM head；分块投影/CE/逐 token norm 在反向重算，避免保留整份 shifted hidden 副本或所有词表激活。自定义 norm 仍先处理完整输入。FP16/BF16 logits 的 CE 与跨块累加用 FP32，避免有限平均损失被半精度 sum 溢出；纯忽略 batch 保留精确零梯度。屏蔽位置的坏值不进入该损失头，但这不是对因果 decoder 中所有 NaN 的隔离承诺。
 
+**有限范围内的平均损失**：原生 CE sum 普通路径与 AMP 顺序不变；有限 FP32/BF16/FP64 logits 可能让单 token NLL 或跨 chunk 总和先溢出，但平均值仍可表示。仅遇到正无穷总和时，按原有效 chunk 重算中心化 log-partition 与有界 gap，先缩放再累加；升精度只作用于 token 向量，不建立 FP64 词表缓冲，极少数 FP64 边界由精确标量算术校正值并保留梯度。实际不可表示或非法 CE 仍为非有限值并被训练/验证拒绝。FP16 投影有可证明的 FP32 sum 范围，不新增此判定的宿主同步；shifted 目标范围检查共用原计数同步。训练报告的有限 loss×token 总和超界时用精确加权累计，验证流式精确加权，既不把有限均值误报 Inf 也不因权重先下溢丢失小量。真实 CPU 微型回归覆盖单 token/跨块、BF16 autocast、梯度及边界；不表示修复投影自身溢出或已实测 T4/MPS 性能。
+
 CPU 合成 B=2、shifted 长度 16、词表 41 的样本中，实际投影从 32 行降至 4 个有效目标（1,312→164 logits 元素，反向同样重算 4 行）；完整 shifted hidden 拷贝的消除由真实 saved-tensor backing 指针核对。既有 dense/CPU AMP 梯度等价回归保留。显存 planner 仍按 dense 最坏情况估算；未测 T4 显存峰值或端到端吞吐，所有报告仍 `quality_passed=false`。
 
 ## 原生生成与缓存

@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import math
 import unicodedata
+from fractions import Fraction
 from pathlib import Path
 from typing import Iterable, Optional
 
 from .chat_template import CONTROL_TOKEN_RE
 from .data import parse_strict_json
 from .source_io import FileSnapshot, iter_jsonl_lines
+from .loss_metrics import add_weighted_loss, weighted_loss_mean
 
 _DIALOGUE_ROLES = frozenset({"system", "user", "assistant", "tool_response"})
 
@@ -56,8 +58,8 @@ def validate_training_metrics(metrics: dict) -> None:
 
 def validation_metrics(observations: Iterable[tuple[float, int]]) -> dict:
     """NLL per actual shifted, non-masked target token, not per example."""
-    valid: list[tuple[float, int]] = []
-    total_tokens = 0
+    total_loss = Fraction(0)
+    total_examples = total_tokens = 0
     for loss, tokens in observations:
         if type(tokens) is not int or tokens < 0:
             raise ValueError(f"invalid validation target count: {tokens!r}")
@@ -65,18 +67,20 @@ def validation_metrics(observations: Iterable[tuple[float, int]]) -> dict:
             continue
         if finite_metric_or_none(loss) is None:
             raise ValueError(f"non-finite or invalid validation loss: {loss!r}")
-        valid.append((float(loss), tokens))
+        total_loss = add_weighted_loss(total_loss, float(loss), tokens)
         total_tokens += tokens
+        total_examples += 1
     if not total_tokens:
         return {"val_nll": None, "val_ppl": None, "val_tokens": 0, "val_examples": 0, "val_ppl_overflow": False}
-    # Normalize before multiplying to avoid spurious overflow in the sum.
-    mean_nll = math.fsum(loss * (tokens / total_tokens) for loss, tokens in valid)
+    # Exact weighted total avoids raw overflow as well as underflow from
+    # rounding each tiny normalized contribution before adding it.
+    mean_nll = weighted_loss_mean(total_loss, total_tokens)
     try:
         perplexity = math.exp(mean_nll)
     except OverflowError:
         perplexity = None
     return {"val_nll": mean_nll, "val_ppl": perplexity, "val_tokens": total_tokens,
-            "val_examples": len(valid), "val_ppl_overflow": perplexity is None}
+            "val_examples": total_examples, "val_ppl_overflow": perplexity is None}
 
 
 def _excess_ngram_repetition(text: str, n: int) -> float:
