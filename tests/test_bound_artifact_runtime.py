@@ -228,15 +228,15 @@ def test_verified_descriptor_alias_unavailable_uses_safe_eager(tmp_path, monkeyp
 
 
 @pytest.mark.skipif(os.name == "nt", reason="shared mmap unsupported by Torch on Windows")
-def test_ambient_mmap_enabled_shared_is_really_eager_and_never_writes_source(tmp_path, monkeypatch):
+def test_ambient_mmap_enabled_shared_is_really_eager_and_never_writes_source(tmp_path, ambient_mmap_enabled):
     torch = pytest.importorskip("torch")
     from torch.utils.serialization import config
 
     source = tmp_path / "model.pt"
     torch.save({"x": torch.arange(8, dtype=torch.float32)}, source)
     before = source.read_bytes()
-    monkeypatch.setattr(config.load, "mmap", True)
-    with torch.serialization.set_default_mmap_options(mmap.MAP_SHARED):
+    previous = config.load.mmap
+    with ambient_mmap_enabled(config), torch.serialization.set_default_mmap_options(mmap.MAP_SHARED):
         artifact = read_torch_artifact(source, torch)
         assert config.load.mmap is True
         assert torch.serialization.get_default_mmap_options() == mmap.MAP_SHARED
@@ -244,6 +244,7 @@ def test_ambient_mmap_enabled_shared_is_really_eager_and_never_writes_source(tmp
         artifact.payload["x"].fill_(999)
         assert source.read_bytes() == before
         artifact.check()
+    assert config.load.mmap == previous
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux pinned proc fd mmap")
@@ -267,7 +268,7 @@ def test_mapping_policy_change_during_real_load_is_rejected(tmp_path, monkeypatc
         torch.serialization.set_default_mmap_options(old_flags)
 
 
-def test_legacy_safe_capability_ignores_ambient_mmap_default(tmp_path, monkeypatch, legacy_safe_load_supported):
+def test_legacy_safe_capability_ignores_ambient_mmap_default(tmp_path, ambient_mmap_enabled, legacy_safe_load_supported):
     torch = pytest.importorskip("torch")
     from torch.utils.serialization import config
 
@@ -275,14 +276,16 @@ def test_legacy_safe_capability_ignores_ambient_mmap_default(tmp_path, monkeypat
     torch.save({"x": torch.arange(4)}, source, _use_new_zipfile_serialization=False)
     supported = legacy_safe_load_supported(source, torch)
     previous = source.read_bytes()
-    monkeypatch.setattr(config.load, "mmap", True)
-    if supported:
-        artifact = read_torch_artifact(source, torch)
-        assert not artifact.mapped and torch.equal(artifact.payload["x"], torch.arange(4))
-    else:
-        with pytest.raises(LegacyCheckpointFormatError, match="weights_only=True.*ZIP-format"):
-            read_torch_artifact(source, torch)
-    assert config.load.mmap is True and source.read_bytes() == previous
+    prior_mmap = config.load.mmap
+    with ambient_mmap_enabled(config):
+        if supported:
+            artifact = read_torch_artifact(source, torch)
+            assert not artifact.mapped and torch.equal(artifact.payload["x"], torch.arange(4))
+        else:
+            with pytest.raises(LegacyCheckpointFormatError, match="weights_only=True.*ZIP-format"):
+                read_torch_artifact(source, torch)
+        assert config.load.mmap is True and source.read_bytes() == previous
+    assert config.load.mmap == prior_mmap
 
 
 def test_manifest_and_sidecar_regular_bytes_still_verify(tmp_path):

@@ -30,7 +30,7 @@
 2. **融合 QKV + GQA + MemEff SDPA（`FusedGQAAttention`）**：单次 `w_qkv` GEMM 提升 `sm_75` Tensor Core 利用率，搭配 6:1 / 8:1 GQA 与 `SDPBackend.EFFICIENT_ATTENTION` 避免 `O(L²)` 注意力矩阵落显存，并支持增量 KV Cache 聊天解码。
 3. **融合 SwiGLU（`FusedSwiGLU`）与原生 RMSNorm（`FusedRMSNorm`）**：合并 `gate`/`up` 投影为单次 GEMM，PyTorch ≥ 2.4 自动走 `F.rms_norm`，全维度按 64/128/256 对齐。
 4. **预缓存 RoPE（`RotaryEmbedding`）**：同一 native decoder 的等配置层共享一份 FP32 CPU 角度和当前设备/精度的连续 `cos/sin` 缓存；精度/设备转换丢弃派生缓存，按原始角度重建，避免 half→double 舍入污染。独立模型/attention 不共享所有权，不增加 checkpoint 键；返回的缓存视图应只读。
-5. **T4 专属优化器（`build_t4_optimizer`）**：`513M` 主力档优先 CUDA `AdamW(fused=True)`；`1.07B` 极限档使用内置 `MemoryEfficientAdafactor`，矩阵二阶矩按行/列存 FP32（`4 × (rows + cols)` bytes），不是固定每参数 1 byte。恢复低精度模型时仍保留原始 FP32 二阶矩，矩阵更新复用一个 FP32 临时缓冲。`adamw8bit` 的缺依赖/CPU 回退显式警告，实际实现写入训练及 benchmark 报告；T4 的执行与峰值显存仍需实测。
+5. **T4 专属优化器（`build_t4_optimizer`）**：`513M` 主力档优先 CUDA `AdamW(fused=True)`；`1.07B` 极限档使用内置 `MemoryEfficientAdafactor`，矩阵二阶矩按行/列存 FP32（`4 × (rows + cols)` bytes），不是固定每参数 1 byte。恢复低精度模型时仍保留原始 FP32 二阶矩，矩阵更新复用一个 FP32 临时缓冲。 每次 Adafactor 更新先批量标量检查所有活跃梯度、参数、live moment 与组参数；正常 FP32 路径保持原公式及单矩阵 scratch，危险数值先用有界 FP64 blocks 验证可表示的新 moment/目标权重，有限大梯度的平方/均值累加不再直接污染 FP32 状态。实际不可表示则在已识别输入的提交前拒绝，不能把任意硬件故障视作事务回滚。`adamw8bit` 的缺依赖/CPU 回退显式警告，实际实现写入训练及 benchmark 报告；T4 的执行与峰值显存仍需实测。
 6. **FP16 AMP + `GradScaler` + 逐层梯度检查点 + 聊天响应掩码**：仅对助手古文回复与 `<|eos|>` 计算损失（提示词 `-100` 掩码），支持原子检查点读写（`weights_only=True`）。
 
 ---

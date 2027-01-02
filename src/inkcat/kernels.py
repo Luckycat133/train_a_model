@@ -31,6 +31,7 @@ _TORCH_MODULE = nn.Module if _HAS_TORCH else object  # type: ignore[assignment]
 _OPTIMIZER_BASE = torch.optim.Optimizer if _HAS_TORCH else object  # type: ignore[assignment]
 _NO_GRAD = torch.no_grad if _HAS_TORCH else lambda func: func  # type: ignore[assignment]
 
+from .adafactor_runtime import adafactor_update
 from .optimizer_state import (live_parameter_layout, step_number, validate_adafactor_group,
                               validate_optimizer_snapshot)
 from .config import SUPPORTED_OPTIMIZERS
@@ -688,55 +689,7 @@ class MemoryEfficientAdafactor(_OPTIMIZER_BASE):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
-        # Group values may have changed since construction (e.g. scheduler).
-        # Reject malformed options/sparse grads before touching any parameter.
-        for group in self.param_groups:
-            validate_adafactor_group(group)
-            for p in group["params"]:
-                if p.grad is not None and (p.grad.layout != torch.strided or not p.is_floating_point()):
-                    raise RuntimeError("MemoryEfficientAdafactor requires dense real floating-point gradients")
-        for group in self.param_groups:
-            lr = group["lr"]
-            wd = group["weight_decay"]
-            eps = group["eps"]
-            beta2_decay = group["beta2_decay"]
-            for p in group["params"]:
-                if p.grad is None or p.numel() == 0:
-                    continue
-                state = self.state[p]
-                if not state:
-                    state["step"] = 0
-                    if p.dim() == 2:
-                        state["row"] = torch.zeros(p.shape[0], dtype=torch.float32, device=p.device)
-                        state["col"] = torch.zeros(p.shape[1], dtype=torch.float32, device=p.device)
-                    else:
-                        state["exp_avg_sq"] = torch.zeros(p.shape, dtype=torch.float32, device=p.device)
-                state["step"] += 1
-                beta2 = 1.0 - state["step"] ** beta2_decay
-                beta2 = min(max(beta2, 0.0), 1.0)
-                g = p.grad.to(torch.float32)
-                update = g.square()
-                if p.dim() == 2:
-                    row_mean = update.mean(dim=1)
-                    col_mean = update.mean(dim=0)
-                    state["row"].lerp_(row_mean, weight=1.0 - beta2)
-                    state["col"].lerp_(col_mean, weight=1.0 - beta2)
-                    row_mean_val = state["row"].mean().clamp_min(eps)
-                    # Floor both the row moment and its normalization. If a
-                    # tiny finite gradient squares to zero, an all-zero row
-                    # and column must not each contribute an inverse 1e-15.
-                    r_row = (state["row"].clamp_min(eps) / row_mean_val).clamp_min_(eps).rsqrt_()
-                    r_col = state["col"].clamp_min(eps).rsqrt_()
-                    update.copy_(g).mul_(r_row[:, None]).mul_(r_col[None, :])
-                else:
-                    state["exp_avg_sq"].lerp_(update, weight=1.0 - beta2)
-                    # Same second-moment floor as the matrix path. Preserve
-                    # the old additive epsilon for ordinary moments.
-                    update.copy_(state["exp_avg_sq"]).clamp_min_(eps).sqrt_().add_(eps)
-                    torch.div(g, update, out=update)
-                if wd:
-                    update.add_(p, alpha=wd)
-                p.add_(update, alpha=-lr)
+        adafactor_update(self.param_groups, self.state, torch)
         return loss
 
 

@@ -156,7 +156,7 @@ def test_unsafe_pickle_flag_is_rejected_before_loader(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="shared mmap configuration is unsupported by Torch on Windows")
-def test_ambient_shared_mapping_cannot_mutate_checkpoint_on_cpu_resume(tmp_path, monkeypatch):
+def test_ambient_shared_mapping_cannot_mutate_checkpoint_on_cpu_resume(tmp_path, monkeypatch, ambient_mmap_enabled):
     import mmap
     original = _trainer("adamw")
     batch = {"input_ids": torch.tensor([[4,5,6,7]]), "labels": torch.tensor([[4,5,6,7]])}
@@ -171,14 +171,15 @@ def test_ambient_shared_mapping_cannot_mutate_checkpoint_on_cpu_resume(tmp_path,
         return real_load(*args, **kwargs)
     monkeypatch.setattr(torch, "load", load)
     from torch.utils.serialization import config
-    monkeypatch.setattr(config.load, "mmap", True)
-    with torch.serialization.set_default_mmap_options(mmap.MAP_SHARED):
+    previous = config.load.mmap
+    with ambient_mmap_enabled(config), torch.serialization.set_default_mmap_options(mmap.MAP_SHARED):
         result = target.load_checkpoint(source)
         assert torch.serialization.get_default_mmap_options() == mmap.MAP_SHARED
         target.train_step(batch)
+        assert config.load.mmap is True
     assert calls == [{"map_location": "cpu", "weights_only": True, "mmap": False}]
     assert result["checkpoint_read_basis"] == "eager_cpu"
-    assert config.load.mmap is True
+    assert config.load.mmap == previous
     assert hashlib.sha256(source.read_bytes()).digest() == digest
 
 

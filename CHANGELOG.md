@@ -33,6 +33,8 @@
 - **RoPE 位置缓存所有权与精度生命周期**：native decoder 等配置层共用独立 model-local CPU FP32 master 和单 typed pair；module remap 丢弃派生值，防旧 key half/bfloat16→double 复用舍入角度；成对发布、防并发 dtype 混读、增长/复制失败保护及 FP32 频率校验。tiny CPU 实测 3 层 master/typed backing 各减至 1/3，同 seed 权重/RNG、loss、梯度及抽样不变；非 T4 峰值/速度实测。
 - **Native 模型物化与权重安装**：显式 FP32 持久参数，修 ambient 半精度加载有限值变 Inf/宽 dtype 不符报告；CPU/CUDA 推理及合法完整 RNG 续训 meta 布局直接目标分配，strict copy 前禁止使用和保存、保持 optimizer 参数身份及文件 storage 隔离。fresh/weights-only/旧无 RNG 保留历史 seed，weights-only CPU 安装后搬运；tiny CPU 实证累计随机初始化元素 7,424→0，fresh 权重/RNG 与基线一致，未测生产 GPU 峰值。
 - **归一化梯度与 AMP 裁剪边界**：保持普通 native 乘法/clip 链，有限大梯度的范数溢出、target factor 越界及标量下溢走有界 FP64 chunk 缩放范数，保正确更新而非失败/假跳过；真非有限仍缩减 AMP scale 并重播，未实际降 scale 明确阻断。双版 CPU 实证，非生产 T4 性能。
+- **Adafactor 数值活跃态与更新范围**：全体活跃参数/梯度/矩标量预检，正常 FP32 公式与单矩阵 scratch/已绑定 moment storage 不变；危险有限平方、mean 累加、EMA、row 归约、衰减和目标 dtype 用有界 FP64 块核对并更新，实际不可表示或损坏 live state 在提交前拒绝。CPU 小张量数值及 workspace 回归，不是生产GPU性能或任意故障事务。
+- **测试配置恢复兼容**：Torch 动态 mmap 配置测试使用显式值恢复 context，避免 pytest 9.2 monkeypatch undo 错误删除实际配置 key 导致后续 deserializer 回归误失败；原真实 MAP_SHARED/weights-only 与恢复断言保留并加强。
 - **双轨 CI 验证**：纯标准库 76 项回归在 Python 3.9/3.11/3.12 全绿；新增 `.github/workflows/ci.yml` `torch-cpu-kernels` 作业，在真实 PyTorch CPU 上验证分块 CE 梯度等价、融合算子前反向、KV Cache 一致性、Adafactor 与原子检查点恢复（恒保 `quality_passed=false`）。
 
 ## [inkcat-v0.1] - 2026-12-29（归档发布 · 基于 `v0.10.38`）

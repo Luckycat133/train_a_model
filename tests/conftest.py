@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import pickle
+from contextlib import contextmanager
 import sys
 from pathlib import Path
 
@@ -33,3 +34,21 @@ def legacy_safe_load_supported():
 def private_mmap_expected():
     """The live CPU CI target has Linux proc-fd mapping; others use eager."""
     return sys.platform.startswith("linux") and Path("/proc/self/fd").is_dir()
+
+@pytest.fixture
+def ambient_mmap_enabled():
+    """Restore Torch's dynamic SubConfigProxy value, never delete its key.
+
+    pytest 9.2 monkeypatch treats proxy attributes absent from __dict__ as
+    newly added attributes, and undo() hides the actual Torch config key.
+    Explicit value restoration works on both older and newer pytest.
+    """
+    @contextmanager
+    def enable(config):
+        previous = config.load.mmap
+        config.load.mmap = True
+        try:
+            yield
+        finally:
+            config.load.mmap = previous
+    return enable

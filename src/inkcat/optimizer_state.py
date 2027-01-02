@@ -129,8 +129,8 @@ def validate_adafactor_group(group) -> None:
     for name in ("lr", "weight_decay", "eps", "beta2_decay"):
         field = f"Adafactor {name}"
         value = _scalar(group.get(name), field)
-        if name in ("lr", "weight_decay") and value < 0:
-            raise ValueError(f"{field} must be non-negative")
+        if name in ("lr", "weight_decay") and not 0 <= value <= _FP32_MAX:
+            raise ValueError(f"{field} must be non-negative and representable in FP32")
         if name == "eps" and not _FP32_TINY <= value <= _FP32_MAX:
             raise ValueError("Adafactor eps must be positive and representable as normal FP32")
         if name == "beta2_decay" and value > 0:
