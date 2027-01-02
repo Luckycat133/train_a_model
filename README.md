@@ -111,6 +111,8 @@ CPU 合成 B=2、shifted 长度 16、词表 41 的样本中，实际投影从 32
 
 同一云主机的 checkpoint 目录及 status 路径使用本地进程 advisory lock，相互重叠的 writer 拒绝进入，不在 Drive 留下需手工清理的锁；检测到已有同名新 checkpoint 时拒绝覆盖。这不是跨所有 Colab VM 的分布式锁，仍须为同一 Drive 检查点目录指定唯一 writer。
 
+生成采样保留普通 FP32 penalty、中心化温度、top-k/nucleus 和 seeded 抽样；有限中间越界/下溢先升 FP64，罕见极端按宿主精确有理差与排名回退，不误丢候选或制造 ties。EOS 尚未有结束行时不再逐步 gather 全词表，仅 partial batch gather；零生成预算仍验证输入ID。真实 tiny CPU 验证，非 T4/MPS 性能实测。
+
 现役 native pretrain/SFT/benchmark/chat/eval 模型持久权重明确 FP32，不依赖调用方 Torch 默认 dtype（公开直接构造器仍可显式选择 device/dtype）。在 CPU/CUDA 推理及已核验完整 RNG 的 AdamW/SGD/Adafactor 续训中，先构造 meta 布局并直接分配目标设备参数，不先初始化整份即将覆盖的 CPU 随机权重；完成所有键/形状的 strict copy 前不能 forward/generate 或通过 T4Trainer 训练/保存，不接管文件映射 storage。fresh、weights-only 阶段初始化、无 RNG 旧续训及未覆盖的 backend 保留原种子初始化序列；weights-only 阶段先安装 CPU 权重，再移动至所选设备。仅 tiny CPU 验证，未测 CUDA/MPS 分配峰值。
 
 完整续训检查点的 schema/模型形状、seed、数据指纹、词表声明、账本与 RNG 格式先于模型分配核对；随后用同一文件快照恢复 live 参数及优化器，不再重复反序列化。标准 Torch ZIP 在 Linux 可核对的 proc-fd 路径上使用私有 mmap；无该能力或调用方设置共享/未知映射策略时，明确 `mmap=False` 并从已检查的文件句柄 eager 读取，均强制 `weights_only=True`。ZIP magic、反序列化、manifest 与 FP16 绑定校验复用 regular/nonempty descriptor 校验，POSIX 非阻塞 open 避免被 FIFO 替换后挂死，ZIP metadata 与映射 tensor storage 始终使用已固定的源 inode。旧非 ZIP 仅在安装的 PyTorch 安全 loader 支持时 eager 读取；PyTorch 2.16 已明确拒绝该容器，Inkcat 提示提供标准 ZIP checkpoint，不退回不安全 pickle。`checkpoint_read_basis` 明示读取方式。恢复后保留的 CPU optimizer storage 与源文件解除别名；检测到恢复期间文件变化即拒绝，部分应用失败的 trainer 禁止继续。保存交给 Torch 逐 storage 序列化，不先复制全模型到 CPU。只验证 CPU 小型张量和文件契约，非生产 T4/Drive 实测；共享目录仍需唯一 writer，不允许原地改写正在读取的文件或并发更改 Torch 全局 mmap 设置；非 Linux eager 可能需要更多主机内存。

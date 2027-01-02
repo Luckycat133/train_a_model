@@ -14,13 +14,11 @@ from typing import Optional
 try:
     import torch
     from torch import nn
-    import torch.nn.functional as F
     from torch.utils.checkpoint import checkpoint
     _HAS_TORCH = True
 except Exception:  # torch not installed
     torch = None  # type: ignore[assignment]
     nn = None  # type: ignore[assignment]
-    F = None  # type: ignore[assignment]
     checkpoint = None  # type: ignore[assignment]
     _HAS_TORCH = False
 
@@ -31,6 +29,7 @@ from .checkpoints import validate_model_state
 from .config import ModelSpec
 from .device_runtime import autocast_context
 from .evaluation import validate_generation_options
+from .sampling import sample_next_tokens
 from .kernels import (
     FusedGQAAttention,
     FusedRMSNorm,
@@ -339,12 +338,12 @@ class InkcatForCausalLM(_TORCH_MODULE):
         amp_enabled = bool(input_ids.is_cuda) if use_amp is None else use_amp
         if amp_enabled and not input_ids.is_cuda:
             raise ValueError("FP16 AMP requires CUDA")
+        if bool(((input_ids < 0) | (input_ids >= self.spec.vocab_size)).any().item()):
+            raise ValueError("input_ids contains a token outside the model vocabulary")
         if max_new_tokens == 0:
             return input_ids.clone()
         input_ids = input_ids.clone()
         batch, prompt_length = input_ids.shape
-        if bool(((input_ids < 0) | (input_ids >= self.spec.vocab_size)).any().item()):
-            raise ValueError("input_ids contains a token outside the model vocabulary")
         limit = prompt_length + max_new_tokens
         # Keep the old output dtype (integer prompt + sampled torch.long token
         # promotes to long), but avoid re-copying every prior token each step.
@@ -363,20 +362,14 @@ class InkcatForCausalLM(_TORCH_MODULE):
             reserve = max(32, prompt_length + min(16, max_new_tokens))
             request_cache = tuple(_GenerationKVBuffer(limit, reserve) for _ in self.layers)
         past_key_values = None
-        finished = torch.zeros(batch, dtype=torch.bool, device=input_ids.device)
+        finished = (torch.zeros(batch, dtype=torch.bool, device=input_ids.device)
+                    if eos_token_id is not None else None)
+        finished_count = 0
         seen = None
         if rep_penalty != 1.0:
             seen = torch.zeros((batch, self.spec.vocab_size), dtype=torch.bool, device=input_ids.device)
             seen.scatter_(1, output[:, :prompt_length], True)
 
-        def _require_sampleable(logits):
-            # Negative infinity can be a deliberate mask; NaN, positive
-            # infinity or an entirely masked candidate row cannot be sampled.
-            invalid = (torch.isnan(logits) | torch.isposinf(logits)).any() | (~torch.isfinite(logits).any(dim=-1)).any()
-            if bool(invalid.item()):
-                raise RuntimeError("non-finite or entirely masked generation logits")
-
-        fp32 = torch.finfo(torch.float32)
         # Restore every module's flag, not just the root: callers may keep a
         # frozen submodule in eval mode while the parent is training.
         module_modes = [(module, module.training) for module in self.modules()]
@@ -405,50 +398,18 @@ class InkcatForCausalLM(_TORCH_MODULE):
                     if (not isinstance(logits, torch.Tensor) or logits.ndim != 3
                             or logits.shape[0] != batch or logits.shape[1] not in (1, model_input.shape[1])
                             or logits.shape[-1] != self.spec.vocab_size or not logits.is_floating_point()
-                            or logits.device != input_ids.device):
+                            or logits.layout != torch.strided or logits.is_meta or logits.device != input_ids.device):
                         raise RuntimeError("generation logits must be floating [batch, sequence, vocabulary] on the input device")
                     next_logits = logits[:, -1, :]
-                    active = ~finished if eos_token_id is not None else None
+                    # Usually every row is live (especially B=1 chat). No
+                    # boolean gather/copy or dynamic mask until some finish.
+                    active = ~finished if finished_count else None
                     active_logits = next_logits if active is None else next_logits[active]
-                    # Ordinary half/float logits are sampled in FP32. The
-                    # exposed finite scalar range also permits very small/large
-                    # temperatures: promote instead of rounding them to 0/inf.
-                    wide = (active_logits.dtype == torch.float64 or rep_penalty > 1e6
-                            or (temperature > 0 and not fp32.tiny <= temperature <= fp32.max))
-                    active_logits = active_logits.to(torch.float64 if wide else torch.float32)
-                    if seen is not None:
-                        active_seen = seen if active is None else seen[active]
-                        penalized = torch.where(active_logits > 0, active_logits / rep_penalty, active_logits * rep_penalty)
-                        active_logits = torch.where(active_seen, penalized, active_logits)
-                    if temperature > 0:
-                        # Center before scaling: the largest finite candidate
-                        # stays zero even as lower candidates underflow to -inf.
-                        centered = active_logits - active_logits.amax(dim=-1, keepdim=True)
-                        active_logits = torch.where(centered == 0, 0., centered / temperature)
-                    _require_sampleable(active_logits)
-
-                    if top_k > 0:
-                        k = min(top_k, active_logits.size(-1))
-                        topk_vals = torch.topk(active_logits, k, dim=-1).values[..., -1:]
-                        active_logits = torch.where(
-                            active_logits < topk_vals, torch.full_like(active_logits, float("-inf")), active_logits
-                        )
-                    if top_p_val < 1.0:
-                        sorted_logits, sorted_indices = torch.sort(active_logits, descending=True, dim=-1)
-                        sorted_probs = F.softmax(sorted_logits, dim=-1)
-                        cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
-                        sorted_remove = cumulative_probs > top_p_val
-                        sorted_remove[..., 1:] = sorted_remove[..., :-1].clone()
-                        sorted_remove[..., 0] = False
-                        sorted_logits = sorted_logits.masked_fill(sorted_remove, float("-inf"))
-                        active_logits = torch.full_like(active_logits, float("-inf")).scatter(
-                            -1, sorted_indices, sorted_logits
-                        )
-
-                    if temperature == 0:
-                        selected = torch.argmax(active_logits, dim=-1, keepdim=True)
-                    else:
-                        selected = torch.multinomial(F.softmax(active_logits, dim=-1), num_samples=1, generator=generator)
+                    active_seen = seen if seen is None or active is None else seen[active]
+                    selected = sample_next_tokens(
+                        active_logits, active_seen, temperature=temperature, top_k=top_k,
+                        top_p=top_p_val, penalty=rep_penalty, generator=generator, torch=torch,
+                    )
                     if active is None:
                         next_token = selected
                     else:
@@ -459,9 +420,10 @@ class InkcatForCausalLM(_TORCH_MODULE):
                     length += 1
                     if seen is not None:
                         seen.scatter_(1, next_token, True)
-                    if eos_token_id is not None:
+                    if finished is not None:
                         finished = finished | (next_token.squeeze(-1) == eos_token_id)
-                        if bool(finished.all().item()):
+                        finished_count = int(finished.sum().item())
+                        if finished_count == batch:
                             break
             # Early EOS must not retain the unwritten capacity via a view.
             return output if length == limit else output[:, :length].clone(memory_format=torch.contiguous_format)

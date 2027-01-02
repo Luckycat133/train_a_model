@@ -72,6 +72,12 @@
 - Runner 在模型分配前检查 v1 完整封装、step/阶段/模型/optimizer 声明、命名模型形状、saved update settings、seed、训练数据 fingerprint、游标/目标 ledger、全部已知词表声明及 RNG 格式；仅读取一次 artifact，把同一已检快照传给 trainer。Live 阶段仍严格核对实际参数组/状态形状、模型值/目标 dtype、optimizer/scaler 及 RNG，防止对不同模型误恢复。源文件变化在加载、进入/完成 state 应用边界检查；若已发生部分应用，trainer 保持阻断。旧合法缺失字段的兼容与警告不变。
 - Private mmap 是写时复制，不代表外部原地改写后的不可变内容。恢复后仅复制实际 optimizer 仍引用的 CPU 源 storage，已转入 CUDA 的大矩无需再复制；共享 backing storage 的 view 保持同一新 storage。在真实 CPU 小型回归中，旧映射直用会让外部改写的 moment 变为 999，解除别名后原值不变。小型 48 MiB 三 storage 文件只读 metadata 的 Linux RSS 增量，eager 为 50,832 KiB、mmap 为 1,668 KiB（非完整恢复峰值或 CUDA/Drive 性能结果）。保存不显式构造整模型 CPU 副本，交给 Torch ZIP 按 storage 序列化；实际 GPU→CPU 传输/峰值尚未实测。快照不是防恶意并发或底层文件系统错误的事务/hash 保证，禁止读取中原地覆盖，跨 VM 仍须唯一 writer。
 
+### 生成采样的有限数值与活跃行（`sampling.py`）
+
+- 普通采样保留原 FP32/FP64 penalty→center→temperature→top-k/nucleus 的计算顺序、阈值 ties 和每个 seed 的活跃行抽样顺序；原始 active logits 的 NaN/+Inf/整行遮罩明确拒绝，允许 -Inf mask，不误将有限中间溢出当作有意 mask。若有限分数在重复惩罚、中心差值或温度系数中间越界/下溢，优先升 FP64；极端 FP64/极小系数仍无法表示时，罕见回退在 CPU 按输入浮点的精确有理数计算相对最大值与排序，再将中心差写回设备，保证 greedy/top-k/nucleus 不因绝对分数溢出或概率舍入丢失严格排名/真实同分。普通路径不进入有理数回退；MPS 宽算术请求使用该宿主回退、目标概率 dtype FP32，未实机测试 MPS。
+- 真实 CPU FP32 [-3e38,3e38] 温度3e38、FP64 [-1.7e308,1.7e308] 温度1.7e308，低分概率旧0→约0.1192；巨重复惩罚后的 finite 全负行、极小正值 greedy、top-k阈值ties与温度下溢排名均回归。最大生成数为0仍验证 prompt ID，不调用 forward，不改变原 prompt dtype 与独立 clone 语义。
+- EOS 批处理中在尚无结束行时直接使用当前 logits/seen 视图；仅部分行结束才布尔 gather/scatter，保持结束行 EOS 填充及不参与抽样/非有限验证。真实 CPU B2/V8、3 步全部活跃及重复惩罚时旧六次全词表 gather→0；部分 EOS 的 literal 旧 seed/过滤顺序、结束行非法分数隔离及模式恢复回归。仅小型 CPU 张量/数值证据，未测真实 T4 速率或峰值。
+
 ### 本地古文聊天会话与生成边界（`chat_cli.py`）
 
 - `ChatSession` 的内部历史只含文本 user/assistant；所有暴露的 Message 对象独立复制，拒绝正文保留控制 token（包括普通字符生成后拼成保留标记）及不同的 pending user，空/已完成历史不伪造无 user 的 assistant prompt。单轮 prepare 由模型与 session context 较小上限扣除 generation budget，按完整最旧轮裁剪，保留用户 history 上限内的数据。prepare 捕获 revision 与本 session 的绝对已完成轮数；只有同一 revision 的合法完整回复才能提交，reset/并发改历史导致旧回复明确拒绝。
