@@ -19,11 +19,9 @@ import contextlib
 import gc
 import json
 import math
-import os
 import random
 import sys
 import stat
-import tempfile
 import time
 import unicodedata
 import warnings
@@ -37,6 +35,7 @@ except Exception:  # torch not installed
     torch = None  # type: ignore[assignment]
     _HAS_TORCH = False
 
+from .publication import PublicationCommittedError, atomic_publish, sync_directory
 from .artifact_io import read_torch_artifact
 from .chat_cli import add_chat_arguments, run_chat
 from .chat_template import CONTROL_TOKEN_RE, Message, render_conversation
@@ -341,6 +340,11 @@ def prune_old_checkpoints(checkpoint_dir: Path | str, keep_last: int = 2) -> lis
             removed.append(path)
         except OSError as exc:
             warnings.warn(f"could not prune checkpoint {path}: {exc}", RuntimeWarning, stacklevel=2)
+    if removed:
+        try:
+            sync_directory(checkpoint_dir)
+        except OSError as exc:
+            warnings.warn(f"checkpoint retention directory durability unconfirmed: {exc}", RuntimeWarning, stacklevel=2)
     return removed
 
 
@@ -414,22 +418,9 @@ def _report_setup_failures(status_file, *, stage, spec, optimizer, seed, max_ste
 
 
 def atomic_write_json(path: Path | str, payload: dict[str, Any]) -> None:
-    """Write JSON atomically: temp file + fsync + os.replace."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as tmp:
-            json.dump(payload, tmp, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    """Write JSON with synced staging and a checked publication boundary."""
+    atomic_publish(path, lambda handle: json.dump(payload, handle, indent=2, sort_keys=True,
+                                                  ensure_ascii=False, allow_nan=False), binary=False)
 
 
 DEFAULT_CLASSICAL_EVAL_PANEL: tuple[dict[str, str], ...] = (
@@ -1090,7 +1081,16 @@ def run_pretrain(
                 }
                 verify_progress_ledger(meta, stage="pretrain", step=step, cursor=window_cursor, tokens=tokens_seen,
                                        target_counter=target_counter, token_basis=tokens_seen_basis)
-                trainer.save_checkpoint(ckpt_path, step=step, meta=meta)
+                try:
+                    trainer.save_checkpoint(ckpt_path, step=step, meta=meta, exclusive=True)
+                except FileExistsError as exc:
+                    raise RuntimeError(f"refusing to overwrite an already-existing session checkpoint: {ckpt_path}") from exc
+                except PublicationCommittedError:
+                    # The new checkpoint is visible but not durability-
+                    # confirmed. Report that boundary and never prune old.
+                    latest_checkpoint = ckpt_path
+                    phase = "checkpoint_durability"
+                    raise
                 latest_checkpoint = ckpt_path
                 last_save_time = time.perf_counter()
                 phase = "checkpoint_retention"
@@ -1527,7 +1527,16 @@ def run_sft(
                 }
                 verify_progress_ledger(meta, stage="sft", step=step, cursor=example_cursor, tokens=tokens_seen,
                                        target_counter=target_counter, token_basis=tokens_seen_basis)
-                trainer.save_checkpoint(ckpt_path, step=step, meta=meta)
+                try:
+                    trainer.save_checkpoint(ckpt_path, step=step, meta=meta, exclusive=True)
+                except FileExistsError as exc:
+                    raise RuntimeError(f"refusing to overwrite an already-existing session checkpoint: {ckpt_path}") from exc
+                except PublicationCommittedError:
+                    # The new checkpoint is visible but not durability-
+                    # confirmed. Report that boundary and never prune old.
+                    latest_checkpoint = ckpt_path
+                    phase = "checkpoint_durability"
+                    raise
                 latest_checkpoint = ckpt_path
                 last_save_time = time.perf_counter()
                 phase = "checkpoint_retention"

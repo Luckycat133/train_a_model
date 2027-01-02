@@ -36,6 +36,7 @@
 - **Adafactor 数值活跃态与更新范围**：全体活跃参数/梯度/矩标量预检，正常 FP32 公式与单矩阵 scratch/已绑定 moment storage 不变；危险有限平方、mean 累加、EMA、row 归约、衰减和目标 dtype 用有界 FP64 块核对并更新，实际不可表示或损坏 live state 在提交前拒绝。CPU 小张量数值及 workspace 回归，不是生产GPU性能或任意故障事务。
 - **测试配置恢复兼容**：Torch 动态 mmap 配置测试使用显式值恢复 context，避免 pytest 9.2 monkeypatch undo 错误删除实际配置 key 导致后续 deserializer 回归误失败；原真实 MAP_SHARED/weights-only 与恢复断言保留并加强。
 - **采样有限数值及 EOS 活跃行**：提取 sampler，保普通原顺序/seed/阈值ties；中间 finite 溢出/下溢先升 FP64、罕见极端用精确有理差与排名回退，修极端温度和重复惩罚误遮罩/误排行。全活跃 EOS 批不 gather 全词表，部分结束行保持原抽样顺序；零预算仍核对 ID。CPU 微型实证，非生产GPU性能。
+- **本地文件发布提交边界**：共用 sync staging/descriptor 身份复核/目录同步、runner 新 checkpoint 原子 no-clobber；可见提交后目录错误单列耐久未确认并保留上一恢复点，目录不支持时明确告警。FP16 备份不先移除旧sidecar，权重可见与否决定回滚，区分可见回滚后目录同步失败；实际CPU/本地文件故障注入，不是跨文件/Drive事务。
 - **双轨 CI 验证**：纯标准库 76 项回归在 Python 3.9/3.11/3.12 全绿；新增 `.github/workflows/ci.yml` `torch-cpu-kernels` 作业，在真实 PyTorch CPU 上验证分块 CE 梯度等价、融合算子前反向、KV Cache 一致性、Adafactor 与原子检查点恢复（恒保 `quality_passed=false`）。
 
 ## [inkcat-v0.1] - 2026-12-29（归档发布 · 基于 `v0.10.38`）

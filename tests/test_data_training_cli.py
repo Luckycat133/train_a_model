@@ -201,20 +201,20 @@ def test_audit_hashes_the_same_stream_it_validates(tmp_path, monkeypatch) -> Non
 
 
 def test_audit_changed_input_does_not_replace_existing_report(tmp_path, monkeypatch) -> None:
-    import inkcat.data as data_module
+    import inkcat.publication as publication
 
     source = tmp_path / "train.jsonl"
     source.write_text('{"id":1,"domain":"classical","content":"old"}\n', encoding="utf-8")
     report_path = tmp_path / "report.json"
     report_path.write_text("existing report", encoding="utf-8")
-    original_mkstemp = data_module.tempfile.mkstemp
+    original_mkstemp = publication.tempfile.mkstemp
 
     def mkstemp_with_source_change(*args, **kwargs):
         fd, temp_name = original_mkstemp(*args, **kwargs)
         source.write_text('{"id":2,"domain":"classical","content":"new training sample"}\n', encoding="utf-8")
         return fd, temp_name
 
-    monkeypatch.setattr(data_module.tempfile, "mkstemp", mkstemp_with_source_change)
+    monkeypatch.setattr(publication.tempfile, "mkstemp", mkstemp_with_source_change)
     with pytest.raises(ValueError, match="input changed"):
         audit_jsonl_dataset(source, report_path)
     assert report_path.read_text(encoding="utf-8") == "existing report"

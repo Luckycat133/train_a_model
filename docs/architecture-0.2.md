@@ -66,6 +66,12 @@
 - fresh、weights-only 初始化和无 RNG 的旧续训保留真实 CPU 种子初始化；这样不改变历史 seed 消耗和旧 checkpoint 的随机性限制。weights-only 先在 CPU 安装已验证权重再移动目标设备，避免将将被覆盖的随机参数先送往设备；安装前后/移动后复核 artifact 身份。未知替代 factory 保留原构造协议，实际非 FP32 目标再检查目标 dtype 有限范围；MPS 与未实测的可选 8-bit 构造路径保留初始化型路线（不声称其 meta/硬件验证）。
 - 双版真实 tiny CPU 3,376 参数模型，加载时被覆盖的实际随机初始化元素 7,424→0（累计初始化调用写入量，不是参数数或进程 RSS）；fresh 权重及 CPU RNG 哈希与原基线精确一致，两个训练阶段完整续跑同 uninterrupted 权重与 RNG。未测真实 T4/MPS 速度、主机或设备峰值，planner 张量预算口径不改。
 
+### 文件发布提交与本地目录耐久（`publication.py`）
+
+- checkpoint、状态/评估 JSON、audit 和 FP16 产物共用同目录私有 staging：regular/nonempty、flush、file fsync、fstat/lstat 身份一致并在 commit 前再核对，随后原子发布，并同步即时父目录。Windows 或文件系统明确不支持目录 fsync 时告警，仅承诺文件同步与可见原子提交，不声称新建祖先目录、FUSE、跨 VM 或断电事务。真实其他目录 I/O 错误发生在可见提交后，返回明确的 publication-visible / durability-unconfirmed 错误，不把它伪装成提交前旧文件未动。
+- runner 新 checkpoint canonical name 使用原子 no-clobber（同目录 hardlink；Linux 不支持 hardlink 时尝试公开系统 renameat2 RENAME_NOREPLACE，Windows rename 原语义），不支持的文件系统拒绝不安全的覆盖式回退；建议本地 hot checkpoint＋Zero-FUSE 同步。direct trainer API 默认仍允许调用者显式覆盖目标。前置 exists 仍快速拒绝；序列化期间另一 writer 创建同名文件也不会被覆盖。真实目录 fsync 失败后 status failed/phase=checkpoint_durability，记录已可见的新 checkpoint step，但保留旧恢复点、不进入 retention；正常 prune 后同步目录，清理失败显式告警。该 no-clobber 仅保护目标名称，不协调不同编号/任意外部写者；随机 staging 仍需唯一 writer，不承诺任意恶意并发修改的事务隔离。
+- FP16 sidecar 旧 regular 文件以 checked descriptor 流式拷贝备份，不先拿走可见旧名称；先发布并同步新 sidecar，再以权重可见提交为分界。权重发布前失败时回滚 sidecar，恢复原字节（支持时保留模式）；若权重已可见但目录同步失败，保留相匹配的新 sidecar、报告耐久未确认，不能错误回滚为旧配置。rollback 自己的目录同步失败区分已经可见恢复与无法恢复；跨文件 crash 仍由 digest 验证识别，不是全对原子事务。CPU/本地文件故障注入，未测实际 Colab Drive/FUSE、Mac 或掉电。
+
 ### 完整续训 artifact IO 与预检（`artifact_io.py`）
 
 - 全量训练续跑、权重读取共用源文件 regular/nonempty、ZIP magic、inode/size/mtime/ctime 快照和 CPU `weights_only=True` 反序列化；直接 trainer API 明确拒绝关闭 weights-only。标准 ZIP 在 Linux proc-fd 路径可核对且 Torch 明示 private policy 时 private mmap，不为拒绝无效 metadata 而预先复制全部权重/optimizer；同一 nonblocking regular descriptor 读取 magic，固定已打开 inode 后由 Torch 读取 ZIP metadata 与再次打开 tensor storage，避免原路径二次 open/mmap 时混入替换文件。旧非 ZIP 仅在当前安全 loader 支持时 eager；PyTorch 2.16 的 weights-only 非 ZIP 拒绝转为明确格式错误，提示标准 ZIP checkpoint、不重试不安全 pickle。仅识别该明确格式拒绝，不吞掉损坏或不支持 pickle global 的异常。无固定 descriptor 路径能力（含非 Linux）或共享/未知映射策略时，显式 `mmap=False` 从已检查的 file object eager 读取，即使 ambient `config.load.mmap=True` 亦不发生共享映射；保留单次安全反序列化及调用者全局配置。读取前后均复核路径与 descriptor，任意 loader 异常亦检查身份。观察到 private policy 在读取中改变时拒绝，不保证并发改全局设置并复原的安全；调用者不得并发更改。新状态/返回 `checkpoint_read_basis=private_mmap/eager_cpu`，fresh 时为 null。

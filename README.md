@@ -109,6 +109,8 @@ CPU 合成 B=2、shifted 长度 16、词表 41 的样本中，实际投影从 32
 
 空 checkpoint 目录时，`pretrain --init-checkpoint <weights.pt>` 或 SFT 同名选项仅初始化权重，重新开始 step/cursor/optimizer，记录源 artifact provenance；已有完整续训 checkpoint 优先，不把 init 的源 optimizer/步数当作续训。训练选项、输出路径和数据在模型分配前校验。有效请求若在设备/模型/优化器等 setup 阶段失败，状态 JSON 明示 `phase`、失败原因和未验证的 checkpoint candidate，不沿用上次 completed；非法数据、seed 或恢复身份不符仍拒绝且不覆盖旧状态。`step`、`window_cursor` 与 `tokens_seen` 仅在成功且核对过目标数的完整累积窗口一起推进；`observed_trainer_step` 单列实际观察的内部步数，`checkpoint_step` 单列已保存步数。新 checkpoint 记录当前会话 segment ledger，校验数据游标、实际监督 target 数及 saved batch/accum；兼容合法旧游标并标明验证范围。`outcome` 区分目标完成、已在目标及无更新请求。
 
+checkpoint、JSON/status/数据审计和 FP16 导出共用文件 staging、payload fsync 与原子名称提交；支持目录 fsync 的文件系统再同步即时父目录。runner 新编号用原子 no-clobber，不仅依赖保存前 exists；不支持该能力的挂载应使用本地 checkpoint＋Zero-FUSE 同步。目录同步真实失败发生在名称已可见之后，明确标记耐久未确认，runner 保留前一恢复点且不剪旧；文件系统明确不支持目录同步则告警，仅文件同步，不声称分布式/断电耐久。FP16 旧 sidecar 保持可见直至新 sidecar 原子替换，只有尚未提交权重时才回滚；权重已可见的目录同步失败不误回滚新匹配 sidecar。
+
 同一云主机的 checkpoint 目录及 status 路径使用本地进程 advisory lock，相互重叠的 writer 拒绝进入，不在 Drive 留下需手工清理的锁；检测到已有同名新 checkpoint 时拒绝覆盖。这不是跨所有 Colab VM 的分布式锁，仍须为同一 Drive 检查点目录指定唯一 writer。
 
 生成采样保留普通 FP32 penalty、中心化温度、top-k/nucleus 和 seeded 抽样；有限中间越界/下溢先升 FP64，罕见极端按宿主精确有理差与排名回退，不误丢候选或制造 ties。EOS 尚未有结束行时不再逐步 gather 全词表，仅 partial batch gather；零生成预算仍验证输入ID。真实 tiny CPU 验证，非 T4/MPS 性能实测。

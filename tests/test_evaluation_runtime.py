@@ -230,7 +230,8 @@ def offline_runner(monkeypatch, tmp_path):
             tokens = sum(label != -100 for row in rows for label in row[1:])
             return {"loss": records.train_loss, "tok_s": 1., "peak_vram_mb": 0., "tokens": tokens, "stepped": True}
 
-        def save_checkpoint(self, path, *, step, meta):
+        def save_checkpoint(self, path, *, step, meta, exclusive=False):
+            assert exclusive is True
             path.write_bytes(b"published")
             return path
 

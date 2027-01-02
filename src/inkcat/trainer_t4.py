@@ -6,8 +6,6 @@ encoding are pure standard library; the ``T4Trainer`` itself requires torch.
 from __future__ import annotations
 
 import math
-import os
-import tempfile
 import time
 import warnings
 from dataclasses import dataclass
@@ -21,6 +19,7 @@ except Exception:  # torch not installed
     torch = None  # type: ignore[assignment]
     _HAS_TORCH = False
 
+from .publication import atomic_publish
 from .artifact_io import TorchArtifact, detach_mapped_optimizer_storage, read_torch_artifact
 from .chat_template import CONTROL_TOKEN_RE, Message
 from .checkpoints import CHECKPOINT_SCHEMA, optimizer_parameter_names, validate_step, validate_training_payload
@@ -462,8 +461,8 @@ class T4Trainer:
             "compute_precision": "fp16" if self.is_cuda and config.use_amp else "fp32",
         }
 
-    def save_checkpoint(self, path, *, step: Optional[int] = None, meta: Optional[dict] = None) -> Path:
-        """Atomic checkpoint save: temp file + fsync + os.replace."""
+    def save_checkpoint(self, path, *, step: Optional[int] = None, meta: Optional[dict] = None, exclusive=False) -> Path:
+        """Sync and publish a checkpoint; exclusive mode cannot overwrite a name."""
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for T4Trainer.save_checkpoint")
         self._require_healthy()
@@ -517,19 +516,7 @@ class T4Trainer:
         parameter_names = optimizer_parameter_names(self.model, self.optimizer)
         if parameter_names is not None:
             payload["optimizer_param_names"] = parameter_names
-        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-        try:
-            with os.fdopen(fd, "wb") as tmp:
-                torch.save(payload, tmp)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-            os.replace(tmp_name, path)
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        atomic_publish(path, lambda handle: torch.save(payload, handle), binary=True, exclusive=exclusive)
         return path
 
     def load_checkpoint(self, path, *, weights_only: bool = True) -> dict:

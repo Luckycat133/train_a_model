@@ -8,13 +8,15 @@ import json
 import os
 import re
 import stat
-import tempfile
+import shutil
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from .publication import PublicationCommittedError, StagedFile, cleanup_stage, publish_staged, stage_file, sync_directory
+from .source_io import FileSnapshot
 from .artifact_io import ArtifactSnapshot, file_signature, read_torch_artifact
 from .checkpoints import (CHECKPOINT_SCHEMA, legacy_custom_preset_alias, validate_model_spec_declaration,
                           validate_model_state_shapes, validate_step)
@@ -183,63 +185,73 @@ def _destination_signature(path: Path):
     return file_signature(info)
 
 
-def _stage(path: Path, writer, *, binary: bool) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-    tmp = Path(name)
+def _backup_sidecar(config: Path) -> StagedFile:
+    # Keep the old visible sidecar in place until the new one can replace
+    # it atomically. Copy through a checked regular descriptor; its size is
+    # normally tiny and a large old file is streamed rather than buffered.
+    snapshot = FileSnapshot(config, subject="prior FP16 sidecar", reject_symlink=True)
+    def writer(handle):
+        with snapshot.open() as old:
+            shutil.copyfileobj(old, handle, length=1024 * 1024)
+        if hasattr(os, "fchmod"):
+            os.fchmod(handle.fileno(), stat.S_IMODE(snapshot.info.st_mode))
+    backup = stage_file(config, writer, binary=True, require_nonempty=False)
     try:
-        kwargs = {} if binary else {"encoding": "utf-8"}
-        with os.fdopen(fd, "wb" if binary else "w", **kwargs) as handle:
-            writer(handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        return tmp
+        snapshot.check()
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        cleanup_stage(backup)
         raise
+    return backup
 
 
-def _publish_staged(weights_tmp: Path, output: Path, config_tmp: Optional[Path], config: Optional[Path]) -> None:
-    """Publish sidecar first, weights as commit point; roll back sidecar on ordinary failure.
-
-    Cross-file atomicity is impossible; the sidecar digest identifies an interrupted
-    or mismatched pair even if the process is killed before rollback.
-    """
+def _publish_staged(weights_tmp: StagedFile, output: Path, config_tmp: Optional[StagedFile], config: Optional[Path]) -> None:
+    """Sidecar first, weights commit point; never undo a visible new pair."""
     if config is None or config_tmp is None:
-        os.replace(weights_tmp, output)
+        publish_staged(weights_tmp, output)
         return
     backup = None
-    config_published = False
+    config_visible = weights_visible = retain_backup = False
     try:
         if config.exists():
-            fd, name = tempfile.mkstemp(dir=str(config.parent), suffix=".tmp")
-            os.close(fd)
-            backup = Path(name)
-            try:
-                os.replace(config, backup)
-            except BaseException:
-                backup.unlink(missing_ok=True)
-                backup = None
-                raise
-        os.replace(config_tmp, config)
-        config_published = True
-        os.replace(weights_tmp, output)
-    except BaseException as exc:
+            backup = _backup_sidecar(config)
         try:
-            if backup is not None:
-                os.replace(backup, config)
-            elif config_published:
-                config.unlink()
-        except BaseException as rollback_error:
-            raise RuntimeError(f"export publication failed; sidecar rollback failed ({rollback_error}); "
-                               f"prior sidecar backup: {backup}") from exc
-        raise
-    else:
-        if backup is not None:
+            publish_staged(config_tmp, config)
+        except PublicationCommittedError:
+            config_visible = True
+            raise
+        config_visible = True
+        try:
+            publish_staged(weights_tmp, output)
+        except PublicationCommittedError:
+            weights_visible = True
+            raise
+        weights_visible = True
+    except BaseException as exc:
+        if config_visible and not weights_visible:
             try:
-                backup.unlink()
-            except OSError as exc:
-                warnings.warn(f"export committed but could not remove prior sidecar backup: {exc}", RuntimeWarning)
+                if backup is not None:
+                    publish_staged(backup, config)
+                else:
+                    config.unlink()
+                    try:
+                        sync_directory(config.parent)
+                    except BaseException as sync_error:
+                        raise PublicationCommittedError(config, sync_error) from sync_error
+            except PublicationCommittedError as rollback_error:
+                # The rollback's visible name is correct; its directory
+                # durability is still unknown. A renamed backup is gone.
+                raise RuntimeError(f"export publication failed; prior pair visibly restored "
+                                   f"but rollback durability unconfirmed ({rollback_error})") from exc
+            except BaseException as rollback_error:
+                retain_backup = True
+                raise RuntimeError(f"export publication failed; sidecar rollback failed ({rollback_error}); "
+                                   f"prior sidecar backup: {backup}") from exc
+            if isinstance(exc, PublicationCommittedError):
+                raise RuntimeError(f"{exc}; prior FP16 pair restored") from exc
+        raise
+    finally:
+        if not retain_backup:
+            cleanup_stage(backup)
 
 
 def export_weight_artifact(*, checkpoint, output, spec: ModelSpec, config_output, torch_module) -> dict[str, Any]:
@@ -263,7 +275,7 @@ def export_weight_artifact(*, checkpoint, output, spec: ModelSpec, config_output
     }
     weights_tmp = cfg_tmp = None
     try:
-        weights_tmp = _stage(out_path, lambda handle: torch_module.save(export_payload, handle), binary=True)
+        weights_tmp = stage_file(out_path, lambda handle: torch_module.save(export_payload, handle), binary=True)
         snapshot = ArtifactSnapshot(weights_tmp)
         digest, size = snapshot.sha256(), snapshot.info.st_size
         if cfg_path is not None:
@@ -272,7 +284,7 @@ def export_weight_artifact(*, checkpoint, output, spec: ModelSpec, config_output
                               "step": export_payload["step"], "step_known": export_payload["step_known"],
                               "origin_identity_basis": artifact.origin_identity_basis, "origin_format": artifact.origin_format,
                               "tokenizer_sha256": artifact.tokenizer_sha256, "quality_passed": False}
-            cfg_tmp = _stage(cfg_path, lambda handle: json.dump(config_payload, handle, indent=2, sort_keys=True,
+            cfg_tmp = stage_file(cfg_path, lambda handle: json.dump(config_payload, handle, indent=2, sort_keys=True,
                                                                   ensure_ascii=False, allow_nan=False), binary=False)
         artifact.check()
         reject_report_input_alias(output, checkpoint)
@@ -282,11 +294,7 @@ def export_weight_artifact(*, checkpoint, output, spec: ModelSpec, config_output
         _publish_staged(weights_tmp, out_path, cfg_tmp, cfg_path)
     finally:
         for temp in (weights_tmp, cfg_tmp):
-            if temp is not None:
-                try:
-                    temp.unlink(missing_ok=True)
-                except OSError as exc:
-                    warnings.warn(f"could not remove export staging file {temp}: {exc}", RuntimeWarning)
+            cleanup_stage(temp)
     return {"output": str(out_path), "preset": spec.name, "step": export_payload["step"],
             "source_step": artifact.step, "source_format": artifact.source_format,
             "source_identity_basis": artifact.identity_basis, "origin_identity_basis": artifact.origin_identity_basis,

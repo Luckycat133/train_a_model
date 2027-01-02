@@ -336,7 +336,8 @@ def session_io(monkeypatch, tmp_path):
                     "stepped": stepped, "boundary": boundary, "skip_reason": reason,
                     "applied_tokens": applied}
 
-        def save_checkpoint(self, path, *, step, meta):
+        def save_checkpoint(self, path, *, step, meta, exclusive=False):
+            assert exclusive is True
             if records.fail_save:
                 raise OSError("injected checkpoint failure")
             records.saved.append((step, deepcopy(meta)))

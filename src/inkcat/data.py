@@ -5,10 +5,10 @@ import hashlib
 import json
 import math
 import os
-import tempfile
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, List, Optional
 
+from .publication import atomic_publish
 from .source_io import FileSnapshot, iter_jsonl_lines
 
 SUPPORTED_DOMAINS: tuple[str, ...] = (
@@ -207,18 +207,10 @@ def audit_jsonl_dataset(
         _reject_input_output_alias(input_path, out_path, source_stat)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         payload = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), suffix=".tmp")
-        try:
-            with os.fdopen(fd, "wb") as tmp:
-                tmp.write(payload)
+        def before_commit():
             snapshot.check()
             _reject_input_output_alias(input_path, out_path, source_stat)
-            os.replace(tmp_name, out_path)
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        atomic_publish(out_path, lambda handle: handle.write(payload), binary=True, before_commit=before_commit)
+
 
     return report
