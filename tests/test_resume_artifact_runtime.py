@@ -95,7 +95,9 @@ def test_invalid_resume_is_refused_without_constructing_model(session, monkeypat
     assert list(ckpts.glob("*.pt")) == [source]
 
 
-def test_full_zip_resume_maps_once_and_legacy_still_loads(tmp_path, monkeypatch, legacy_safe_load_supported):
+def test_full_zip_resume_maps_once_and_legacy_still_loads(
+    tmp_path, monkeypatch, legacy_safe_load_supported, private_mmap_expected,
+):
     original = _trainer()
     source = original.save_checkpoint(tmp_path / "current.pt")
     legacy = tmp_path / "legacy.pt"
@@ -109,7 +111,9 @@ def test_full_zip_resume_maps_once_and_legacy_still_loads(tmp_path, monkeypatch,
         return real_load(*args, **kwargs)
     monkeypatch.setattr(torch, "load", load)
     target = _trainer()
-    assert target.load_checkpoint(source)["step"] == 0
+    result = target.load_checkpoint(source)
+    assert result["step"] == 0
+    assert result["checkpoint_read_basis"] == ("private_mmap" if private_mmap_expected else "eager_cpu")
     if supported:
         restored = target.load_checkpoint(legacy)
         assert restored["step"] == 0 and restored["checkpoint_read_basis"] == "eager_cpu"
@@ -121,8 +125,8 @@ def test_full_zip_resume_maps_once_and_legacy_still_loads(tmp_path, monkeypatch,
             target.load_checkpoint(legacy)
         assert not target._checkpoint_restore_failed
         assert all(torch.equal(value, target.model.state_dict()[name]) for name, value in before.items())
-    assert calls == [{"map_location": "cpu", "weights_only": True, "mmap": True},
-                     {"map_location": "cpu", "weights_only": True}]
+    assert calls == [{"map_location": "cpu", "weights_only": True, "mmap": private_mmap_expected},
+                     {"map_location": "cpu", "weights_only": True, "mmap": False}]
 
 
 def test_resume_refuses_source_replacement_before_live_mutation(tmp_path, monkeypatch):
@@ -166,12 +170,15 @@ def test_ambient_shared_mapping_cannot_mutate_checkpoint_on_cpu_resume(tmp_path,
         calls.append(kwargs.copy())
         return real_load(*args, **kwargs)
     monkeypatch.setattr(torch, "load", load)
+    from torch.utils.serialization import config
+    monkeypatch.setattr(config.load, "mmap", True)
     with torch.serialization.set_default_mmap_options(mmap.MAP_SHARED):
         result = target.load_checkpoint(source)
         assert torch.serialization.get_default_mmap_options() == mmap.MAP_SHARED
         target.train_step(batch)
-    assert calls == [{"map_location": "cpu", "weights_only": True}]
+    assert calls == [{"map_location": "cpu", "weights_only": True, "mmap": False}]
     assert result["checkpoint_read_basis"] == "eager_cpu"
+    assert config.load.mmap is True
     assert hashlib.sha256(source.read_bytes()).digest() == digest
 
 
@@ -212,7 +219,9 @@ def test_source_changed_during_apply_blocks_trainer(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("stage", ["pretrain", "sft"])
-def test_runner_reads_resume_artifact_once_and_rechecks_after_model_allocation(session, monkeypatch, stage):
+def test_runner_reads_resume_artifact_once_and_rechecks_after_model_allocation(
+    session, monkeypatch, stage, private_mmap_expected,
+):
     run, _, status = session
     first = run(stage)
     source = Path(first["latest_checkpoint"])
@@ -232,18 +241,19 @@ def test_runner_reads_resume_artifact_once_and_rechecks_after_model_allocation(s
     monkeypatch.setattr(model_module, "InkcatForCausalLM", replace_after_allocate)
     with pytest.raises(ValueError, match="changed"):
         run(stage, max_steps=2)
-    assert calls == [{"map_location": "cpu", "weights_only": True, "mmap": True}]
+    assert calls == [{"map_location": "cpu", "weights_only": True, "mmap": private_mmap_expected}]
     assert status.read_bytes() == before
 
 
 @pytest.mark.parametrize("stage", ["pretrain", "sft"])
-def test_successful_resume_reports_read_basis_and_preserves_checkpoint(session, stage):
+def test_successful_resume_reports_read_basis_and_preserves_checkpoint(session, stage, private_mmap_expected):
     run, _, status = session
     first = run(stage)
     source = Path(first["latest_checkpoint"])
     previous = source.read_bytes()
     result = run(stage, max_steps=2)
-    assert result["step"] == 2 and result["checkpoint_read_basis"] == "private_mmap"
+    expected_basis = "private_mmap" if private_mmap_expected else "eager_cpu"
+    assert result["step"] == 2 and result["checkpoint_read_basis"] == expected_basis
     report = json.loads(status.read_text())
-    assert report["checkpoint_read_basis"] == "private_mmap" and report["quality_passed"] is False
+    assert report["checkpoint_read_basis"] == expected_basis and report["quality_passed"] is False
     assert source.read_bytes() == previous

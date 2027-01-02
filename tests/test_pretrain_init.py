@@ -396,7 +396,7 @@ def test_pretrain_stage2_init_from_full_checkpoint_preserves_weights_and_fresh_o
 
 
 def test_pretrain_stage2_init_from_exported_fp16_artifact(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, private_mmap_expected
 ) -> None:
     torch = pytest.importorskip("torch")
     monkeypatch.setitem(runner.MODEL_PRESETS, TINY_SPEC.name, TINY_SPEC)
@@ -454,7 +454,7 @@ def test_pretrain_stage2_init_from_exported_fp16_artifact(
         seed=123,
         device="cpu",
     )
-    assert seen_load_kwargs == [{"map_location": "cpu", "weights_only": True, "mmap": True}]
+    assert seen_load_kwargs == [{"map_location": "cpu", "weights_only": True, "mmap": private_mmap_expected}]
     assert result["step"] == 2
     assert result["window_cursor"] == 2
     assert result["tokens_seen"] == 8
@@ -483,7 +483,7 @@ def test_pretrain_stage2_init_from_exported_fp16_artifact(
 
 
 def test_pretrain_stage2_resume_ignores_init_checkpoint_and_preserves_provenance(
-    tmp_path: Path,
+    tmp_path: Path, private_mmap_expected
 ) -> None:
     torch = pytest.importorskip("torch")
     stage1_ckpt, vocab, _ = _train_stage1(tmp_path)
@@ -535,7 +535,7 @@ def test_pretrain_stage2_resume_ignores_init_checkpoint_and_preserves_provenance
     assert resumed["step"] == 2
     assert resumed["window_cursor"] == 2
     assert resumed["tokens_seen"] == 8
-    assert resumed["checkpoint_read_basis"] == "private_mmap"
+    assert resumed["checkpoint_read_basis"] == ("private_mmap" if private_mmap_expected else "eager_cpu")
     assert math.isclose(resumed["train_loss"], expected_from_ckpt1, rel_tol=1e-5, abs_tol=1e-5)
     assert resumed["initialization"] == first["initialization"]
 

@@ -29,6 +29,7 @@
 - **监督目标感知损失头**：按原 chunk 跳过无监督投影、部分掩码先 gather 真正目标，native final RMSNorm 与 CE/LM head 同时反向重算、取消整份 shifted hidden 副本；显式半精度模型 CE 与累计 FP32，掩码坏值不污染 head，保留 dense/公开 logits/自定义 norm 与原 AMP 位级回归。CPU 投影行数及梯度实证，不代替 T4 峰值/速度。
 - **增量 GQA 与私有 KV 所有权**：单 token 同组 query rows 直接读原压缩 K/V，不重复历史 backing；多 token causal/dropout/T4 SDPA policy 不变。全层 private prefix/容量预检、不同 buffer 所有权、dtype/shape 拒绝与扩容提交边界；真实 CPU 数值/梯度/抽样与 storage 验证，非 T4 峰值或速率。
 - **数据源快照与 packed 批次读取**：POSIX nonblocking descriptor 防 stat/open FIFO 替换，统一有界 CR/LF/CRLF/hash 与严格 Unicode/JSON，train/val/vocab 联合身份复核；packed 保持旧 seed/游标/窗口，单批源 descriptor、验证流式与共享 causal token tensor，tiny CPU 实测 opens 9→4，未测生产 FUSE/T4。
+- **权重产物 descriptor 读边界**：统一 checkpoint/manifest/FP16 config 的非阻塞身份校验，Linux private mmap 固定已打开 inode 供 Torch metadata 与 storage 二次打开；无法固定路径/共享策略明确禁止 mmap，兼容安全旧容器且不改变全局配置。真实 CPU 复现旧 FIFO 挂死、同大小文件切换读错 99（原值 3）及 ambient 共享映射修改源字节；新读法明确拒绝已检测切换、不改源字节。非 Linux 安全 eager，非生产 T4/Drive 验收。
 - **双轨 CI 验证**：纯标准库 76 项回归在 Python 3.9/3.11/3.12 全绿；新增 `.github/workflows/ci.yml` `torch-cpu-kernels` 作业，在真实 PyTorch CPU 上验证分块 CE 梯度等价、融合算子前反向、KV Cache 一致性、Adafactor 与原子检查点恢复（恒保 `quality_passed=false`）。
 
 ## [inkcat-v0.1] - 2026-12-29（归档发布 · 基于 `v0.10.38`）

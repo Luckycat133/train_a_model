@@ -180,8 +180,11 @@ def offline_runner(monkeypatch, tmp_path):
     torch = SimpleNamespace(manual_seed=lambda *a: None, tensor=lambda seq, **k: seq,
                             long=object(), no_grad=contextlib.nullcontext,
                             load=lambda *a, **k: records.payload)
-    def load(path, *, map_location, weights_only):
-        records.loaded.append((path, map_location, weights_only))
+    def load(handle, *, map_location, weights_only, mmap):
+        assert mmap is False and handle.tell() == 0
+        assert os.path.samestat(os.fstat(handle.fileno()), checkpoint.stat())
+        assert handle.read() == b"placeholder"
+        records.loaded.append((handle, map_location, weights_only))
         return records.payload
     torch.load = load
 

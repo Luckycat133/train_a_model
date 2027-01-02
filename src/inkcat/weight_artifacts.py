@@ -302,14 +302,11 @@ def verify_fp16_sidecar(weights: Path | str, config: Path | str) -> dict:
     cfg = ArtifactSnapshot(config)
     if cfg.info.st_size > 1024 * 1024:
         raise ValueError("FP16 config sidecar is unexpectedly large")
-    with cfg.path.open("rb") as handle:
-        cfg.check(os.fstat(handle.fileno()))
+    with cfg.open() as handle:
         try:
             payload = parse_strict_json(handle.read(1024 * 1024 + 1).decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
             raise ValueError(f"invalid FP16 config sidecar: {exc}") from exc
-        cfg.check(os.fstat(handle.fileno()))
-    cfg.check()
     if (not isinstance(payload, dict) or payload.get("schema_version") != FP16_SIDECAR_SCHEMA
             or payload.get("dtype") != "float16"):
         raise ValueError("config is not a bound FP16 export sidecar")

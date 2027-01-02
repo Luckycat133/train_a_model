@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -152,8 +153,12 @@ def checkpoint_io(monkeypatch, tmp_path):
 
     (tmp_path / "checkpoint_step_000003.pt").write_bytes(b"published")
 
-    def load(path, *, map_location, weights_only):
-        record.loads.append((path, map_location, weights_only))
+    def load(handle, *, map_location, weights_only, mmap):
+        assert mmap is False and handle.tell() == 0
+        checkpoint = tmp_path / "checkpoint_step_000003.pt"
+        assert os.path.samestat(os.fstat(handle.fileno()), checkpoint.stat())
+        assert handle.read() == checkpoint.read_bytes()
+        record.loads.append((handle, map_location, weights_only))
         return deepcopy(record.payload)
 
     def save(payload, handle):
@@ -353,8 +358,9 @@ def session_io(monkeypatch, tmp_path):
     ckpts, status = tmp_path / "ckpts", tmp_path / "status.json"
     spec = MODEL_PRESETS["inkcat-0.2-t4-500m"]
 
-    def load(path, *, map_location, weights_only):
-        assert map_location == "cpu" and weights_only is True
+    def load(handle, *, map_location, weights_only, mmap):
+        assert map_location == "cpu" and weights_only is True and mmap is False
+        assert handle.tell() == 0 and handle.read(1)
         payload = deepcopy(records.loaded)
         meta = payload["meta"]
         ledger = meta.get("progress_ledger")

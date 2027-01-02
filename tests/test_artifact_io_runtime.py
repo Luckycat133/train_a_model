@@ -1,6 +1,7 @@
 """Pure serializer boundary regression: no unsafe legacy fallback on new Torch."""
 from __future__ import annotations
 
+import mmap
 import os
 import pickle
 from types import SimpleNamespace
@@ -22,19 +23,30 @@ LEGACY_REFUSAL = (
     (b"PK\x03\x04", LEGACY_REFUSAL, pickle.UnpicklingError),
     (b"legacy", "Unsupported global in weights-only payload", pickle.UnpicklingError),
 ])
-def test_format_refusal_is_narrow_and_never_retries(tmp_path, magic, reason, expected):
+def test_format_refusal_is_narrow_and_never_retries(tmp_path, magic, reason, expected, private_mmap_expected):
     source = tmp_path / "checkpoint.pt"
     source.write_bytes(magic + b"fixture")
     calls = []
-    def load(path, **kwargs):
-        calls.append((path, kwargs))
+    def load(reference, **kwargs):
+        calls.append(kwargs)
+        if kwargs["mmap"]:
+            assert reference != source and str(reference).startswith("/proc/self/fd/")
+            assert os.path.samestat(reference.stat(), source.stat())
+            assert reference.read_bytes() == magic + b"fixture"
+        else:
+            assert os.path.samestat(os.fstat(reference.fileno()), source.stat())
+            assert reference.tell() == 0
+            assert reference.read() == magic + b"fixture"
         raise pickle.UnpicklingError(reason)
-    runtime = SimpleNamespace(load=load, __version__="2.16.0+cpu")
+    runtime = SimpleNamespace(
+        load=load, __version__="2.16.0+cpu",
+        serialization=SimpleNamespace(get_default_mmap_options=lambda: getattr(mmap, "MAP_PRIVATE", 2)),
+    )
     with pytest.raises(expected) as caught:
         read_torch_artifact(source, runtime)
     assert len(calls) == 1
-    assert calls[0] == (source, {"map_location": "cpu", "weights_only": True,
-                                 **({"mmap": True} if magic.startswith(b"PK") else {})})
+    assert calls[0] == {"map_location": "cpu", "weights_only": True,
+                        "mmap": magic.startswith(b"PK") and private_mmap_expected}
     if expected is LegacyCheckpointFormatError:
         assert "PyTorch 2.16.0+cpu" in str(caught.value)
         assert "standard ZIP-format torch.save" in str(caught.value)

@@ -3,57 +3,54 @@ from __future__ import annotations
 
 import hashlib
 import mmap
-import os
 import pickle
-import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-
-def file_signature(info):
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+from .source_io import FileSnapshot
 
 
-class ArtifactSnapshot:
-    """Check a single regular artifact identity before/after reads and publication."""
+file_signature = FileSnapshot.signature
+
+
+class ArtifactSnapshot(FileSnapshot):
+    """Nonempty regular artifact; all byte reads use a checked descriptor."""
+
     def __init__(self, path: Path | str, *, reject_symlink: bool = False):
-        self.path = Path(path)
-        self.reject_symlink = reject_symlink
-        if reject_symlink and self.path.is_symlink():
-            raise ValueError(f"refusing symlink artifact: {self.path}")
-        self.info = self.path.stat()
-        if not stat.S_ISREG(self.info.st_mode) or self.info.st_size <= 0:
-            raise ValueError(f"{self.path}: checkpoint must be a nonempty regular file")
-
-    def check(self, info=None) -> None:
-        if self.reject_symlink and self.path.is_symlink():
-            raise ValueError(f"{self.path}: checkpoint changed to a symlink")
-        try:
-            current = self.path.stat() if info is None else info
-        except FileNotFoundError as exc:
-            raise ValueError(f"{self.path}: checkpoint changed or disappeared") from exc
-        if file_signature(current) != file_signature(self.info):
-            raise ValueError(f"{self.path}: checkpoint changed after opening the snapshot")
+        super().__init__(path, subject="checkpoint", reject_symlink=reject_symlink,
+                         require_nonempty=True)
 
     def zip_serialized(self) -> bool:
-        self.check()
-        with self.path.open("rb") as handle:
-            self.check(os.fstat(handle.fileno()))
-            magic = handle.read(4)
-            self.check(os.fstat(handle.fileno()))
-        self.check()
-        return magic == b"PK\x03\x04"
+        with self.open() as handle:
+            return handle.read(4) == b"PK\x03\x04"
 
     def sha256(self) -> str:
         digest = hashlib.sha256()
-        self.check()
-        with self.path.open("rb") as handle:
-            self.check(os.fstat(handle.fileno()))
+        with self.open() as handle:
             for block in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(block)
-            self.check(os.fstat(handle.fileno()))
-        self.check()
         return digest.hexdigest()
+
+
+def _pinned_mmap_path(handle, snapshot: ArtifactSnapshot):
+    """Return a Linux proc-fd pathname backed by the still-open descriptor.
+
+    Public torch.load mmap requires a path and opens it again for tensor
+    storage after opening the ZIP reader. Passing the caller's path would
+    reintroduce the pathname race. A live Linux proc-fd alias pins the inode;
+    don't assume equivalent pathname semantics elsewhere or without procfs.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    alias = Path("/proc/self/fd") / str(handle.fileno())
+    try:
+        info = alias.stat()
+    except OSError:
+        return None
+    if file_signature(info) != file_signature(snapshot.info):
+        return None
+    return alias
 
 
 @dataclass
@@ -73,42 +70,47 @@ class LegacyCheckpointFormatError(ValueError):
 def read_torch_artifact(path, torch_module, *, reject_symlink=False) -> TorchArtifact:
     """Open a stable regular file with weights-only CPU deserialization.
 
-    ZIP tensors use private mmap under the ordinary Torch default, so invalid
-    metadata can be rejected without eagerly allocating all tensor storage.
-    If the caller deliberately configured MAP_SHARED, use a safe eager read
-    rather than allowing restored CPU optimizer tensors to modify the file.
+    ZIP tensors use private mmap through a checked Linux proc-fd alias when
+    available, so invalid metadata can be rejected without eagerly allocating
+    all tensor storage. Otherwise (including caller-configured MAP_SHARED)
+    explicitly use safe eager reads on the checked file object, not its path.
+    Caller-global Torch mapping settings must remain stable during a read.
     Pre-ZIP files remain readable only where the installed weights-only
     loader supports them. New Torch releases may reject the legacy container;
     report that explicit format refusal without unsafe pickle fallback.
     """
     snapshot = ArtifactSnapshot(path, reject_symlink=reject_symlink)
-    options = {"map_location": "cpu", "weights_only": True}
-    is_zip = snapshot.zip_serialized()
-    mapped = is_zip
-    serialization = getattr(torch_module, "serialization", None)
-    get_flags = getattr(serialization, "get_default_mmap_options", None)
-    if mapped and callable(get_flags) and get_flags() != getattr(mmap, "MAP_PRIVATE", 2):
-        mapped = False
-    if mapped:
-        options["mmap"] = True
-    try:
-        payload = torch_module.load(snapshot.path, **options)
-    except pickle.UnpicklingError as exc:
-        snapshot.check()
-        # Runtime capability rather than a version guess: newer Torch rejects
-        # non-ZIP at the safe loader boundary; do not mislabel bad pickle
-        # globals/corruption (or an actual ZIP failure) as this format change.
-        message = str(exc).lower()
-        if (not is_zip and "cannot use" in message and "weights_only=true" in message
-                and "not in the zipfile format" in message):
-            version = getattr(torch_module, "__version__", "unknown")
-            raise LegacyCheckpointFormatError(
-                f"{snapshot.path}: PyTorch {version} does not support legacy non-ZIP checkpoints "
-                "with weights_only=True. Provide a standard ZIP-format torch.save checkpoint. "
-                "Inkcat will not retry with unsafe pickle deserialization."
-            ) from None
-        raise
-    snapshot.check()
+    with snapshot.open() as handle:
+        is_zip = handle.read(4) == b"PK\x03\x04"
+        handle.seek(0)
+        serialization = getattr(torch_module, "serialization", None)
+        get_flags = getattr(serialization, "get_default_mmap_options", None)
+        private_flag = getattr(mmap, "MAP_PRIVATE", 2)
+        # Only map through a stable descriptor alias and with a verified
+        # private policy. Explicit False is necessary: Torch's ambient
+        # config.load.mmap can otherwise re-enable even a shared mapping.
+        mmap_path = None
+        if is_zip and callable(get_flags) and get_flags() == private_flag:
+            mmap_path = _pinned_mmap_path(handle, snapshot)
+        mapped = mmap_path is not None
+        reference = mmap_path if mapped else handle
+        try:
+            payload = torch_module.load(reference, map_location="cpu", weights_only=True, mmap=mapped)
+        except pickle.UnpicklingError as exc:
+            # Runtime capability rather than a version guess. The checked
+            # descriptor context also rechecks identity on every exception.
+            message = str(exc).lower()
+            if (not is_zip and "cannot use" in message and "weights_only=true" in message
+                    and "not in the zipfile format" in message):
+                version = getattr(torch_module, "__version__", "unknown")
+                raise LegacyCheckpointFormatError(
+                    f"{snapshot.path}: PyTorch {version} does not support legacy non-ZIP checkpoints "
+                    "with weights_only=True. Provide a standard ZIP-format torch.save checkpoint. "
+                    "Inkcat will not retry with unsafe pickle deserialization."
+                ) from None
+            raise
+        if mapped and get_flags() != private_flag:
+            raise ValueError(f"{snapshot.path}: Torch mmap options changed during artifact read")
     return TorchArtifact(snapshot, payload, mapped)
 
 

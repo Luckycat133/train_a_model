@@ -20,7 +20,8 @@ class FileSnapshot:
     """
 
     def __init__(self, path: Path | str, *, subject: str = "training data",
-                 reject_symlink: bool = False, changed_message: str | None = None):
+                 reject_symlink: bool = False, changed_message: str | None = None,
+                 require_nonempty: bool = False):
         self.path = Path(path)
         self.subject = subject
         self.reject_symlink = reject_symlink
@@ -28,8 +29,9 @@ class FileSnapshot:
         self.info = self.path.lstat() if reject_symlink else self.path.stat()
         if reject_symlink and stat.S_ISLNK(self.info.st_mode):
             raise ValueError(f"{self.path}: refusing symlink {subject}")
-        if not stat.S_ISREG(self.info.st_mode):
-            raise ValueError(f"{self.path}: {subject} must be a regular file")
+        if not stat.S_ISREG(self.info.st_mode) or (require_nonempty and self.info.st_size <= 0):
+            requirement = "nonempty regular file" if require_nonempty else "regular file"
+            raise ValueError(f"{self.path}: {subject} must be a {requirement}")
 
     @staticmethod
     def signature(info):

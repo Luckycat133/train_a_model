@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .checkpoints import validate_step
-from .weight_artifacts import ArtifactSnapshot
+from .artifact_io import ArtifactSnapshot
 
 from .config import (
     HardwareProfile,

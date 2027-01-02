@@ -27,3 +27,9 @@ def legacy_safe_load_supported():
             return False
         return True
     return probe
+
+
+@pytest.fixture
+def private_mmap_expected():
+    """The live CPU CI target has Linux proc-fd mapping; others use eager."""
+    return sys.platform.startswith("linux") and Path("/proc/self/fd").is_dir()

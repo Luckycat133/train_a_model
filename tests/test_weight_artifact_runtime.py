@@ -143,7 +143,7 @@ def test_raw_and_legacy_wrapped_weights_remain_supported(artifact, legacy_safe_l
     InkcatForCausalLM(SPEC).load_state_dict(exported["model_state_dict"], strict=True)
 
 
-def test_zip_checkpoint_uses_mmap_and_strict_safe_loader(artifact, monkeypatch):
+def test_zip_checkpoint_uses_mmap_and_strict_safe_loader(artifact, monkeypatch, private_mmap_expected):
     source, out, cfg, _, _ = artifact
     original = torch.load
     seen = []
@@ -152,7 +152,7 @@ def test_zip_checkpoint_uses_mmap_and_strict_safe_loader(artifact, monkeypatch):
         return original(*args, **kwargs)
     monkeypatch.setattr(torch, "load", load)
     _export(source, out, cfg)
-    assert seen == [{"map_location": "cpu", "weights_only": True, "mmap": True}]
+    assert seen == [{"map_location": "cpu", "weights_only": True, "mmap": private_mmap_expected}]
 
 
 def test_export_detects_source_replacement_before_publication(artifact, monkeypatch):
