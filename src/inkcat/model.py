@@ -27,6 +27,7 @@ except Exception:  # torch not installed
 _TORCH_MODULE = nn.Module if _HAS_TORCH else object  # type: ignore[assignment]
 _NO_GRAD = torch.no_grad if _HAS_TORCH else lambda func: func  # type: ignore[assignment]
 
+from .checkpoints import validate_model_state
 from .config import ModelSpec
 from .device_runtime import autocast_context
 from .evaluation import validate_generation_options
@@ -44,16 +45,16 @@ from .kernels import (
 class InkcatBlock(_TORCH_MODULE):
     """Pre-RMSNorm Transformer block: attention + residual, MLP + residual."""
 
-    def __init__(self, spec: ModelSpec, layer_idx: int, *, _rotary=None) -> None:
+    def __init__(self, spec: ModelSpec, layer_idx: int, *, _rotary=None, device=None, dtype=None) -> None:
         super().__init__()
         self.layer_idx = layer_idx
-        self.input_layernorm = FusedRMSNorm(spec.hidden_size, eps=1e-6)
+        self.input_layernorm = FusedRMSNorm(spec.hidden_size, eps=1e-6, device=device, dtype=dtype)
         self.self_attn = FusedGQAAttention(
             spec.hidden_size, spec.num_attention_heads, spec.num_key_value_heads,
-            max_seq_len=spec.max_position_embeddings, _rotary=_rotary,
+            max_seq_len=spec.max_position_embeddings, _rotary=_rotary, device=device, dtype=dtype,
         )
-        self.post_attention_layernorm = FusedRMSNorm(spec.hidden_size, eps=1e-6)
-        self.mlp = FusedSwiGLU(spec.hidden_size, spec.intermediate_size)
+        self.post_attention_layernorm = FusedRMSNorm(spec.hidden_size, eps=1e-6, device=device, dtype=dtype)
+        self.mlp = FusedSwiGLU(spec.hidden_size, spec.intermediate_size, device=device, dtype=dtype)
 
     def forward(self, hidden_states, causal: bool = True, past_key_values=None, use_cache: bool = False,
                 *, _generation_cache=None):
@@ -80,7 +81,7 @@ class InkcatForCausalLM(_TORCH_MODULE):
     KV-cached decoding, and lossless sequence-chunked cross-entropy.
     """
 
-    def __init__(self, spec: ModelSpec) -> None:
+    def __init__(self, spec: ModelSpec, *, device=None, dtype=None, _initialize=True) -> None:
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for InkcatForCausalLM")
         super().__init__()
@@ -94,23 +95,60 @@ class InkcatForCausalLM(_TORCH_MODULE):
         if (spec.hidden_size // spec.num_attention_heads) % 2:
             raise ValueError("model head dimension must be even for RoPE")
         self.spec = spec
-        self.embed_tokens = nn.Embedding(spec.vocab_size, spec.hidden_size)
+        self.embed_tokens = nn.Embedding(spec.vocab_size, spec.hidden_size, device=device, dtype=dtype)
         # All native layers use the same absolute positions and dimensions.
         # One per-model provider avoids duplicating the CPU angle master and
         # its active device/dtype pair; no global cache or checkpoint tensors.
         rotary = RotaryEmbedding(spec.hidden_size // spec.num_attention_heads,
                                   max_seq_len=spec.max_position_embeddings)
         self.layers = nn.ModuleList(
-            InkcatBlock(spec, i, _rotary=rotary) for i in range(spec.num_layers)
+            InkcatBlock(spec, i, _rotary=rotary, device=device, dtype=dtype) for i in range(spec.num_layers)
         )
-        self.norm = FusedRMSNorm(spec.hidden_size, eps=1e-6)
+        self.norm = FusedRMSNorm(spec.hidden_size, eps=1e-6, device=device, dtype=dtype)
         if spec.tie_word_embeddings:
             self.lm_head = None
         else:
-            self.lm_head = nn.Linear(spec.hidden_size, spec.vocab_size, bias=False)
+            self.lm_head = nn.Linear(spec.hidden_size, spec.vocab_size, bias=False, device=device, dtype=dtype)
         self.gradient_checkpointing = False
-        if _HAS_TORCH:
+        self._runtime_weights_pending = not _initialize
+        if _initialize:
             self._init_weights()
+
+    @classmethod
+    def _for_runtime(cls, spec: ModelSpec, device, *, checkpoint_layout=False):
+        """Use the FP32 storage promised by active Inkcat runners.
+
+        CPU/CUDA checkpoint-only creation allocates metadata first, then
+        empty target storage. The next operation must be a complete copy,
+        not inference, an optimizer update or checkpoint publication.
+        Ordinary fresh construction retains the historical CPU RNG draws.
+        """
+        with torch.inference_mode(False):
+            if checkpoint_layout and torch.device(device).type in ("cpu", "cuda"):
+                model = cls(spec, device="meta", dtype=torch.float32, _initialize=False)
+                return model.to_empty(device=device)
+            # Preserve the existing initialized CPU -> device route for
+            # fresh/legacy RNG and backends not covered by the layout path.
+            return cls(spec, device="cpu", dtype=torch.float32).to(device)
+
+    def _require_runtime_weights(self) -> None:
+        if getattr(self, "_runtime_weights_pending", False):
+            raise RuntimeError("checkpoint model requires a complete copy of weights before use")
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        pending = getattr(self, "_runtime_weights_pending", False)
+        if pending:
+            if strict is not True or assign is not False:
+                raise ValueError("checkpoint layout requires strict copying of all weights (assign=False)")
+            # Check coverage before the first write. Preserve parameter
+            # identities already captured by an optimizer.
+            validate_model_state(state_dict, self.state_dict())
+        result = super().load_state_dict(state_dict, strict=strict, assign=assign)
+        if pending:
+            if result.missing_keys or result.unexpected_keys:
+                raise ValueError("checkpoint layout did not receive all required weights")
+            self._runtime_weights_pending = False
+        return result
 
     def _init_weights(self) -> None:
         """Initialize embeddings and linear projections with N(0, 0.02), zero any
@@ -188,6 +226,7 @@ class InkcatForCausalLM(_TORCH_MODULE):
         """
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for InkcatForCausalLM")
+        self._require_runtime_weights()
         self._validate_input_ids(input_ids)
         if type(logits_to_keep) is not int or not 0 <= logits_to_keep <= input_ids.shape[1]:
             raise ValueError("logits_to_keep must be an integer from zero to input sequence length")
@@ -280,6 +319,7 @@ class InkcatForCausalLM(_TORCH_MODULE):
         """KV-cached generation; rectangular batches fill finished rows with EOS."""
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for InkcatForCausalLM.generate")
+        self._require_runtime_weights()
         if type(max_new_tokens) is not int or max_new_tokens < 0:
             raise ValueError("max_new_tokens must be a non-negative integer")
         temperature = 1.0 if temperature is None else temperature

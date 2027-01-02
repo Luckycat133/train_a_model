@@ -31,7 +31,6 @@ except Exception:  # torch not installed
     _HAS_TORCH = False
 
 from .chat_template import CONTROL_TOKEN_RE, Message, render_conversation
-from .checkpoints import validate_model_state
 from .config import MODEL_PRESETS, ModelSpec
 from .device_runtime import (
     autocast_context,
@@ -46,6 +45,7 @@ from .evaluation import (
     generated_suffix,
     validate_generation_options,
 )
+from .model_loading import build_runtime_model, install_validated_weights
 from .randomness import (
     SAMPLING_SEED_BASIS,
     derive_seed,
@@ -452,13 +452,11 @@ class ClassicalChatEngine:
         validate_weight_tensors(artifact.state, torch)
         tokenizer_verified = verify_tokenizer_hash(artifact.tokenizer_sha256, tokenizer_hash)
 
-        # Random CPU initialization is overwritten by checkpoint weights; it
-        # must not consume the embedding caller's global Python/CPU RNG.
+        # The native checkpoint layout need not draw overwritten weights.
+        # Keep the RNG scope for fallback factories/backends and caller isolation.
         with _CHAT_NUMERIC_LOCK, seeded_rng_scope(torch, "cpu", 0):
-            model = InkcatForCausalLM(spec).to(resolved_device)
-            validate_model_state(artifact.state, model.state_dict())
-            model.load_state_dict(artifact.state, strict=True)
-            artifact.check()
+            model = build_runtime_model(InkcatForCausalLM, spec, resolved_device, checkpoint_layout=True)
+            install_validated_weights(artifact, model, torch)
         artifact.state = {}  # release mapped source tensors after load_state_dict copy
         model.eval()
 

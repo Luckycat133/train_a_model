@@ -85,12 +85,12 @@ class FusedRMSNorm(_TORCH_MODULE):
     """RMSNorm using ``torch.nn.functional.rms_norm`` (PyTorch >= 2.4) with an
     FP32-upcast fast path on older releases."""
 
-    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+    def __init__(self, dim: int, eps: float = 1e-6, *, device=None, dtype=None) -> None:
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for FusedRMSNorm")
         super().__init__()
         self.eps = float(eps)
-        self.weight = nn.Parameter(torch.ones(dim))
+        self.weight = nn.Parameter(torch.ones(dim, device=device, dtype=dtype))
 
     def forward(self, hidden_states):
         if not _HAS_TORCH:
@@ -248,12 +248,12 @@ class FusedSwiGLU(_TORCH_MODULE):
     Higher Tensor Core occupancy on Turing ``sm_75`` vs three separate GEMMs.
     """
 
-    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+    def __init__(self, hidden_size: int, intermediate_size: int, *, device=None, dtype=None) -> None:
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for FusedSwiGLU")
         super().__init__()
-        self.w_gate_up = nn.Linear(hidden_size, 2 * intermediate_size, bias=False)
-        self.w_down = nn.Linear(intermediate_size, hidden_size, bias=False)
+        self.w_gate_up = nn.Linear(hidden_size, 2 * intermediate_size, bias=False, device=device, dtype=dtype)
+        self.w_down = nn.Linear(intermediate_size, hidden_size, bias=False, device=device, dtype=dtype)
 
     def forward(self, hidden_states):
         if not _HAS_TORCH:
@@ -375,7 +375,7 @@ class FusedGQAAttention(_TORCH_MODULE):
     """
 
     def __init__(self, hidden_size: int, num_heads: int, num_kv_heads: int, dropout: float = 0.0,
-                 *, max_seq_len: int = 4096, _rotary=None) -> None:
+                 *, max_seq_len: int = 4096, _rotary=None, device=None, dtype=None) -> None:
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for FusedGQAAttention")
         super().__init__()
@@ -395,9 +395,9 @@ class FusedGQAAttention(_TORCH_MODULE):
             raise ValueError("attention dropout must be finite and in [0, 1]")
         self.dropout = float(dropout)
         self.w_qkv = nn.Linear(
-            hidden_size, (num_heads + 2 * num_kv_heads) * self.head_dim, bias=False
+            hidden_size, (num_heads + 2 * num_kv_heads) * self.head_dim, bias=False, device=device, dtype=dtype
         )
-        self.o_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.o_proj = nn.Linear(hidden_size, hidden_size, bias=False, device=device, dtype=dtype)
         if _rotary is not None and (
             not isinstance(_rotary, RotaryEmbedding) or _rotary.head_dim != self.head_dim
             or _rotary.max_seq_len != max_seq_len

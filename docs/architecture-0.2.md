@@ -51,6 +51,13 @@
 - 新 checkpoint `progress_ledger` 绑定本会话起点的 step/cursor/targets 及 micro_batch/grad_accum；保存和续训均核对 segment 的实际成功更新数、cursor 与按原数据预期的 target 增量，shifted_targets 口径还核对累计计数，checkpoint metadata 中 ledger 批次参数须与原 saved update settings 一致。下次会话允许改变批次参数并建立新 segment；旧有可靠 fingerprint 的 shifted 数据仍可核对 target，其他合法旧 checkpoint 明示 `legacy_cursor_only`，不能核对的历史计数保留标记 legacy 混合口径，而不是静默重算。`outcome` 分别标记 `target_completed`、`already_at_target` 与 `no_updates_requested`。
 - 同主机使用本地临时目录 OS advisory lock（实际 Linux 独立进程回归）同时锁 checkpoint 目录及 status canonical path，异常退出释放，不在 Drive 留持久锁标记。检测到新步已有 checkpoint 时拒绝覆写，锁冲突不会覆盖其他会话状态。它不能协调不同 Colab VM 或不遵守锁的外部写者；共享 Drive 必须由用户安排唯一 writer，不能当成分布式事务。
 
+### Native 模型物化与权重安装（`model_loading.py`）
+
+- 现役 pretrain/SFT/benchmark/chat/eval 统一显式 FP32 参数 storage 和 CPU fresh 构造，不依赖调用者的全局 default_dtype/device 或将 FP16 AMP 误用于持久权重；直接 `InkcatForCausalLM(spec)` 仍保留调用者默认 dtype/device，新增可选显式 device/dtype。旧 ambient FP16 路径会把经 FP32 有限值预检的 100,000 权重复制成 Inf，ambient FP64 会误报持久 FP32；两种实际错误现均消除。
+- CPU/CUDA 推理和已有完整合法 RNG 的 AdamW/SGD/Adafactor runner 续训先建立同一 decoder 命名/尺寸的 meta 参数布局，再由公开 `Module.to_empty` 一次分配目标 storage；RoPE CPU master 仍为真实 FP32，不进入 checkpoint。Torch 模块默认 reset 仅在 meta 上构建布局，不产生实际随机权重；不运行第二次 decoder 随机初始化。目标参数身份在优化器构建前确定，严格逐键 copy（不使用 assign=True）写入自有 storage；中途失败仍禁止 forward/generate 或通过 trainer 训练、保存，恢复成功后原 optimizer 参数绑定不变。完整续训继续由 trainer 同一 artifact 预检/应用模型、优化器、scaler 与 saved RNG；部分应用失败阻断规则不变。
+- fresh、weights-only 初始化和无 RNG 的旧续训保留真实 CPU 种子初始化；这样不改变历史 seed 消耗和旧 checkpoint 的随机性限制。weights-only 先在 CPU 安装已验证权重再移动目标设备，避免将将被覆盖的随机参数先送往设备；安装前后/移动后复核 artifact 身份。未知替代 factory 保留原构造协议，实际非 FP32 目标再检查目标 dtype 有限范围；MPS 与未实测的可选 8-bit 构造路径保留初始化型路线（不声称其 meta/硬件验证）。
+- 双版真实 tiny CPU 3,376 参数模型，加载时被覆盖的实际随机初始化元素 7,424→0（累计初始化调用写入量，不是参数数或进程 RSS）；fresh 权重及 CPU RNG 哈希与原基线精确一致，两个训练阶段完整续跑同 uninterrupted 权重与 RNG。未测真实 T4/MPS 速度、主机或设备峰值，planner 张量预算口径不改。
+
 ### 完整续训 artifact IO 与预检（`artifact_io.py`）
 
 - 全量训练续跑、权重读取共用源文件 regular/nonempty、ZIP magic、inode/size/mtime/ctime 快照和 CPU `weights_only=True` 反序列化；直接 trainer API 明确拒绝关闭 weights-only。标准 ZIP 在 Linux proc-fd 路径可核对且 Torch 明示 private policy 时 private mmap，不为拒绝无效 metadata 而预先复制全部权重/optimizer；同一 nonblocking regular descriptor 读取 magic，固定已打开 inode 后由 Torch 读取 ZIP metadata 与再次打开 tensor storage，避免原路径二次 open/mmap 时混入替换文件。旧非 ZIP 仅在当前安全 loader 支持时 eager；PyTorch 2.16 的 weights-only 非 ZIP 拒绝转为明确格式错误，提示标准 ZIP checkpoint、不重试不安全 pickle。仅识别该明确格式拒绝，不吞掉损坏或不支持 pickle global 的异常。无固定 descriptor 路径能力（含非 Linux）或共享/未知映射策略时，显式 `mmap=False` 从已检查的 file object eager 读取，即使 ambient `config.load.mmap=True` 亦不发生共享映射；保留单次安全反序列化及调用者全局配置。读取前后均复核路径与 descriptor，任意 loader 异常亦检查身份。观察到 private policy 在读取中改变时拒绝，不保证并发改全局设置并复原的安全；调用者不得并发更改。新状态/返回 `checkpoint_read_basis=private_mmap/eager_cpu`，fresh 时为 null。

@@ -296,6 +296,9 @@ class T4Trainer:
             raise RuntimeError("checkpoint restore failed; reload a valid checkpoint before training")
         if self._training_step_failed:
             raise RuntimeError("training step failed; reload a valid checkpoint before continuing or saving")
+        require_weights = getattr(getattr(self, "model", None), "_require_runtime_weights", None)
+        if callable(require_weights):
+            require_weights()
 
     def train_step(self, batch: dict, *, flush: bool = False) -> dict:
         """Accumulate a true supervised-token mean; flush the final short window if requested."""

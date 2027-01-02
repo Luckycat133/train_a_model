@@ -41,7 +41,7 @@ from .artifact_io import read_torch_artifact
 from .chat_cli import add_chat_arguments, run_chat
 from .chat_template import CONTROL_TOKEN_RE, Message, render_conversation
 from .checkpoints import (
-    checkpoint_candidates, checkpoint_filename_step, resume_progress, validate_model_state,
+    checkpoint_candidates, checkpoint_filename_step, resume_progress,
     validate_model_state_shapes, validate_training_header,
 )
 from .config import ModelSpec, MODEL_PRESETS, SUPPORTED_OPTIMIZERS, decoder_parameter_shapes
@@ -53,6 +53,7 @@ from .evaluation import (
     validation_metrics,
 )
 from .kernels import build_t4_optimizer
+from .model_loading import build_runtime_model, can_skip_resume_initialization, install_validated_weights
 from .trainer_t4 import (
     ChatSFTBatchCollator,
     T4TrainConfig,
@@ -477,7 +478,7 @@ def _benchmark_one(
     baseline_vram = torch.cuda.memory_allocated(device) / (1024 ** 2) if cuda else 0.0
     progress["baseline_vram_mb"] = round(baseline_vram, 2)
     with seeded_rng_scope(torch, device, 137):
-        model = InkcatForCausalLM(spec).to(device)
+        model = build_runtime_model(InkcatForCausalLM, spec, device)
         param_count = sum(p.numel() for p in model.parameters())
         progress["param_count"] = int(param_count)
         optimizer = build_t4_optimizer(
@@ -955,10 +956,15 @@ def run_pretrain(
             checkpoint_dir.mkdir(parents=True, exist_ok=True)
             status_file.parent.mkdir(parents=True, exist_ok=True)
             setup["phase"] = "model_initialization"
-            model = InkcatForCausalLM(spec).to(device)  # _init_weights ran in __init__
+            model = build_runtime_model(
+                InkcatForCausalLM, spec, "cpu" if init_artifact is not None else device,
+                checkpoint_layout=can_skip_resume_initialization(resume_artifact, optimizer),
+            )
             if init_artifact is not None:
-                validate_model_state(init_artifact.state, model.state_dict())
-                model.load_state_dict(init_artifact.state, strict=True)
+                # Keep historical seeded CPU initialization, but transfer only
+                # the installed checkpoint weights to the selected device.
+                install_validated_weights(init_artifact, model, torch)
+                model = model.to(device)
                 init_artifact.check()
                 del init_artifact
             setup["phase"] = "optimizer_initialization"
@@ -1390,10 +1396,13 @@ def run_sft(
                     init_checkpoint, spec, tokenizer_hash=resume_context["tokenizer_sha256"],
                 )
             setup["phase"] = "model_initialization"
-            model = InkcatForCausalLM(spec).to(device)
+            model = build_runtime_model(
+                InkcatForCausalLM, spec, "cpu" if artifact is not None else device,
+                checkpoint_layout=can_skip_resume_initialization(resume_artifact, optimizer),
+            )
             if artifact is not None:
-                validate_model_state(artifact.state, model.state_dict())
-                model.load_state_dict(artifact.state, strict=True)
+                install_validated_weights(artifact, model, torch)
+                model = model.to(device)
                 artifact.check()
                 del artifact
             setup["phase"] = "optimizer_initialization"
@@ -1744,10 +1753,8 @@ def run_eval_chat(
     tokenizer_hash = tokenizer_data_report(tokenizer)["tokenizer_sha256"]
     tokenizer_verified = verify_tokenizer_hash(artifact.tokenizer_sha256, tokenizer_hash)
     with seeded_rng_scope(torch, resolved_device, seed):
-        model = InkcatForCausalLM(spec).to(resolved_device)
-        validate_model_state(artifact.state, model.state_dict())
-        model.load_state_dict(artifact.state, strict=True)
-        artifact.check()
+        model = build_runtime_model(InkcatForCausalLM, spec, resolved_device, checkpoint_layout=True)
+        install_validated_weights(artifact, model, torch)
         artifact.state = {}  # load_state_dict copied the values; do not retain mapped source tensors
         model.eval()
 
