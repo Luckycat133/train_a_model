@@ -26,6 +26,7 @@ from .chat_template import CONTROL_TOKEN_RE, Message
 from .checkpoints import CHECKPOINT_SCHEMA, optimizer_parameter_names, validate_step, validate_training_payload
 from .config import MODEL_PRESETS, SUPPORTED_OPTIMIZERS, ModelSpec, model_spec_payload
 from .kernels import MemoryEfficientAdafactor, build_t4_optimizer
+from .gradient_runtime import normalize_and_clip_gradients
 from .optimizer_state import (live_parameter_layout, validate_finite_tensor,
                               validate_optimizer_snapshot, validate_scaler_scale, validate_scaler_state)
 from .training_data import encode_final_reply, encode_multi_turn_chat
@@ -392,17 +393,18 @@ class T4Trainer:
                 if self.scaler is not None:
                     scale_before = validate_scaler_scale(self.scaler.get_scale())
                     self.scaler.unscale_(self.optimizer)
-                with torch.no_grad():
-                    for param in params:
-                        param.grad.mul_(self._loss_normalizer / window_tokens)
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(params, config.max_grad_norm))
-                if not math.isfinite(grad_norm):
+                finite = normalize_and_clip_gradients(
+                    params, self._loss_normalizer / window_tokens, config.max_grad_norm, torch,
+                )
+                if not finite:
                     if self.scaler is None:
-                        raise RuntimeError("non-finite gradient norm before optimizer update")
-                    # unscale_ has already recorded non-finite gradients for
-                    # GradScaler. Update its scale without calling optimizer.step.
+                        raise RuntimeError("non-finite gradient before optimizer update")
+                    # Only genuine nonfinite gradients take this route.
+                    # unscale_ must have recorded them and update() must
+                    # actually reduce scale for a retry to make progress.
                     self.scaler.update()
-                    validate_scaler_scale(self.scaler.get_scale())
+                    if validate_scaler_scale(self.scaler.get_scale()) >= scale_before:
+                        raise RuntimeError("AMP overflow did not reduce the loss scale")
                     skip_reason = "amp_overflow"
                 elif self.scaler is not None:
                     self.scaler.step(self.optimizer)

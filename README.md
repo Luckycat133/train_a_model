@@ -123,6 +123,8 @@ CPU 合成 B=2、shifted 长度 16、词表 41 的样本中，实际投影从 32
 
 ## 随机数与续训复现
 
+训练边界按实际 shifted targets 归一化并裁剪梯度。普通 dense 梯度保留原乘法与 Torch native clip 顺序；有限大梯度的 native L2 溢出、target factor 放大越界或标量系数下溢时，改用有界 FP64 chunk 的缩放范数直接生成可表示的 clipped gradient，而不是误报 AMP overflow 或将可恢复梯度抹零。真实非有限梯度仍在 AMP 下缩减 loss scale、原窗口 RNG 回放；若溢出未实际降低 scale，明确失败并阻断训练/保存。双版 tiny CPU 验证，稀有 fallback 非生产 T4 性能实测。
+
 新完整检查点保存 Python、Torch CPU 与所选 CUDA 设备的 RNG 状态，以及学习率/梯度累积/窗口/梯度检查点等更新配置。合法旧 checkpoint 无 RNG 时仍可恢复，但明确报告 `rng_resume_basis=legacy_rng_unavailable`；跨设备或 Torch 版本变化同样提示限制，修改训练参数时列出 `resume_settings_changes` 而不擅自阻断合理续跑。AMP 溢出重放窗口时恢复该窗口的 RNG，保持同批随机掩码/抽样；状态记录 `session_rng_replayed_windows`。训练样本按种子、阶段、步数与 prompt 派生独立采样 seed；评估按种子、类别与 prompt 派生，固定面板换序不改变同一提示的抽样流。`sampling_seed_hex` 给出精确可复制的 64 位种子。训练、评估及 benchmark 退出时恢复调用方 Python 与 Torch CPU/所选 CUDA RNG，不重新 seed 其他 GPU。仅验证这些 RNG 和更新配置契约，不承诺任意硬件、Torch 版本、并发线程或外部 NumPy/私有生成器的位级复现。
 
 ## 权重产物导出与核验

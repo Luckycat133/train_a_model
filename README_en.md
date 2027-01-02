@@ -94,6 +94,8 @@ Known AdamW, SGD and Adafactor checkpoint states validate initialized moment val
 
 ## Randomness and session continuation
 
+At the update boundary, ordinary dense gradients retain the original target normalization then native Torch clipping order. If a finite L2 norm overflows, the target normalization would overflow, or a scalar coefficient would underflow, a bounded FP64-chunk scaled norm produces the representable clipped gradient directly. Actual nonfinite gradients still use AMP scale backoff and replay the same window RNG; an overflow that does not reduce scale is a failure, not a retryable skip. Tiny real CPU validation on both Torch versions, not production T4 performance.
+
 Full checkpoints now capture Python, Torch CPU, and the selected CUDA RNG, together with the update settings used for scheduling and accumulation. Valid older checkpoints still load with an explicit missing-RNG limitation; device/Torch-version changes and updated training settings are reported, not silently treated as exact reproduction. An AMP overflow rewinds the failed window's RNG before replay. Training sample seeds depend on seed/stage/step/prompt; evaluation seeds depend on seed/category/prompt, independently of panel order. Reports expose the exact 64-bit `sampling_seed_hex`. Training, evaluation, and benchmark scopes restore the caller's Python and Torch CPU/selected-device RNG even on failure, without reseeding other GPUs. This verifies RNG continuity, not bitwise reproducibility across hardware, Torch versions, concurrent threads, or external NumPy/private RNGs.
 
 ## Weight export and verification
