@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import random
-import stat
 import sys
 import unicodedata
 from pathlib import Path
@@ -15,6 +14,9 @@ from typing import Any, Callable, Optional
 
 from .chat_template import CONTROL_TOKEN_RE, SPECIAL_TOKENS, Message, render_message_parts
 from .data import parse_strict_json
+from .source_io import FileSnapshot, iter_jsonl_lines
+
+_FileSnapshot = FileSnapshot  # previous internal name retained for callers
 
 DEFAULT_SEED = 20261230
 
@@ -139,42 +141,9 @@ def encode_multi_turn_chat(
     )
 
 
-class _FileSnapshot:
-    """One source identity throughout preflight and subsequent packed reads."""
-
-    def __init__(self, path: Path | str):
-        self.path = Path(path)
-        self.info = self.path.stat()
-        if not stat.S_ISREG(self.info.st_mode):
-            raise ValueError(f"{self.path}: training data must be a regular file")
-
-    @staticmethod
-    def signature(info):
-        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-    def check(self, info=None) -> None:
-        try:
-            current = self.path.stat() if info is None else info
-        except FileNotFoundError as exc:
-            raise ValueError(f"{self.path}: training data changed or disappeared") from exc
-        if self.signature(current) != self.signature(self.info):
-            raise ValueError(f"{self.path}: training data changed after opening the snapshot")
-
-    @contextlib.contextmanager
-    def open(self):
-        self.check()
-        with self.path.open("rb") as handle:
-            self.check(os.fstat(handle.fileno()))
-            try:
-                yield handle
-            finally:
-                self.check(os.fstat(handle.fileno()))
-                self.check()
-
-
-def read_source_json(path: Path | str):
+def read_source_json(path: Path | str, *, _snapshot: Optional[FileSnapshot] = None):
     """Read a small vocabulary JSON from one checked source snapshot."""
-    snapshot = _FileSnapshot(path)
+    snapshot = _snapshot if _snapshot is not None else _FileSnapshot(path)
     with snapshot.open() as handle:
         try:
             return parse_strict_json(handle.read().decode("utf-8"))
@@ -256,12 +225,33 @@ class PackedTokenWindowIndex:
             raise ValueError(f"{self.train_bin}: {label}: token id {value} at offset {offset} outside [0, {self.vocab_size})")
         return tokens
 
-    def read_window(self, window_idx: int) -> tuple[list[int], list[int]]:
+    def _validate_window_id(self, window_idx: int) -> None:
         if type(window_idx) is not int or not 0 <= window_idx < self.num_windows:
             raise IndexError(f"window index {window_idx!r} out of range [0, {self.num_windows}) or not an integer")
+
+    @contextlib.contextmanager
+    def open_reader(self):
+        """One immutable-source check/open for a bounded batch or evaluation stream."""
         with self._snapshot.open() as handle:
-            raw = self._read_raw_window(handle, window_idx)
-            token_list = self._tokens(raw, f"window {window_idx}").tolist()
+            def read_sequence(window_idx: int) -> list[int]:
+                self._validate_window_id(window_idx)
+                raw = self._read_raw_window(handle, window_idx)
+                return self._tokens(raw, f"window {window_idx}").tolist()
+            yield read_sequence
+
+    def read_sequences(self, window_ids) -> list[list[int]]:
+        """Return full L+1 rows in caller order, with one checked descriptor."""
+        ids = list(window_ids)
+        for window_id in ids:
+            self._validate_window_id(window_id)
+        if not ids:
+            return []
+        with self.open_reader() as read:
+            rows = [read(window_id) for window_id in ids]
+        return rows
+
+    def read_window(self, window_idx: int) -> tuple[list[int], list[int]]:
+        token_list = self.read_sequences([window_idx])[0]
         return token_list[:-1], token_list[1:]
 
     def val_window_id(self, val_idx: int) -> int:
@@ -385,7 +375,8 @@ class SFTPartition:
 
 def load_sft_partition(path: Path | str, tokenizer, seq_len: int, *, limit: Optional[int] = None,
                        forbidden: Optional[SFTPartition] = None,
-                       supervise_all_turns: bool = False) -> SFTPartition:
+                       supervise_all_turns: bool = False,
+                       _snapshot: Optional[FileSnapshot] = None) -> SFTPartition:
     """Validate all source rows before choosing the historical first-N sample."""
     if type(seq_len) is not int or seq_len < 2:
         raise ValueError("seq_len must be at least 2 for next-token SFT")
@@ -394,7 +385,7 @@ def load_sft_partition(path: Path | str, tokenizer, seq_len: int, *, limit: Opti
     if type(supervise_all_turns) is not bool:
         raise ValueError("supervise_all_turns must be a bool")
     partition = SFTPartition(path)
-    snapshot = _FileSnapshot(partition.path)
+    snapshot = _snapshot if _snapshot is not None else _FileSnapshot(partition.path)
     source_sha = hashlib.sha256()
     feature_sha = hashlib.sha256()
     seen: set[bytes] = set()
@@ -405,115 +396,112 @@ def load_sft_partition(path: Path | str, tokenizer, seq_len: int, *, limit: Opti
     forbidden_spans = (
         _supervised_span_index(forbidden) if forbidden is not None and supervise_all_turns else {}
     )
-    count = duplicates = targets = unknown_targets = unknown_content = lineno = 0
+    count = duplicates = targets = unknown_targets = unknown_content = 0
     content_targets = unknown_content_targets = effective_all_unknown = eos_only = 0
     truncated_examples = dropped_input = dropped_targets = selected_targets = 0
     with snapshot.open() as handle:
-        for chunk in handle:
-            source_sha.update(chunk)
-            for raw in chunk.splitlines():
-                lineno += 1
-                try:
-                    line = raw.decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    raise ValueError(f"{partition.path}:{lineno}: invalid UTF-8: {exc}") from exc
-                if not line.strip():
-                    continue
-                try:
-                    row = parse_strict_json(line)
-                    if not isinstance(row, dict) or not isinstance(row.get("messages"), list) or not row["messages"]:
-                        raise ValueError("messages must be a nonempty array")
-                    messages = []
-                    for index, message in enumerate(row["messages"], 1):
-                        if not isinstance(message, dict) or not isinstance(message.get("role"), str):
-                            raise ValueError(f"message {index} must have a string role")
-                        if not isinstance(message.get("content"), str):
-                            raise ValueError(f"message {index} content must be a string")
-                        for field in ("images", "tool_calls"):
-                            if message.get(field) not in (None, []):
-                                raise ValueError(
-                                    f"message {index} {field} are unsupported in text-only SFT JSONL"
-                                )
-                        messages.append(Message(role=message["role"], content=message["content"]))
-                    if messages[-1].role != "assistant":
-                        raise ValueError("expected a final assistant reply")
-                    if not messages[-1].content.strip():
-                        raise ValueError("final assistant reply must be nonblank")
-                    if supervise_all_turns:
-                        for idx, msg in enumerate(messages[:-1], 1):
-                            if msg.role == "assistant" and not msg.content.strip():
-                                raise ValueError(f"assistant message {idx} must be nonblank")
-                    if supervise_all_turns:
-                        feature = tokenizer.encode_chat(
-                            messages,
-                            max_len=seq_len,
-                            include_truncation=True,
-                            supervise_all_assistant_turns=True,
-                        )
-                    else:
-                        feature = tokenizer.encode_chat(messages, max_len=seq_len, include_truncation=True)
-                    truncation = feature.pop("truncation")
-                    if feature["num_trained_tokens"] == 0:
-                        raise ValueError("no supervised next-token targets")
-                    encoded = _feature_bytes(feature)
-                    fingerprint = hashlib.sha256(encoded).digest()
-                    if forbidden is not None and fingerprint in forbidden.index:
-                        train_line, train_feature = forbidden.index[fingerprint]
-                        if _feature_bytes(train_feature) == encoded:
-                            raise ValueError(f"exact encoded train/validation overlap with {forbidden.path}:{train_line}")
-                    if forbidden is not None and forbidden_spans:
-                        for key in _supervised_span_keys(feature):
-                            end = key[1]
-                            for train_line, train_feature in forbidden_spans.get(key, ()):
-                                if train_feature["input_ids"][:end] == feature["input_ids"][:end]:
-                                    raise ValueError(
-                                        "exact supervised span train/validation overlap with "
-                                        f"{forbidden.path}:{train_line} (target positions {key[0]}:{end})"
-                                    )
-                except (ValueError, KeyError) as exc:
-                    raise ValueError(f"{partition.path}:{lineno}: {exc}") from exc
-                feature_sha.update(encoded)
-                feature_sha.update(b"\n")
-                if fingerprint in seen:
-                    duplicates += 1
-                seen.add(fingerprint)
-                count += 1
-                if truncation["dropped_input_tokens"]:
-                    truncated_examples += 1
-                dropped_input += truncation["dropped_input_tokens"]
-                dropped_targets += truncation["dropped_supervised_targets"]
-                labels = feature["labels"][1:]
-                targets += sum(value != -100 for value in labels)
-                unknown_targets += sum(value == tokenizer.unk_id for value in labels)
-                # Historical all_unknown_reply_examples describes the source
-                # replies before truncation. These counters describe the
-                # actual retained shifted loss, excluding the EOS targets.
-                effective_content = [value for value in labels if value not in (-100, tokenizer.eos_id)]
-                effective_unknown = sum(value == tokenizer.unk_id for value in effective_content)
-                content_targets += len(effective_content)
-                unknown_content_targets += effective_unknown
-                if not effective_content:
-                    eos_only += 1
-                elif effective_unknown == len(effective_content):
-                    effective_all_unknown += 1
+        for lineno, raw in enumerate(iter_jsonl_lines(handle, source_sha), 1):
+            try:
+                line = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"{partition.path}:{lineno}: invalid UTF-8: {exc}") from exc
+            if not line.strip():
+                continue
+            try:
+                row = parse_strict_json(line)
+                if not isinstance(row, dict) or not isinstance(row.get("messages"), list) or not row["messages"]:
+                    raise ValueError("messages must be a nonempty array")
+                messages = []
+                for index, message in enumerate(row["messages"], 1):
+                    if not isinstance(message, dict) or not isinstance(message.get("role"), str):
+                        raise ValueError(f"message {index} must have a string role")
+                    if not isinstance(message.get("content"), str):
+                        raise ValueError(f"message {index} content must be a string")
+                    for field in ("images", "tool_calls"):
+                        if message.get(field) not in (None, []):
+                            raise ValueError(
+                                f"message {index} {field} are unsupported in text-only SFT JSONL"
+                            )
+                    messages.append(Message(role=message["role"], content=message["content"]))
+                if messages[-1].role != "assistant":
+                    raise ValueError("expected a final assistant reply")
+                if not messages[-1].content.strip():
+                    raise ValueError("final assistant reply must be nonblank")
                 if supervise_all_turns:
-                    reply_token_ids = [
-                        tid
-                        for msg in messages
-                        if msg.role == "assistant"
-                        for tid in tokenizer.encode(msg.content)
-                    ]
-                    if reply_token_ids and all(tid == tokenizer.unk_id for tid in reply_token_ids):
-                        unknown_content += 1
-                elif all(tid == tokenizer.unk_id for tid in tokenizer.encode(messages[-1].content)):
+                    for idx, msg in enumerate(messages[:-1], 1):
+                        if msg.role == "assistant" and not msg.content.strip():
+                            raise ValueError(f"assistant message {idx} must be nonblank")
+                if supervise_all_turns:
+                    feature = tokenizer.encode_chat(
+                        messages,
+                        max_len=seq_len,
+                        include_truncation=True,
+                        supervise_all_assistant_turns=True,
+                    )
+                else:
+                    feature = tokenizer.encode_chat(messages, max_len=seq_len, include_truncation=True)
+                truncation = feature.pop("truncation")
+                if feature["num_trained_tokens"] == 0:
+                    raise ValueError("no supervised next-token targets")
+                encoded = _feature_bytes(feature)
+                fingerprint = hashlib.sha256(encoded).digest()
+                if forbidden is not None and fingerprint in forbidden.index:
+                    train_line, train_feature = forbidden.index[fingerprint]
+                    if _feature_bytes(train_feature) == encoded:
+                        raise ValueError(f"exact encoded train/validation overlap with {forbidden.path}:{train_line}")
+                if forbidden is not None and forbidden_spans:
+                    for key in _supervised_span_keys(feature):
+                        end = key[1]
+                        for train_line, train_feature in forbidden_spans.get(key, ()):
+                            if train_feature["input_ids"][:end] == feature["input_ids"][:end]:
+                                raise ValueError(
+                                    "exact supervised span train/validation overlap with "
+                                    f"{forbidden.path}:{train_line} (target positions {key[0]}:{end})"
+                                )
+            except (ValueError, KeyError) as exc:
+                raise ValueError(f"{partition.path}:{lineno}: {exc}") from exc
+            feature_sha.update(encoded)
+            feature_sha.update(b"\n")
+            if fingerprint in seen:
+                duplicates += 1
+            seen.add(fingerprint)
+            count += 1
+            if truncation["dropped_input_tokens"]:
+                truncated_examples += 1
+            dropped_input += truncation["dropped_input_tokens"]
+            dropped_targets += truncation["dropped_supervised_targets"]
+            labels = feature["labels"][1:]
+            targets += sum(value != -100 for value in labels)
+            unknown_targets += sum(value == tokenizer.unk_id for value in labels)
+            # Historical all_unknown_reply_examples describes the source
+            # replies before truncation. These counters describe the
+            # actual retained shifted loss, excluding the EOS targets.
+            effective_content = [value for value in labels if value not in (-100, tokenizer.eos_id)]
+            effective_unknown = sum(value == tokenizer.unk_id for value in effective_content)
+            content_targets += len(effective_content)
+            unknown_content_targets += effective_unknown
+            if not effective_content:
+                eos_only += 1
+            elif effective_unknown == len(effective_content):
+                effective_all_unknown += 1
+            if supervise_all_turns:
+                reply_token_ids = [
+                    tid
+                    for msg in messages
+                    if msg.role == "assistant"
+                    for tid in tokenizer.encode(msg.content)
+                ]
+                if reply_token_ids and all(tid == tokenizer.unk_id for tid in reply_token_ids):
                     unknown_content += 1
-                if limit is None or len(partition.features) < limit:
-                    partition.features.append(feature)
-                    selected_targets += feature["num_trained_tokens"]
-                    # Training keeps every feature, so we can verify held-out
-                    # hash hits against the exact model-visible sequence.
-                    if forbidden is None and limit is None:
-                        partition.index.setdefault(fingerprint, (lineno, feature))
+            elif all(tid == tokenizer.unk_id for tid in tokenizer.encode(messages[-1].content)):
+                unknown_content += 1
+            if limit is None or len(partition.features) < limit:
+                partition.features.append(feature)
+                selected_targets += feature["num_trained_tokens"]
+                # Training keeps every feature, so we can verify held-out
+                # hash hits against the exact model-visible sequence.
+                if forbidden is None and limit is None:
+                    partition.index.setdefault(fingerprint, (lineno, feature))
     partition.report = {
         "path": str(partition.path), "source_sha256": source_sha.hexdigest(),
         "feature_sha256": feature_sha.hexdigest(), "total_examples": count,
@@ -542,16 +530,18 @@ def prepare_sft_partitions(
     if type(supervise_all_turns) is not bool:
         raise ValueError("supervise_all_turns must be a bool")
     train_path = Path(train_path)
-    if val_path is not None:
-        val_path = Path(val_path)
-        if train_path.resolve() == val_path.resolve() or train_path.samefile(val_path):
-            raise ValueError("training and validation refer to the same file")
-    train = load_sft_partition(train_path, tokenizer, seq_len, supervise_all_turns=supervise_all_turns)
+    train_snapshot = _FileSnapshot(train_path)
+    val_snapshot = _FileSnapshot(val_path) if val_path is not None else None
+    if val_snapshot is not None and os.path.samestat(train_snapshot.info, val_snapshot.info):
+        raise ValueError("training and validation refer to the same file")
+    train = load_sft_partition(train_path, tokenizer, seq_len, supervise_all_turns=supervise_all_turns,
+                               _snapshot=train_snapshot)
     if not train.features:
         raise ValueError(f"no training examples found in {train_path}")
     val = (
         load_sft_partition(
-            val_path, tokenizer, seq_len, limit=64, forbidden=train, supervise_all_turns=supervise_all_turns
+            val_path, tokenizer, seq_len, limit=64, forbidden=train, supervise_all_turns=supervise_all_turns,
+            _snapshot=val_snapshot,
         )
         if val_path is not None
         else None
@@ -567,4 +557,12 @@ def prepare_sft_partitions(
         "exact_supervised_span_overlap_checked": val is not None and supervise_all_turns,
         "document_disjoint_verified": False,
     }
+    # Bind the whole preflight to the same train/validation/vocabulary
+    # snapshots, not just each individual file's own parse interval.
+    train_snapshot.check()
+    if val_snapshot is not None:
+        val_snapshot.check()
+    check_vocab = getattr(tokenizer, "check_source", None)
+    if callable(check_vocab):
+        check_vocab()
     return train.features, val.features if val else [], report

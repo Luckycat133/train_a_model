@@ -101,6 +101,10 @@ CPU 合成 B=2、shifted 长度 16、词表 41 的样本中，实际投影从 32
 
 全轮监督预检除完整编码样本重叠外，还检查实际左截断后相同因果前缀及同一监督段（包括短对话是长对话已监督前缀的情况），第 64 条之后的验证数据也检查；仅拒绝确切重叠，不保证近重复/作品来源独立。保留历史 source-level `all_unknown_reply_examples`，新增 `effective_reply_content_targets`、`effective_unknown_reply_content_targets`、`effective_all_unknown_reply_examples`、`eos_only_supervised_examples` 反映实际保留的正文目标，避免把仅 EOS 的损失误作正文训练。所有报告仍为 `quality_passed=false`。
 
+**数据源一致性与 packed 批次 IO**：packed、SFT、vocab、评估面板和通用 audit 共用正规文件身份快照；POSIX 在打开时先设 nonblocking 并核对实际 descriptor，再恢复普通读，避免 stat 后替换 FIFO 卡住。原允许指向正规训练/词表文件的 symlink 仍支持，audit 仍拒绝 symlink。JSONL 按有界块解析 CR/LF/CRLF（包括跨块分隔符/纯 CR 文件），保留物理行号及原始字节 SHA；孤立 surrogate（包括键/metadata）、非有限值、重复键和超过 512 层 JSON nesting 明确拒绝，audit 不把 bool 算作整数 ID。SFT 同时绑定 train/val/vocab 快照并在联合预检完成时复查，packed+vocab 也复查；训练读的是已验证的实际数据。不是跨主机文件写锁，也不能防止任意外部同时原地改写。
+
+预训练按原小端 uint16、非重叠 L+1 窗口和固定 seed 顺序，一次 checked descriptor 读取整个 microbatch；验证共享一个 checked descriptor，完整 batch/验证读结束再核对身份。相同的 packed input/labels 使用同一个只读 long tensor，无重复 x/y 列表拼接和 tensor 复制；SFT 独立 mask labels 不变。真实 tiny CPU 一步（2 个 microbatch，每批 3 窗，另 2 个验证窗）源文件 opens 从 9 降至 4（预检/训练/验证），18 个有效 target 与旧游标口径不变。未测生产 Drive/FUSE 时延或 T4 吞吐。
+
 ## 会话进度与恢复
 
 空 checkpoint 目录时，`pretrain --init-checkpoint <weights.pt>` 或 SFT 同名选项仅初始化权重，重新开始 step/cursor/optimizer，记录源 artifact provenance；已有完整续训 checkpoint 优先，不把 init 的源 optimizer/步数当作续训。训练选项、输出路径和数据在模型分配前校验。有效请求若在设备/模型/优化器等 setup 阶段失败，状态 JSON 明示 `phase`、失败原因和未验证的 checkpoint candidate，不沿用上次 completed；非法数据、seed 或恢复身份不符仍拒绝且不覆盖旧状态。`step`、`window_cursor` 与 `tokens_seen` 仅在成功且核对过目标数的完整累积窗口一起推进；`observed_trainer_step` 单列实际观察的内部步数，`checkpoint_step` 单列已保存步数。新 checkpoint 记录当前会话 segment ledger，校验数据游标、实际监督 target 数及 saved batch/accum；兼容合法旧游标并标明验证范围。`outcome` 区分目标完成、已在目标及无更新请求。

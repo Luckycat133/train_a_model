@@ -63,6 +63,7 @@ from .trainer_t4 import (
 )
 from .optimizer_state import (declared_optimizer_kind, named_parameter_layout,
                               validate_optimizer_snapshot, validate_scaler_state)
+from .source_io import FileSnapshot
 from .training_data import (
     DEFAULT_SEED, PackedTokenWindowIndex, load_sft_partition, prepare_sft_partitions, read_source_json,
     tokenizer_data_report,
@@ -162,6 +163,7 @@ class UnicodeCharTokenizer:
         special_ids: set[int],
     ) -> None:
         self._vocab = dict(vocab)
+        self._source_snapshot = None
         self._id_to_token = {tid: token for token, tid in self._vocab.items()}
         # Keep decode deterministic when a file includes both spellings.
         for alias in _ALIAS_SOURCES:
@@ -190,7 +192,8 @@ class UnicodeCharTokenizer:
         cls, path: Path | str, *, target_vocab_size: int = DEFAULT_TARGET_VOCAB_SIZE
     ) -> "UnicodeCharTokenizer":
         path = Path(path)
-        data = read_source_json(path)
+        snapshot = FileSnapshot(path, subject="tokenizer vocabulary")
+        data = read_source_json(path, _snapshot=snapshot)
         if not isinstance(data, dict):
             raise ValueError(f"vocab JSON must be an object, got {type(data).__name__}")
         if data.get("type") != "unicode_character":
@@ -257,8 +260,16 @@ class UnicodeCharTokenizer:
             next_id += 1
 
         special_ids = {pad_id, unk_id, bos_id, eos_id} | {vocab[t] for t in _REGISTER_TOKENS}
-        return cls(vocab, unk_id=unk_id, pad_id=pad_id, bos_id=bos_id, eos_id=eos_id,
-                   special_ids=special_ids)
+        tokenizer = cls(vocab, unk_id=unk_id, pad_id=pad_id, bos_id=bos_id, eos_id=eos_id,
+                        special_ids=special_ids)
+        tokenizer._source_snapshot = snapshot
+        snapshot.check()
+        return tokenizer
+
+    def check_source(self) -> None:
+        """Recheck vocabulary identity during a combined data preflight."""
+        if self._source_snapshot is not None:
+            self._source_snapshot.check()
 
     def encode(self, text: str) -> list[int]:
         """Encode ``text``: special tokens kept intact, other spans NFC
@@ -834,6 +845,8 @@ def _prepare_packed_data(spec: ModelSpec, train_bin: Path | str, seq_len: int, v
     report = index.preflight(known_ids=set(tokenizer.vocab.values()) if tokenizer is not None else None)
     if tokenizer is not None:
         report["tokenizer"] = tokenizer_data_report(tokenizer)
+        tokenizer.check_source()
+    index._snapshot.check()
     return index, tokenizer, report
 
 
@@ -1024,13 +1037,14 @@ def run_pretrain(
                     model.eval()
                     try:
                         with seeded_rng_scope(torch, device, derive_seed(seed, "pretrain-validation", step)), torch.no_grad(), _cuda_amp_ctx(device, use_amp=use_amp):
-                            for vi in range(index.num_val_windows):
-                                x, y = index.read_window(index.val_window_id(vi))
-                                full = x + [y[-1]]
-                                input_ids = torch.tensor([full], dtype=torch.long, device=device)
-                                labels = torch.tensor([full], dtype=torch.long, device=device)
-                                loss, _ = model(input_ids, labels=labels, chunk_size=chunk_size)
-                                observations.append((float(loss.detach()), len(y)))
+                            with index.open_reader() as read:
+                                for vi in range(index.num_val_windows):
+                                    full = read(index.val_window_id(vi))
+                                    tokens = torch.tensor([full], dtype=torch.long, device=device)
+                                    # Both tensors are identical, read-only
+                                    # shifted causal LM inputs and targets.
+                                    loss, _ = model(tokens, labels=tokens, chunk_size=chunk_size)
+                                    observations.append((float(loss.detach()), len(full) - 1))
                     finally:
                         model.train()
                 val_metrics = validation_metrics(observations)
@@ -1142,15 +1156,10 @@ def run_pretrain(
 
             # Immediate live status for remote monitoring, before any training step.
             def make_batch(cursor: int):
-                seqs = []
-                for offset in range(micro_batch):
-                    abs_window = index.train_window_id(cursor + offset)
-                    x, y = index.read_window(abs_window)
-                    seqs.append(x + [y[-1]])
-                return {
-                    "input_ids": torch.tensor(seqs, dtype=torch.long, device=device),
-                    "labels": torch.tensor(seqs, dtype=torch.long, device=device),
-                }, cursor + micro_batch
+                windows = [index.train_window_id(cursor + offset) for offset in range(micro_batch)]
+                seqs = index.read_sequences(windows)
+                tokens = torch.tensor(seqs, dtype=torch.long, device=device)
+                return {"input_ids": tokens, "labels": tokens}, cursor + micro_batch
 
             def record_micro(metrics: dict) -> None:
                 nonlocal last_metrics, session_target_tokens

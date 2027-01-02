@@ -5,10 +5,11 @@ import hashlib
 import json
 import math
 import os
-import stat
 import tempfile
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, List, Optional
+
+from .source_io import FileSnapshot, iter_jsonl_lines
 
 SUPPORTED_DOMAINS: tuple[str, ...] = (
     "classical",
@@ -19,6 +20,7 @@ SUPPORTED_DOMAINS: tuple[str, ...] = (
 )
 
 _REQUIRED_FIELDS = ("id", "domain", "content")
+_MAX_JSON_DEPTH = 512
 
 
 def validate_record(rec: dict) -> List[str]:
@@ -29,7 +31,7 @@ def validate_record(rec: dict) -> List[str]:
     for field in _REQUIRED_FIELDS:
         if field not in rec:
             errors.append(f"missing required field: {field}")
-    if "id" in rec and not isinstance(rec["id"], (str, int)):
+    if "id" in rec and (isinstance(rec["id"], bool) or not isinstance(rec["id"], (str, int))):
         errors.append("field 'id' must be a string or integer")
     if "domain" in rec and rec["domain"] not in SUPPORTED_DOMAINS:
         errors.append(
@@ -64,8 +66,32 @@ def _unique_json_object(pairs: list) -> dict:
 
 def parse_strict_json(line: str) -> Any:
     """Decode one JSON value without silently accepting shadowed fields or NaN."""
-    return json.loads(line, parse_constant=_reject_non_finite_constant,
-                      parse_float=_finite_float, object_pairs_hook=_unique_json_object)
+    try:
+        value = json.loads(line, parse_constant=_reject_non_finite_constant,
+                           parse_float=_finite_float, object_pairs_hook=_unique_json_object)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting exceeds supported depth") from exc
+    # JSON escape syntax can carry an unpaired UTF-16 surrogate despite
+    # strictly decoded UTF-8 transport. Do not admit such values/keys.
+    stack = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError("JSON strings must contain valid Unicode") from exc
+        elif isinstance(item, (dict, list)):
+            # The native JSON parser's recursion behavior varies across
+            # Python versions. Use a deterministic, generous record bound.
+            if depth >= _MAX_JSON_DEPTH:
+                raise ValueError(f"JSON nesting exceeds supported depth {_MAX_JSON_DEPTH}")
+            if isinstance(item, dict):
+                stack.extend((key, depth + 1) for key in item)
+                stack.extend((child, depth + 1) for child in item.values())
+            else:
+                stack.extend((child, depth + 1) for child in item)
+    return value
 
 
 def _parse_line(line: str, lineno: int) -> Any:
@@ -90,26 +116,9 @@ def _reject_input_output_alias(
         raise ValueError("audit input and output refer to the same file")
 
 
-def _same_snapshot(original: os.stat_result, current: os.stat_result) -> bool:
-    return (
-        os.path.samestat(original, current)
-        and original.st_size == current.st_size
-        and original.st_mtime_ns == current.st_mtime_ns
-        and original.st_ctime_ns == current.st_ctime_ns
-    )
-
-
-def _require_unchanged_source(input_path: Path, source_stat: os.stat_result) -> None:
-    if input_path.is_symlink() or not _same_snapshot(source_stat, input_path.stat()):
-        raise ValueError("input changed during dataset audit")
-
-
 def _hashing_lines(handle: BinaryIO, digest: Any) -> Iterator[bytes]:
-    """Hash exact bytes and split universal CR/LF lines from one open stream."""
-    for chunk in handle:
-        digest.update(chunk)
-        for line in chunk.splitlines():
-            yield line
+    """Hash the exact bounded universal-newline stream."""
+    yield from iter_jsonl_lines(handle, digest)
 
 
 def audit_jsonl_dataset(
@@ -125,14 +134,9 @@ def audit_jsonl_dataset(
     Writes atomically to ``out_path`` when provided.
     """
     input_path = Path(input_path)
-    if input_path.is_symlink():
-        raise ValueError(f"refusing to audit symlink: {input_path}")
-    if not input_path.exists():
-        raise FileNotFoundError(f"input not found: {input_path}")
-
-    source_stat = input_path.stat()
-    if not stat.S_ISREG(source_stat.st_mode):
-        raise ValueError(f"dataset input is not a regular file: {input_path}")
+    snapshot = FileSnapshot(input_path, subject="dataset input", reject_symlink=True,
+                            changed_message="input changed during dataset audit")
+    source_stat = snapshot.info
     out_path = Path(out_path) if out_path is not None else None
     if out_path is not None:
         _reject_input_output_alias(input_path, out_path, source_stat)
@@ -147,9 +151,7 @@ def audit_jsonl_dataset(
     tool_records = 0
     errors: List[str] = []
 
-    with input_path.open("rb") as handle:
-        if not _same_snapshot(source_stat, os.fstat(handle.fileno())):
-            raise ValueError("input changed during dataset audit")
+    with snapshot.open() as handle:
         for lineno, raw_line in enumerate(_hashing_lines(handle, digest), start=1):
             try:
                 line = raw_line.decode("utf-8")
@@ -184,9 +186,7 @@ def audit_jsonl_dataset(
                 thinking_records += 1
             if "<|tool_call|>" in content or "<|/tool_call|>" in content:
                 tool_records += 1
-        if not _same_snapshot(source_stat, os.fstat(handle.fileno())):
-            raise ValueError("input changed during dataset audit")
-    _require_unchanged_source(input_path, source_stat)
+    snapshot.check()
 
     report: dict[str, Any] = {
         "schema_version": "inkcat-dataset-audit-v2",
@@ -211,7 +211,7 @@ def audit_jsonl_dataset(
         try:
             with os.fdopen(fd, "wb") as tmp:
                 tmp.write(payload)
-            _require_unchanged_source(input_path, source_stat)
+            snapshot.check()
             _reject_input_output_alias(input_path, out_path, source_stat)
             os.replace(tmp_name, out_path)
         except BaseException:

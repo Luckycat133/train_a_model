@@ -8,6 +8,7 @@ from typing import Iterable, Optional
 
 from .chat_template import CONTROL_TOKEN_RE
 from .data import parse_strict_json
+from .source_io import FileSnapshot, iter_jsonl_lines
 
 _DIALOGUE_ROLES = frozenset({"system", "user", "assistant", "tool_response"})
 
@@ -263,13 +264,13 @@ def load_evaluation_panel(path: Optional[Path | str], default: Iterable[dict]) -
         return [_panel_row(row) for row in default]
     path = Path(path)
     panel = []
-    with path.open(encoding="utf-8") as handle:
-        for lineno, line in enumerate(handle, 1):
-            if not line.strip():
-                continue
+    with FileSnapshot(path, subject="evaluation panel").open() as handle:
+        for lineno, raw in enumerate(iter_jsonl_lines(handle), 1):
             try:
-                panel.append(_panel_row(parse_strict_json(line)))
-            except ValueError as exc:
+                line = raw.decode("utf-8")
+                if line.strip():
+                    panel.append(_panel_row(parse_strict_json(line)))
+            except (ValueError, UnicodeError) as exc:
                 raise ValueError(f"{path}:{lineno}: {exc}") from exc
     if not panel:
         raise ValueError(f"{path}: empty evaluation panel")
