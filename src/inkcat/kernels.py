@@ -9,6 +9,8 @@ from __future__ import annotations
 import contextlib
 import math
 import re
+import struct
+import threading
 import warnings
 from typing import Optional
 
@@ -106,10 +108,11 @@ class FusedRMSNorm(_TORCH_MODULE):
 
 
 class RotaryEmbedding(_TORCH_MODULE):
-    """Pre-computed contiguous cos/sin RoPE buffers.
+    """Immutable FP32 CPU angles and one lazy, nonpersistent typed cache.
 
-    Buffers are auto-extended only when ``seq_len`` exceeds the cache, so
-    there is zero per-step trig recomputation during generation.
+    A native decoder shares one provider across layers with the same RoPE
+    configuration. Standalone attention modules own their own provider.
+    Returned slices remain usable when a later request rebuilds the cache.
     """
 
     def __init__(self, head_dim: int, max_seq_len: int = 4096, base: float = 10000.0) -> None:
@@ -118,38 +121,68 @@ class RotaryEmbedding(_TORCH_MODULE):
             raise ValueError("RoPE head_dim must be a positive even integer")
         if type(max_seq_len) is not int or max_seq_len <= 0:
             raise ValueError("RoPE max_seq_len must be a positive integer")
-        if not math.isfinite(base) or base <= 0:
-            raise ValueError("RoPE base must be finite and positive")
+        try:
+            base = float(base)
+            base32 = struct.unpack("f", struct.pack("f", base))[0]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("RoPE base must be finite, positive and representable in FP32") from exc
+        if not math.isfinite(base32) or base32 <= 0:
+            raise ValueError("RoPE base must be finite, positive and representable in FP32")
         self.head_dim = head_dim
         self.max_seq_len = max_seq_len
-        self.base = float(base)
+        self.base = base
         self.cos = None
         self.sin = None
         self._cached_len = 0
         self._active_key = None
+        self._cache_lock = threading.RLock()
         if _HAS_TORCH:
-            # The CPU FP32 master preserves the original angle calculation;
-            # a single nonpersistent typed/device view moves with the model.
+            # The CPU FP32 master stays outside Module._apply. The typed
+            # buffers are disposable derived values, never serialized.
             self.register_buffer("_active_cos", None, persistent=False)
             self.register_buffer("_active_sin", None, persistent=False)
             self._build_cached(self.max_seq_len)
 
+    def __getstate__(self):
+        # Module deepcopy/pickle must not attempt to copy a thread lock.
+        with self._cache_lock:
+            state = super().__getstate__()
+            state.pop("_cache_lock", None)
+            return state
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        self._cache_lock = threading.RLock()
+
+    def _invalidate_typed(self) -> None:
+        self._active_cos = self._active_sin = None
+        self._active_key = None
+
+    def _apply(self, fn, recurse=True):
+        # Letting .half().double() transform a double cache in place can
+        # resurrect its old key even though its values were rounded through
+        # half precision. Discard before any device/dtype remap instead.
+        with self._cache_lock:
+            self._invalidate_typed()
+            return super()._apply(fn, recurse=recurse)
+
     def _build_cached(self, seq_len: int) -> None:
         # Inference-mode tensors cannot subsequently be saved by autograd.
-        # Cache values must work for eval -> train transitions on the same model.
-        with torch.inference_mode(False), torch.no_grad(), torch.autocast("cpu", enabled=False):
+        # Build both values locally before publishing the new pair/length.
+        with self._cache_lock, torch.inference_mode(False), torch.no_grad(), torch.autocast("cpu", enabled=False):
             inv_freq = 1.0 / (
                 self.base
                 ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32, device="cpu") / self.head_dim)
             )
             t = torch.arange(seq_len, dtype=torch.float32, device="cpu")
             freqs = torch.outer(t, inv_freq)
+            if not bool(torch.isfinite(freqs).all()):
+                raise ValueError("RoPE FP32 frequencies must be finite")
             emb = torch.cat((freqs, freqs), dim=-1)
-            self.cos = emb.cos().contiguous()
-            self.sin = emb.sin().contiguous()
-        self._cached_len = seq_len
-        self._active_cos = self._active_sin = None
-        self._active_key = None
+            cos, sin = emb.cos().contiguous(), emb.sin().contiguous()
+            self.cos, self.sin = cos, sin
+            self._cached_len = seq_len
+            self._invalidate_typed()
 
     def get_cos_sin(self, seq_len: int, device=None, dtype=None) -> tuple:
         if not _HAS_TORCH:
@@ -158,29 +191,31 @@ class RotaryEmbedding(_TORCH_MODULE):
             raise ValueError("RoPE sequence length must be a non-negative integer")
         if dtype is None:
             dtype = torch.float32
-        if not dtype.is_floating_point:
+        if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
             raise ValueError("RoPE dtype must be floating point")
         device = torch.device("cpu" if device is None else device)
         if device.type == "cpu":
             device = torch.device("cpu")
         elif device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
-        target = max(seq_len, self._cached_len or self.max_seq_len)
-        if self.cos is None or target > self._cached_len:
-            self._build_cached(target)
-        if device.type == "cpu" and dtype == torch.float32:
-            self._active_cos = self._active_sin = None
-            self._active_key = None
-            return self.cos[:seq_len], self.sin[:seq_len]
-        key = (device, dtype, self._cached_len)
-        if (self._active_key != key or self._active_cos is None
-                or self._active_cos.device != device or self._active_cos.dtype != dtype
-                or self._active_cos.is_inference() or self._active_sin.is_inference()):
-            with torch.inference_mode(False), torch.no_grad():
-                self._active_cos = self.cos.to(device=device, dtype=dtype)
-                self._active_sin = self.sin.to(device=device, dtype=dtype)
-            self._active_key = key
-        return self._active_cos[:seq_len], self._active_sin[:seq_len]
+        with self._cache_lock:
+            target = max(seq_len, self._cached_len or self.max_seq_len)
+            if self.cos is None or target > self._cached_len:
+                self._build_cached(target)
+            if device.type == "cpu" and dtype == torch.float32:
+                self._invalidate_typed()
+                return self.cos[:seq_len], self.sin[:seq_len]
+            key = (device, dtype, self._cached_len)
+            if self._active_key != key or any(
+                value is None or value.device != device or value.dtype != dtype or value.is_inference()
+                for value in (self._active_cos, self._active_sin)
+            ):
+                with torch.inference_mode(False), torch.no_grad():
+                    cos = self.cos.to(device=device, dtype=dtype)
+                    sin = self.sin.to(device=device, dtype=dtype)
+                self._active_cos, self._active_sin = cos, sin
+                self._active_key = key
+            return self._active_cos[:seq_len], self._active_sin[:seq_len]
 
 
 def apply_rotary_emb(q, k, cos, sin):
@@ -340,7 +375,7 @@ class FusedGQAAttention(_TORCH_MODULE):
     """
 
     def __init__(self, hidden_size: int, num_heads: int, num_kv_heads: int, dropout: float = 0.0,
-                 *, max_seq_len: int = 4096) -> None:
+                 *, max_seq_len: int = 4096, _rotary=None) -> None:
         if not _HAS_TORCH:
             raise RuntimeError("torch is required for FusedGQAAttention")
         super().__init__()
@@ -363,7 +398,13 @@ class FusedGQAAttention(_TORCH_MODULE):
             hidden_size, (num_heads + 2 * num_kv_heads) * self.head_dim, bias=False
         )
         self.o_proj = nn.Linear(hidden_size, hidden_size, bias=False)
-        self.rotary = RotaryEmbedding(self.head_dim, max_seq_len=max_seq_len)
+        if _rotary is not None and (
+            not isinstance(_rotary, RotaryEmbedding) or _rotary.head_dim != self.head_dim
+            or _rotary.max_seq_len != max_seq_len
+        ):
+            raise ValueError("shared RoPE provider differs from attention dimensions")
+        self.rotary = (_rotary if _rotary is not None
+                       else RotaryEmbedding(self.head_dim, max_seq_len=max_seq_len))
         self._sdpa_backends = None
         self._sdpa_kernel_fn = None
         self._legacy_sdpa_kernel = None

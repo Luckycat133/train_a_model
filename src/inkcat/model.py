@@ -34,6 +34,7 @@ from .kernels import (
     FusedGQAAttention,
     FusedRMSNorm,
     FusedSwiGLU,
+    RotaryEmbedding,
     _GenerationKVBuffer,
     chunked_cross_entropy,
     validate_kv_cache,
@@ -43,13 +44,13 @@ from .kernels import (
 class InkcatBlock(_TORCH_MODULE):
     """Pre-RMSNorm Transformer block: attention + residual, MLP + residual."""
 
-    def __init__(self, spec: ModelSpec, layer_idx: int) -> None:
+    def __init__(self, spec: ModelSpec, layer_idx: int, *, _rotary=None) -> None:
         super().__init__()
         self.layer_idx = layer_idx
         self.input_layernorm = FusedRMSNorm(spec.hidden_size, eps=1e-6)
         self.self_attn = FusedGQAAttention(
             spec.hidden_size, spec.num_attention_heads, spec.num_key_value_heads,
-            max_seq_len=spec.max_position_embeddings,
+            max_seq_len=spec.max_position_embeddings, _rotary=_rotary,
         )
         self.post_attention_layernorm = FusedRMSNorm(spec.hidden_size, eps=1e-6)
         self.mlp = FusedSwiGLU(spec.hidden_size, spec.intermediate_size)
@@ -94,8 +95,13 @@ class InkcatForCausalLM(_TORCH_MODULE):
             raise ValueError("model head dimension must be even for RoPE")
         self.spec = spec
         self.embed_tokens = nn.Embedding(spec.vocab_size, spec.hidden_size)
+        # All native layers use the same absolute positions and dimensions.
+        # One per-model provider avoids duplicating the CPU angle master and
+        # its active device/dtype pair; no global cache or checkpoint tensors.
+        rotary = RotaryEmbedding(spec.hidden_size // spec.num_attention_heads,
+                                  max_seq_len=spec.max_position_embeddings)
         self.layers = nn.ModuleList(
-            InkcatBlock(spec, i) for i in range(spec.num_layers)
+            InkcatBlock(spec, i, _rotary=rotary) for i in range(spec.num_layers)
         )
         self.norm = FusedRMSNorm(spec.hidden_size, eps=1e-6)
         if spec.tie_word_embeddings:
